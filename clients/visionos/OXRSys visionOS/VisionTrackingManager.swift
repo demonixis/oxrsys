@@ -124,9 +124,29 @@ final class VisionTrackingManager: @unchecked Sendable {
         } else {
             NSLog("[SpatialDiag] visionOS < 26: accessory tracking unavailable")
         }
+        // visionOS 27 added GCSpatialAccessory, a separate GCDevice class with its own discovery
+        // array and its own connect/disconnect notifications. If spatial controllers now surface
+        // there instead of in GCController.controllers(), every lookup keyed on GCController goes
+        // quiet — no accessory provider, no tracking, no buttons — with nothing logged, because an
+        // empty controller list is indistinguishable from "nothing is paired". Dump both lists so
+        // one run says which side the hardware is actually on.
+        func dumpSpatial(_ tag: String) {
+            guard #available(visionOS 27.0, *) else { return }
+            let accessories = GCSpatialAccessory.spatialAccessories
+            NSLog("[SpatialDiag] \(tag): GCSpatialAccessory.spatialAccessories=\(accessories.count)")
+            for accessory in accessories {
+                NSLog("[SpatialDiag]   '\(accessory.vendorName ?? "?")' productCategory='\(accessory.productCategory)' input=\(accessory.input != nil)")
+            }
+        }
+
         dump("launch")
+        dumpSpatial("launch")
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { _ in dump("didConnect") }
         NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { _ in dump("didDisconnect") }
+        if #available(visionOS 27.0, *) {
+            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidConnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidConnect") }
+            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidDisconnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidDisconnect") }
+        }
     }
 
     /// Enable hand-gesture controller emulation (pinch/curl → buttons/trigger/grip, wrist → pose).
