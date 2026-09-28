@@ -64,6 +64,40 @@ normal submission and presentation lifecycle. If world tracking has not produced
 during startup, the frame is presented with a nil anchor and without compositor pose adjustment;
 later frames resume the normal tracked path as soon as ARKit supplies an anchor.
 
+## Low-Latency Streaming
+
+AWDL - the peer-to-peer radio layer behind AirDrop, AirPlay, Handoff and Bonjour - periodically
+takes the Wi-Fi radio off-channel, for roughly 50-100ms about once a second. On a streaming client
+that arrives as burst packet loss rather than added latency: captured sessions show single frames
+reassembling from 13 of 79 and 2 of 42 packets, long enough that no frame completes and the stream
+appears to stall. No amount of client-side reprojection compensates for it, because the radio is
+simply absent.
+
+[`com.apple.developer.low-latency-streaming`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.low-latency-streaming)
+(Boolean, visionOS 26.0+) asks the system to suppress that contention. Apple documents it as
+intended for "applications consuming streamed game content on visionOS", and notes the system
+activates the mode only when it has the resources to - it is best-effort, not a guarantee.
+
+`OXRSys visionOS/OXRSys visionOS.entitlements` carries the key, but `CODE_SIGN_ENTITLEMENTS` is
+deliberately **not** set in the committed project. An app signed with an entitlement its
+provisioning profile does not carry fails to sign and install, which would break every build whose
+signing team lacks it. To enable it locally, point the target's `CODE_SIGN_ENTITLEMENTS` at that
+file, alongside the `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` values that are already kept
+out of the repository.
+
+Xcode's automatic signing has been observed issuing a development Team Provisioning Profile that
+includes this entitlement without a separate approval request. Verify rather than assume, on both
+sides - the signature and the profile:
+
+```
+codesign -d --entitlements - --xml "<built>.app" | plutil -convert xml1 -o - -
+security cms -D -i "<built>.app/embedded.mobileprovision" | plutil -extract Entitlements xml1 -o - -
+```
+
+Xcode strips an entitlement the profile does not grant instead of failing the build, so a
+successful build alone does not mean the app has it. Distribution signing may still require
+Apple's approval even where development signing does not.
+
 ## Local Network Discovery
 
 `Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast. Apple requires the

@@ -40,6 +40,7 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 - Added foveated_encoding_preset = "medium_plus": centre 0.50x0.45, edges 4x5, between medium
   and light (2752x1216 encoded for 2160x2160 eyes, against 2560x1120 and 3456x1536). It is
   announced as Medium with its own centre/edge parameters, which clients already read.
+- Added the visionOS low-latency streaming entitlement (`com.apple.developer.low-latency-streaming`, visionOS 26+) as an opt-in signing capability. It asks the system to stop AWDL (AirDrop/AirPlay/Handoff/Bonjour) taking the Wi-Fi radio off-channel mid-stream, which shows up as burst packet loss rather than added latency. The entitlements file is committed but `CODE_SIGN_ENTITLEMENTS` is left unset, because signing with an entitlement the provisioning profile does not carry breaks the build; see `docs/platforms/visionos.md` to enable it.
 - Added first-class macOS `arm64` and `x86_64` CI lanes plus universal release packaging with
   architecture validation for the runtime and OXRSys Home.
 - Added a macOS/iOS simulator build lane covering the Cardboard-style stereo viewer and ARKit
