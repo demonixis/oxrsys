@@ -432,15 +432,22 @@ final class VisionTrackingManager: @unchecked Sendable {
 
             // Predict each fresh anchor to the frame's timestamp (the instant the head pose is
             // queried for). The pose itself is read live via accessoryTransform().
+            // Only a tracked anchor can be predicted; visionOS rejects an untracked one with
+            // "A tracked input anchor must be supplied" on every sample, which floods the log
+            // whenever a controller is set down or occluded. Fall back to the stored anchor.
+            func predicted(_ anchor: AccessoryAnchor) -> AccessoryAnchor? {
+                guard anchor.isTracked else { return nil }
+                return accessoryProvider.predictAnchor(for: anchor, at: timestamp)
+            }
+
             var leftPredicted = false
             if let leftAnchor = stored[0] {
-                let predicted = accessoryProvider.predictAnchor(for: leftAnchor, at: timestamp)
-                leftPredicted = predicted != nil
-                snapshot.leftController = makeControllerState(from: predicted ?? leftAnchor, isLeftHand: true)
+                let prediction = predicted(leftAnchor)
+                leftPredicted = prediction != nil
+                snapshot.leftController = makeControllerState(from: prediction ?? leftAnchor, isLeftHand: true)
             }
             if let rightAnchor = stored[1] {
-                let predicted = accessoryProvider.predictAnchor(for: rightAnchor, at: timestamp)
-                snapshot.rightController = makeControllerState(from: predicted ?? rightAnchor, isLeftHand: false)
+                snapshot.rightController = makeControllerState(from: predicted(rightAnchor) ?? rightAnchor, isLeftHand: false)
             }
 
             // Button/axis diagnostics, printed on change so a press is caught between the 2 s

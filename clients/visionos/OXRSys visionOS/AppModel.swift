@@ -263,6 +263,11 @@ final class AppModel {
     // pipeline has died, which reads to the user as a frozen frame with no error anywhere.
     private var lastDecodedFrames: UInt64 = 0
     private var lastDecodeProgressNs: Int64 = 0
+    // Packet-arrival liveness, kept separate from frame completion: a lossy link still delivers
+    // packets while whole frames fail to reassemble, and that is a very different fault from a
+    // server that has gone away.
+    private var lastPacketsReceived: UInt32 = 0
+    private var lastPacketProgressNs: Int64 = 0
     private let streamPresentationState = StreamPresentationState()
     private let keyframeErrorThreshold = 3
     private let keyframeRequestCooldownNs: UInt64 = 1_000_000_000
@@ -617,6 +622,8 @@ final class AppModel {
         connectedAtNs = 0
         lastDecodedFrames = 0
         lastDecodeProgressNs = 0
+        lastPacketsReceived = 0
+        lastPacketProgressNs = 0
         streamPresentationState.set(false)
         stopTracking()
         stopStatsTimer()
@@ -764,8 +771,20 @@ final class AppModel {
         guard connectionState == .streaming else { return }
         let now = VideoReceiver.monotonicNs()
 
+        // Is the link alive, independent of whether whole frames are completing? Wi-Fi radio
+        // contention drops packets in bursts — losing most of a frame's packets for seconds at a
+        // time — and while that lasts no frame reassembles even though the server is streaming
+        // normally. Treating that as a dead server tore down a working connection and reconnected
+        // straight back into the same conditions, which is worse than riding the loss out.
+        let packets = videoReceiver.packetsReceived
+        if packets != lastPacketsReceived {
+            lastPacketsReceived = packets
+            lastPacketProgressNs = now
+        }
+        let linkAlive = lastPacketProgressNs != 0 && now - lastPacketProgressNs < 2_000_000_000
+
         if videoReceiver.framesDelivered == 0 {
-            if connectedAtNs != 0, now - connectedAtNs > 5_000_000_000 {
+            if connectedAtNs != 0, now - connectedAtNs > 5_000_000_000, !linkAlive {
                 handleConnectionLost(reason: "No video from the server")
             }
             return
@@ -773,7 +792,13 @@ final class AppModel {
 
         let lastFrameNs = videoReceiver.lastFrameDeliveryTimeNs
         if lastFrameNs != 0, now - lastFrameNs > 2_000_000_000 {
-            handleConnectionLost(reason: "Server stopped streaming")
+            guard linkAlive else {
+                handleConnectionLost(reason: "Server stopped streaming")
+                return
+            }
+            // Packets are arriving but nothing reassembles: ask for a keyframe so recovery does
+            // not have to wait for the server's own interval, and keep the session.
+            requestKeyframe()
             return
         }
 
@@ -787,7 +812,7 @@ final class AppModel {
             lastDecodeProgressNs = now
             return
         }
-        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000 {
+        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000, !linkAlive {
             handleConnectionLost(reason: "Video stopped decoding")
         }
     }
