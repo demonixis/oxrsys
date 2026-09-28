@@ -81,6 +81,9 @@ final class VisionTrackingManager: @unchecked Sendable {
     private var running = false
     private var accessoryTrackingProvider: Any?
     private var accessoryAnchorLogCounter = 0
+    // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
+    // rather than on a timer that would usually miss them.
+    private var lastLoggedControllerInput: [String] = ["", ""]
     // Accessory anchors from the provider's async update stream, kept fresh per hand ([0]=left,
     // [1]=right). AccessoryTrackingProvider.latestAnchors does NOT update with the controller — it
     // returns the anchor captured at connect — so (unlike hand tracking) the live pose must come
@@ -221,6 +224,7 @@ final class VisionTrackingManager: @unchecked Sendable {
         storedAccessoryAnchors = [nil, nil]
         accessoryAnchorLock.unlock()
         lastHeadOrientation = nil
+        lastLoggedControllerInput = ["", ""]
         SpatialControllerSupport.resetDiagnostics()
         headVelocityEstimator.reset()
         gestureEmulator.reset()
@@ -438,6 +442,12 @@ final class VisionTrackingManager: @unchecked Sendable {
                 let predicted = accessoryProvider.predictAnchor(for: rightAnchor, at: timestamp)
                 snapshot.rightController = makeControllerState(from: predicted ?? rightAnchor, isLeftHand: false)
             }
+
+            // Button/axis diagnostics, printed on change so a press is caught between the 2 s
+            // pose logs. Poses streaming while every value here stays zero would place the break
+            // in the input read rather than anywhere downstream.
+            logControllerInputChange(snapshot.leftController, isLeftHand: true)
+            logControllerInputChange(snapshot.rightController, isLeftHand: false)
 
             accessoryAnchorLogCounter += 1
             if accessoryAnchorLogCounter % 180 == 1 {  // ~2 s; a CHANGING Lpos means it is tracking
@@ -697,6 +707,17 @@ final class VisionTrackingManager: @unchecked Sendable {
             return match
         }
         return spatial.count == 1 ? spatial.first : nil
+    }
+
+    private func logControllerInputChange(_ state: VisionControllerState?, isLeftHand: Bool) {
+        guard let state else { return }
+        let signature = String(format: "buttons=0x%04X trigger=%.2f grip=%.2f stick=(%.2f, %.2f)",
+                               state.buttonState, state.trigger, state.grip,
+                               state.thumbstick.x, state.thumbstick.y)
+        let index = isLeftHand ? 0 : 1
+        guard lastLoggedControllerInput[index] != signature else { return }
+        lastLoggedControllerInput[index] = signature
+        print("[InputDiag] \(isLeftHand ? "L" : "R") \(signature)")
     }
 
     private func makeControllerState(from anchor: AccessoryAnchor, isLeftHand: Bool) -> VisionControllerState {
