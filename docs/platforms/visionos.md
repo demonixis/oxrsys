@@ -98,6 +98,25 @@ Xcode strips an entitlement the profile does not grant instead of failing the bu
 successful build alone does not mean the app has it. Distribution signing may still require
 Apple's approval even where development signing does not.
 
+### Foveated Streaming entitlements
+
+Two sibling entitlements gate Apple's own `FoveatedStreaming` framework (present in the visionOS 27
+SDK), which is a session-based API for streaming spatial content from a PC, workstation or cloud
+endpoint - a different stack from this project's protocol, not a quality switch for it:
+
+- `com.apple.developer.foveated-streaming-session` (visionOS 26.4+) lets an app initiate such a
+  session. Verified granted by automatic signing on this team, in both profile and signature.
+- `com.apple.developer.foveated-streaming-provider` lets an app consume privacy-sensitive foveation
+  (gaze) data. **Not** granted automatically; Xcode refuses the build with "requires approval from
+  Apple to include in a profile".
+
+Neither is declared by default, because neither does anything until the framework is adopted.
+Declaring an unused entitlement only narrows where the app can be signed.
+
+Entitlement grants can be probed without a device or a deployment: add the key, run a signed build
+with `-allowProvisioningUpdates`, and read the resulting profile. An ungranted restricted
+entitlement fails the build naming the missing capability; a granted one appears in the profile.
+
 ## Local Network Discovery
 
 `Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast. Apple requires the
