@@ -113,9 +113,21 @@ endpoint - a different stack from this project's protocol, not a quality switch 
 Neither is declared by default, because neither does anything until the framework is adopted.
 Declaring an unused entitlement only narrows where the app can be signed.
 
-Entitlement grants can be probed without a device or a deployment: add the key, run a signed build
-with `-allowProvisioningUpdates`, and read the resulting profile. An ungranted restricted
-entitlement fails the build naming the missing capability; a granted one appears in the profile.
+Apple publishes no status page for a restricted entitlement request; the outcome arrives by email
+to the Apple ID that submitted it. `scripts/check_visionos_entitlements.sh` checks the grant
+directly instead, with no device and no deployment - Xcode negotiates a profile with Apple at
+signing time, so a signed build is the status check:
+
+```
+$ scripts/check_visionos_entitlements.sh
+ENTITLEMENT                                          STATUS
+com.apple.developer.low-latency-streaming            GRANTED
+com.apple.developer.foveated-streaming-session       GRANTED
+com.apple.developer.foveated-streaming-provider      NOT GRANTED (awaiting Apple approval)
+```
+
+It probes one key per build, because a single ungranted entitlement fails the whole build and
+would otherwise mask the state of every other key in the same file.
 
 ## Local Network Discovery
 
