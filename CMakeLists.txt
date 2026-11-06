@@ -174,6 +174,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestClientLiveness.cpp
     tests/TestConfig.cpp
     tests/TestControlReplies.cpp
+    tests/TestEncodedFrameStats.cpp
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
     tests/TestInputManager.cpp
