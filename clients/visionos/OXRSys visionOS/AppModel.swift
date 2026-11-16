@@ -823,8 +823,14 @@ final class AppModel {
                 return
             }
             // Packets are arriving but nothing reassembles: ask for a keyframe so recovery does
-            // not have to wait for the server's own interval, and keep the session.
-            requestKeyframe()
+            // not have to wait for the server's own interval, and keep the session. Share the
+            // decoder's cooldown so a long stall does not send a request on every tick.
+            if keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: UInt64(now),
+                cooldownNs: keyframeRequestCooldownNs
+            ) {
+                controlChannel.requestKeyframe(reason: KeyframeReason.streamRecovery.rawValue)
+            }
             return
         }
 
