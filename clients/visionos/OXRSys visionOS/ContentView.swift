@@ -214,9 +214,10 @@ struct ContentView: View {
         } else {
             guard appModel.immersiveSpaceState != .closed else { return }
             appModel.immersiveSpaceState = .inTransition
+            // Open the window first: visionOS terminates an app that is left without any scene.
+            restoreControlWindowIfNeeded()
             await dismissImmersiveSpace()
             appModel.immersiveSpaceDidClose()
-            restoreControlWindowIfNeeded()
         }
     }
 
