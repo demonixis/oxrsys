@@ -131,7 +131,9 @@ would otherwise mask the state of every other key in the same file.
 
 ## Local Network Discovery
 
-`Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast. Apple requires the
+`Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast, and once a second
+sends a unicast discovery request to the last server it streamed from and the saved direct host.
+Apple requires the
 restricted
 [`com.apple.developer.networking.multicast`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast)
 entitlement for multicast or broadcast UDP on visionOS. Before signing the device build, the signing

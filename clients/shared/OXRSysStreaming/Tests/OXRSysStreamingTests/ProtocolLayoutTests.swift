@@ -108,6 +108,72 @@ final class ProtocolLayoutTests: XCTestCase {
         client.stop()
     }
 
+    func testDiscoveryKeepsProbingKnownHostsUntilOneAnswers() throws {
+        let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        XCTAssertGreaterThanOrEqual(socket, 0)
+        guard socket >= 0 else { return }
+        defer { close(socket) }
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = OXRProtocol.controlPort.bigEndian
+        address.sin_addr.s_addr = INADDR_LOOPBACK.bigEndian
+        let bindResult = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                Darwin.bind(socket, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            throw XCTSkip("UDP control port \(OXRProtocol.controlPort) is already in use")
+        }
+        var timeout = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        // Like a runtime that is still busy with a previous client, ignore the first request and
+        // answer the next one.
+        let serverFinished = expectation(description: "mock server answered the second probe")
+        DispatchQueue.global(qos: .userInitiated).async {
+            for attempt in 0..<2 {
+                var request: UInt8 = 0
+                var sender = sockaddr_in()
+                var senderLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let received = withUnsafeMutablePointer(to: &sender) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                        recvfrom(socket, &request, MemoryLayout<UInt8>.size, 0,
+                                 socketAddress, &senderLength)
+                    }
+                }
+                guard received == MemoryLayout<UInt8>.size,
+                      request == MessageType.discoveryRequest.rawValue else { return }
+                guard attempt == 1 else { continue }
+
+                var announce = ServerAnnounce()
+                announce.refreshRateHz = 96
+                withUnsafeBytes(of: &announce) { bytes in
+                    withUnsafePointer(to: &sender) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                            _ = sendto(socket, bytes.baseAddress, bytes.count, 0,
+                                       socketAddress, senderLength)
+                        }
+                    }
+                }
+                serverFinished.fulfill()
+            }
+        }
+
+        let clientFinished = expectation(description: "client found the probed server")
+        let client = DiscoveryClient()
+        client.start(probeHosts: ["127.0.0.1"]) { server in
+            guard server.announce.refreshRateHz == 96 else { return }
+            XCTAssertEqual(server.address, "127.0.0.1")
+            clientFinished.fulfill()
+        }
+
+        wait(for: [serverFinished, clientFinished], timeout: 5)
+        client.stop()
+    }
+
     func testVideoAndControlLayoutsMatchCppWireFormat() {
         XCTAssertEqual(MemoryLayout<VideoPacketHeader>.size, 24)
         XCTAssertEqual(MemoryLayout<VideoPacketHeader>.offset(of: \.fecGroupLastPacketPayloadSize), 12)

@@ -182,6 +182,8 @@ private nonisolated final class PostFXState: @unchecked Sendable {
 @Observable
 final class AppModel {
     private static let directServerHostPreferenceKey = "visionOSDirectServerHost"
+    /// IPv4 address of the last server this client decoded video from, by either path.
+    private static let lastStreamingServerPreferenceKey = "visionOSLastStreamingServer"
 
     enum ConnectionState {
         case disconnected
@@ -270,6 +272,9 @@ final class AppModel {
     /// The ClientConnect of the current connection, resent until the first video packet arrives.
     /// UDP can lose it, and until it lands the server never starts streaming. nil once video flows.
     private var pendingClientConnect: ClientConnect?
+    /// Address of the current connection, remembered once its first frame decodes.
+    private var connectedServerAddress = ""
+    private var rememberedConnectedServer = false
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
     private var lastStatsTimeNs: Int64 = 0
@@ -479,7 +484,17 @@ final class AppModel {
         discoveredServer = nil
         statusText = "Searching for server..."
 
-        discovery.start { [weak self] server in
+        // Broadcast needs a restricted entitlement on visionOS, so also ask the servers this
+        // client already knows directly, once a second for as long as discovery runs.
+        var probeHosts: [String] = []
+        if let remembered = UserDefaults.standard.string(forKey: Self.lastStreamingServerPreferenceKey) {
+            probeHosts.append(remembered)
+        }
+        if let direct = DiscoveryClient.normalizedDirectHost(directServerHost), !probeHosts.contains(direct) {
+            probeHosts.append(direct)
+        }
+
+        discovery.start(probeHosts: probeHosts) { [weak self] server in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionState == .discovering else { return }
                 self.discoveredServer = server
@@ -632,6 +647,8 @@ final class AppModel {
         controlChannel.sendClientConnect(clientConnect)
         pendingClientConnect = clientConnect
         trackingSender.connect(serverIP: serverAddress)
+        connectedServerAddress = serverAddress
+        rememberedConnectedServer = false
 
         startStatsTimer()
         updateTrackingState()
@@ -865,6 +882,10 @@ final class AppModel {
         // (new decoder, new ARKit session) recovers it. Without this the headset sat on a frozen
         // frame for as long as the server kept sending.
         if framesDecoded != lastDecodedFrames {
+            if !rememberedConnectedServer {
+                rememberedConnectedServer = true
+                UserDefaults.standard.set(connectedServerAddress, forKey: Self.lastStreamingServerPreferenceKey)
+            }
             lastDecodedFrames = framesDecoded
             lastDecodeProgressNs = now
             return

@@ -24,6 +24,7 @@ public final class DiscoveryClient: @unchecked Sendable {
     private static let directDiscoveryAttempts = 3
     private static let directDiscoveryResolutionTimeout = DispatchTimeInterval.seconds(2)
     private static let directDiscoveryTimeoutMicroseconds: Int32 = 750_000
+    private static let probeIntervalNs: UInt64 = 1_000_000_000
 
     private final class IPv4Resolution: @unchecked Sendable {
         private let result = OSAllocatedUnfairLock<sockaddr_in?>(initialState: nil)
@@ -79,7 +80,12 @@ public final class DiscoveryClient: @unchecked Sendable {
         return host
     }
 
-    public func start(onServerFound: @escaping @Sendable (DiscoveredServer) -> Void) {
+    /// Listens for broadcast announces until stopped. Every second it also sends a unicast
+    /// DiscoveryRequest to each of `probeHosts` (IPv4 addresses or hostnames) from the same
+    /// socket, so a known runtime is found even where broadcast never arrives. A runtime answers
+    /// only while it is waiting for a client, so probing continues until one does.
+    public func start(probeHosts: [String] = [],
+                      onServerFound: @escaping @Sendable (DiscoveredServer) -> Void) {
         let shouldStart = state.withLock { state in
             if state.running {
                 return false
@@ -119,7 +125,8 @@ public final class DiscoveryClient: @unchecked Sendable {
                 return
             }
 
-            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            // Short enough to keep the once-a-second probes on schedule.
+            var tv = timeval(tv_sec: 0, tv_usec: 250_000)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
             let shouldContinue = state.withLock { state in
@@ -136,8 +143,29 @@ public final class DiscoveryClient: @unchecked Sendable {
             var buf = [UInt8](repeating: 0, count: 2048)
             var senderAddr = sockaddr_in()
             var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var probeTargets: [String: sockaddr_in] = [:]
+            var lastProbeNs: UInt64 = 0
 
             while isRunning() {
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if !probeHosts.isEmpty, lastProbeNs == 0 || nowNs - lastProbeNs >= Self.probeIntervalNs {
+                    lastProbeNs = nowNs
+                    for host in probeHosts {
+                        if probeTargets[host] == nil, var resolved = Self.resolveIPv4Address(host) {
+                            resolved.sin_port = OXRProtocol.controlPort.bigEndian
+                            probeTargets[host] = resolved
+                        }
+                        guard var target = probeTargets[host] else { continue }
+                        var request = MessageType.discoveryRequest.rawValue
+                        _ = withUnsafePointer(to: &target) { pointer in
+                            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                                sendto(fd, &request, MemoryLayout<UInt8>.size, 0, socketAddress,
+                                       socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                    }
+                }
+
                 senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = withUnsafeMutablePointer(to: &senderAddr) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
