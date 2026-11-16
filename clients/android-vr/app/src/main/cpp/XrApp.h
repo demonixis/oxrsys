@@ -22,6 +22,7 @@
 #include "NetworkReceiver.h"
 #include "QuestPassthroughAlphaPolicy.h"
 #include "QuestShellInteraction.h"
+#include "QuestStreamLink.h"
 #include "TrackingSender.h"
 #include "VideoDecoder.h"
 
@@ -303,6 +304,10 @@ private:
     std::atomic<protocol::VideoCodec> activeVideoCodec_{protocol::VideoCodec::H265};
     std::chrono::steady_clock::time_point connectionTime_;
     std::string shellStatusText_ = "Searching for runtime";
+    // Why the last session ended (a string literal), turned into shellHint_ on reconnect.
+    std::atomic<const char*> lastConnectionLossReason_{nullptr};
+    quest_link::ShellHint shellHint_;
+    char serverName_[64] = {};
 
     // Aspect-ratio-correct blit viewport (computed in OnServerFound)
     uint32_t blitWidth_ = 0;

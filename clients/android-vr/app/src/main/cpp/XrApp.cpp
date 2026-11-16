@@ -2429,6 +2429,7 @@ void XrApp::OnConnectionLost(const char* reason)
 
     LOGI("Connection lost: %s", reason != nullptr ? reason : "unspecified");
     shellStatusText_ = reason != nullptr ? reason : "Connection lost";
+    lastConnectionLossReason_.store(reason);
     connectionState_.store(ConnectionState::Disconnected);
     needsReconnect_.store(true);
 }
@@ -2736,6 +2737,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     videoHeight_ = server.renderHeight;
     strncpy(serverIp_, serverIp, sizeof(serverIp_) - 1);
     serverIp_[sizeof(serverIp_) - 1] = '\0';
+    strncpy(serverName_, server.serverName, sizeof(serverName_) - 1);
+    serverName_[sizeof(serverName_) - 1] = '\0';
     connectionTime_ = std::chrono::steady_clock::now();
 
     serverFoveatedEncodingEnabled_ =
@@ -3848,6 +3851,9 @@ void XrApp::RunFrame()
     if (needsReconnect_.load())
     {
         needsReconnect_.store(false);
+        // Keep the reason on the shell through the reconnect, until video plays again.
+        shellHint_ = quest_link::HintForConnectionLoss(lastConnectionLossReason_.exchange(nullptr),
+                                                       serverName_);
         LOGI("Reconnecting to server...");
         ResetConnection("connection lost");
         StartNetworking();
@@ -4341,6 +4347,7 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
                         }
                         hasVideoTexture_ = true;
                         lastVideoFrameTime_ = std::chrono::steady_clock::now();
+                        shellHint_ = {};
                         if (transportMode_ == TransportMode::WifiUdp)
                         {
                             RememberWifiServer(serverIp_);
@@ -4746,6 +4753,10 @@ void XrApp::RenderShellToSwapchain(int eye, bool transparentBackground)
         : "MODE 3D GRID";
     AppendPanelText(triangles, shellPanelLayout_, -0.335f, 0.015f, 0.0055f,
                     modeText, dimText);
+    AppendPanelText(triangles, shellPanelLayout_, -0.335f, -0.038f, 0.0042f,
+                    UppercaseAscii(shellHint_.line1, quest_link::ShellHintLineChars), text);
+    AppendPanelText(triangles, shellPanelLayout_, -0.335f, -0.072f, 0.0042f,
+                    UppercaseAscii(shellHint_.line2, quest_link::ShellHintLineChars), text);
     AppendPanelTextCentered(triangles, shellPanelLayout_,
                             shellPanelLayout_.buttons[0].centerX,
                             shellPanelLayout_.buttons[0].centerY,
