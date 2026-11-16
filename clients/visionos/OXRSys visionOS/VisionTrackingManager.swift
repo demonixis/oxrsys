@@ -90,6 +90,11 @@ final class VisionTrackingManager: @unchecked Sendable {
     // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
     // rather than on a timer that would usually miss them.
     private var lastLoggedControllerInput: [String] = ["", ""]
+    /// Each hand's last controller input; a controller publishes a new state only when it changes.
+    private var lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
+    /// The spatial controllers the running accessory provider was built from, or nil while a
+    /// session start is still building it. A different set means a controller paired or left.
+    private var trackedSpatialControllers: [GCController]?
     // Accessory anchors from the provider's async update stream, kept fresh per hand ([0]=left,
     // [1]=right). AccessoryTrackingProvider.latestAnchors does NOT update with the controller — it
     // returns the anchor captured at connect — so (unlike hand tracking) the live pose must come
@@ -242,6 +247,8 @@ final class VisionTrackingManager: @unchecked Sendable {
         accessoryAnchorLock.unlock()
         lastHeadOrientation = nil
         lastLoggedControllerInput = ["", ""]
+        lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
+        trackedSpatialControllers = nil
         SpatialControllerSupport.resetDiagnostics()
         headVelocityEstimator.reset()
         gestureEmulator.reset()
@@ -339,13 +346,36 @@ final class VisionTrackingManager: @unchecked Sendable {
         return []
     }
 
+    private static func spatialControllers() -> [GCController] {
+        GCController.controllers().filter { $0.productCategory == GCProductCategorySpatialController }
+    }
+
+    /// The accessory provider list is fixed when the session runs, so a controller that pairs or
+    /// leaves mid-session needs the session run again with a rebuilt provider. World and hand
+    /// tracking keep running. Must be called on `queue`.
+    private func rerunSessionIfControllersChanged() {
+        guard AccessoryTrackingProvider.isSupported,
+              let tracked = trackedSpatialControllers,
+              Self.spatialControllers() != tracked else { return }
+        print("[VisionTracking] Spatial controllers changed; rebuilding accessory tracking")
+        trackedSpatialControllers = nil
+        accessoryConsumeTask?.cancel()
+        accessoryConsumeTask = nil
+        accessoryAnchorLock.lock()
+        storedAccessoryAnchors = [nil, nil]
+        accessoryAnchorLock.unlock()
+        let generation = sessionGeneration
+        runTask = Task { [weak self] in
+            await self?.runSession(generation: generation)
+        }
+    }
+
     @available(visionOS 26.0, *)
     private func makeAccessoryTrackingProvider() async -> AccessoryTrackingProvider? {
         // Only spatial controllers (e.g. PSVR2 Sense) can be tracked as accessories; a regular
         // gamepad (Xbox) is not one, and Accessory(device:) would just throw for it.
-        let controllers = GCController.controllers().filter {
-            $0.productCategory == GCProductCategorySpatialController
-        }
+        let controllers = Self.spatialControllers()
+        queue.sync { trackedSpatialControllers = controllers }
         print("[VisionTracking] spatial controllers detected: \(controllers.count) "
               + "\(controllers.map { $0.vendorName ?? "?" })")
         guard !controllers.isEmpty else { return nil }
@@ -388,6 +418,7 @@ final class VisionTrackingManager: @unchecked Sendable {
 
     private func sampleTracking() {
         guard running else { return }
+        rerunSessionIfControllersChanged()
         let timestamp = CACurrentMediaTime()
         guard let deviceAnchor = worldTracking.queryDeviceAnchor(atTimestamp: timestamp) else {
             headVelocityEstimator.reset()
@@ -761,10 +792,15 @@ final class VisionTrackingManager: @unchecked Sendable {
             * SpatialControllerSupport.gripCorrection(isLeftHand: isLeftHand))
 
         // PSVR2 Sense buttons/trigger/grip/thumbstick, mapped to Meta Touch (Quest 2) per hand.
-        var input = SpatialControllerSupport.Input()
+        let hand = isLeftHand ? 0 : 1
         if let controller = liveController(for: anchor, isLeftHand: isLeftHand) {
-            input = SpatialControllerSupport.input(from: controller, isLeftHand: isLeftHand)
+            if let next = SpatialControllerSupport.nextInput(from: controller, isLeftHand: isLeftHand) {
+                lastControllerInput[hand] = next
+            }
+        } else {
+            lastControllerInput[hand] = SpatialControllerSupport.Input()
         }
+        let input = lastControllerInput[hand]
 
         var state = VisionControllerState(
             position: position,
