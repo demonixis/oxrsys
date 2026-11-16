@@ -15,6 +15,7 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -39,6 +40,8 @@ public class NativeActivity extends android.app.NativeActivity
     private boolean usbReceiverRegistered = false;
     private ConnectivityManager connectivityManager;
     private Network usbNetwork; // Only touched on the network callback thread.
+    private WifiManager.WifiLock wifiLock;
+    private WifiManager.MulticastLock multicastLock;
 
     static
     {
@@ -116,6 +119,7 @@ public class NativeActivity extends android.app.NativeActivity
     protected void onCreate(Bundle savedInstanceState)
     {
         Log.i(TAG, "onCreate");
+        initializeWifiLocks();
         initializeUsbPermissionHandling();
         registerUsbNetworkCallback();
         super.onCreate(savedInstanceState);
@@ -136,6 +140,7 @@ public class NativeActivity extends android.app.NativeActivity
     {
         Log.i(TAG, "onResume");
         super.onResume();
+        acquireWifiLocks();
         probeUsbPermissionTargets(getIntent());
     }
 
@@ -143,6 +148,7 @@ public class NativeActivity extends android.app.NativeActivity
     protected void onPause()
     {
         Log.i(TAG, "onPause");
+        releaseWifiLocks();
         super.onPause();
     }
 
@@ -162,6 +168,44 @@ public class NativeActivity extends android.app.NativeActivity
             nativeSetUsbNetwork(0);
         }
         super.onDestroy();
+    }
+
+    /**
+     * Keeps Wi-Fi out of power save while the app streams or discovers: power-save beacon
+     * intervals add latency and burst loss, and can filter the runtime's broadcast beacon.
+     */
+    private void initializeWifiLocks()
+    {
+        WifiManager wifiManager = (WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+        if (wifiManager == null)
+        {
+            Log.w(TAG, "WifiManager unavailable; Wi-Fi locks disabled");
+            return;
+        }
+        wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, TAG);
+        wifiLock.setReferenceCounted(false);
+        multicastLock = wifiManager.createMulticastLock(TAG);
+        multicastLock.setReferenceCounted(false);
+    }
+
+    private void acquireWifiLocks()
+    {
+        if (wifiLock != null)
+        {
+            wifiLock.acquire();
+            multicastLock.acquire();
+            Log.i(TAG, "Wi-Fi low-latency and multicast locks acquired");
+        }
+    }
+
+    private void releaseWifiLocks()
+    {
+        if (wifiLock != null)
+        {
+            wifiLock.release();
+            multicastLock.release();
+            Log.i(TAG, "Wi-Fi locks released");
+        }
     }
 
     private void initializeUsbPermissionHandling()
