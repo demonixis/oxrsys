@@ -22,6 +22,7 @@
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
 #include "KeyframeRequestPolicy.h"
+#include "NackRetransmitCache.h"
 #include "StreamingAbr.h"
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingFrameQueue.h"
@@ -102,20 +103,6 @@ public:
 private:
     using SocketHandle = oxrsys::runtime_socket::SocketHandle;
 
-    struct CachedPacket
-    {
-        std::array<uint8_t, oxr::protocol::VIDEO_PACKET_SIZE> data = {};
-        size_t size = 0;
-    };
-
-    struct CachedFrame
-    {
-        uint32_t frameIndex = 0;
-        uint16_t packetCount = 0;
-        bool complete = false;
-        std::vector<CachedPacket> packets;
-    };
-
     struct EncodedNalUnit
     {
         std::vector<uint8_t> tcpPayload; // TcpVideoNalHeader followed by Annex-B NAL bytes
@@ -165,10 +152,8 @@ private:
         bool videoUsesTcp = false;
         bool acceptingPackets = false;
 
-        // Ring buffer of recently sent frames for NACK retransmission
-        static constexpr size_t MaxCachedFrames = 5;
-        std::array<CachedFrame, MaxCachedFrames> cachedFrames;
-        size_t cacheWriteIndex = 0;
+        // Recently sent packets for NACK retransmission
+        oxrsys::NackRetransmitCache nackCache;
     };
 
     void BroadcastThread();

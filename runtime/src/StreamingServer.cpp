@@ -1805,6 +1805,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     }
     {
         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.Clear();
         packetDispatchState_->clientIp = ipStr;
         packetDispatchState_->videoSocket = videoSocket_;
         packetDispatchState_->videoUsesTcp = false;
@@ -2377,6 +2378,7 @@ void StreamingServer::HandleClientDisconnect()
 
     {
         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.Clear();
         packetDispatchState_->clientIp.clear();
         packetDispatchState_->videoSocket = videoSocket_;
         packetDispatchState_->videoUsesTcp = false;
@@ -3405,20 +3407,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
     size_t cacheIndex = 0;
     {
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
-        cacheIndex = dispatchState->cacheWriteIndex % PacketDispatchState::MaxCachedFrames;
-        CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-        cachedFrame.frameIndex = frameIndex;
-        cachedFrame.packetCount = totalPackets;
-        cachedFrame.complete = false;
-        if (cachedFrame.packets.size() < totalPackets)
-        {
-            cachedFrame.packets.resize(totalPackets);
-        }
-        for (size_t i = 0; i < totalPackets; ++i)
-        {
-            cachedFrame.packets[i].size = 0;
-        }
-        dispatchState->cacheWriteIndex++;
+        cacheIndex = dispatchState->nackCache.BeginNal(frameIndex, totalPackets);
     }
 
     // Collect per-packet payload pointers and sizes for FEC generation
@@ -3468,13 +3457,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         // once all packets have been copied.
         {
             std::lock_guard<std::mutex> lock(dispatchState->mutex);
-            CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-            if (cachedFrame.frameIndex == frameIndex && i < cachedFrame.packets.size())
-            {
-                CachedPacket& packet = cachedFrame.packets[i];
-                memcpy(packet.data.data(), packetBuffer, packetSize);
-                packet.size = packetSize;
-            }
+            dispatchState->nackCache.StorePacket(cacheIndex, frameIndex, i, packetBuffer, packetSize);
         }
 
         offset += payloadSize;
@@ -3528,11 +3511,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
 
     {
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
-        CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-        if (cachedFrame.frameIndex == frameIndex)
-        {
-            cachedFrame.complete = true;
-        }
+        dispatchState->nackCache.CompleteNal(cacheIndex, frameIndex);
     }
 }
 
@@ -3620,15 +3599,9 @@ void StreamingServer::MarkTcpVideoSendFailed(
 
 void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& request)
 {
-    struct RetransmitPacket
-    {
-        std::array<uint8_t, oxr::protocol::VIDEO_PACKET_SIZE> data = {};
-        size_t size = 0;
-    };
-
     std::string clientIp;
     SocketHandle videoSocket = oxrsys::runtime_socket::InvalidSocket;
-    std::vector<RetransmitPacket> retransmitPackets;
+    std::vector<oxrsys::NackRetransmitCache::Packet> retransmitPackets;
     retransmitPackets.reserve(static_cast<size_t>(std::popcount(request.missingBitmask)));
 
     {
@@ -3639,44 +3612,11 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
             return;
         }
 
-        const CachedFrame* cached = nullptr;
-        for (size_t i = 0; i < PacketDispatchState::MaxCachedFrames; i++)
-        {
-            if (packetDispatchState_->cachedFrames[i].frameIndex == request.frameIndex &&
-                packetDispatchState_->cachedFrames[i].packetCount == request.totalPackets &&
-                packetDispatchState_->cachedFrames[i].complete &&
-                !packetDispatchState_->cachedFrames[i].packets.empty())
-            {
-                cached = &packetDispatchState_->cachedFrames[i];
-                break;
-            }
-        }
-
-        if (cached == nullptr)
+        if (!packetDispatchState_->nackCache.CollectRetransmits(request, SteadyClockNowNs(),
+                                                                retransmitPackets))
         {
             spdlog::debug("StreamingServer: NACK for frame {} but not in cache", request.frameIndex);
             return;
-        }
-
-        for (uint32_t bit = 0; bit < 64; bit++)
-        {
-            if (!(request.missingBitmask & (1ULL << bit)))
-            {
-                continue;
-            }
-
-            uint32_t pktIdx = request.packetIndexStart + bit;
-            if (pktIdx >= cached->packetCount ||
-                pktIdx >= cached->packets.size() ||
-                cached->packets[pktIdx].size == 0)
-            {
-                continue;
-            }
-
-            RetransmitPacket packet = {};
-            packet.size = cached->packets[pktIdx].size;
-            memcpy(packet.data.data(), cached->packets[pktIdx].data.data(), packet.size);
-            retransmitPackets.push_back(packet);
         }
 
         clientIp = packetDispatchState_->clientIp;
@@ -3694,7 +3634,7 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
     inet_pton(AF_INET, clientIp.c_str(), &destAddr.sin_addr);
 
     uint32_t retransmitted = 0;
-    for (const RetransmitPacket& packet : retransmitPackets)
+    for (const oxrsys::NackRetransmitCache::Packet& packet : retransmitPackets)
     {
         oxrsys::runtime_socket::SendTo(videoSocket,
                                        packet.data.data(),
