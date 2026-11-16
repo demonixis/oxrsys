@@ -157,6 +157,10 @@ static float2 displayToStereoUV(float2 eyeUV,
     return float2(sourceUV.x * 0.5 + eyeOffset, sourceUV.y);
 }
 
+static float3 srgbToLinear(float3 c) {
+    return select(pow((c + 0.055) / 1.055, float3(2.4)), c / 12.92, c <= float3(0.04045));
+}
+
 fragment float4 stereoImmersiveFragment(
     StereoVertexOut in [[stage_in]],
     texture2d<float> lumaTexture [[texture(0)]],
@@ -227,6 +231,8 @@ fragment float4 stereoImmersiveFragment(
     float3 rgb = float3(luma + 1.5748 * cr,
                         luma - 0.1873 * cb - 0.4681 * cr,
                         luma + 1.8556 * cb);
-    rgb = clamp(rgb, 0.0, 1.0) * postfx.brightness;
+    // The video carries sRGB-encoded values; the compositor drawable encodes on write, so
+    // linearize first or the gamma is applied twice and the image looks washed out.
+    rgb = srgbToLinear(clamp(rgb, 0.0, 1.0)) * postfx.brightness;
     return float4(mix(rgb, float3(1.0), ringAlpha), 1.0);
 }
