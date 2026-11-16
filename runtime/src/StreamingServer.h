@@ -228,6 +228,7 @@ private:
     bool StartUsbTcpListeners();
     void SendUsbDisconnectBestEffort();
     void SendWifiDisconnectBestEffort();
+    bool WifiDiscoveryHeld() const;
     void StopUsbTcpSockets();
 
     std::atomic<State> state_{State::Stopped};
@@ -378,6 +379,8 @@ private:
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
     // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
     std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;
+    std::atomic<bool> peerToPeerAdvertised_{false};
+    std::atomic<int64_t> wifiDiscoveryHoldUntilNs_{0};
     GraphicsContext graphicsContext_ = {};
 
     // Frame sending state

@@ -50,4 +50,14 @@ inline bool Unframe(const uint8_t* frame, size_t frameSize, Channel& channel,
     return true;
 }
 
+// How long the server holds back its Wi-Fi discovery answers after starting, unless the link's
+// Bonjour service is advertised sooner. A headset that hears a Wi-Fi server before it can see the
+// link connects over Wi-Fi and stays there for the session.
+constexpr int64_t kWifiDiscoveryHoldNs = 2'000'000'000;
+
+inline bool WifiDiscoveryHeld(bool linkAdvertised, int64_t nowNs, int64_t holdUntilNs)
+{
+    return !linkAdvertised && nowNs < holdUntilNs;
+}
+
 } // namespace oxrsys::peer_to_peer

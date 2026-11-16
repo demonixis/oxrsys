@@ -3,6 +3,7 @@
 #include "StreamingServer.h"
 #include "Config.h"
 #include "PeerToPeerBridge.h"
+#include "PeerToPeerFraming.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
 #include "RuntimeStatus.h"
@@ -786,6 +787,23 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         usbAdbEnabled_ = false;
     }
 
+    // Started before discovery, which holds back its Wi-Fi answers until the link is advertised.
+    peerToPeerAdvertised_.store(false);
+    wifiDiscoveryHoldUntilNs_.store(0);
+    if (config.wifiPeerToPeer && config.streamingTransport == "wifi")
+    {
+        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
+        if (peerToPeerBridge_->Start([this] { peerToPeerAdvertised_.store(true); }))
+        {
+            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
+        }
+        else
+        {
+            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
+            peerToPeerBridge_.reset();
+        }
+    }
+
     if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
     {
         std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
@@ -797,16 +815,6 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     controlThread_ = std::thread(&StreamingServer::ControlThread, this);
     videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
     encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
-
-    if (config.wifiPeerToPeer && config.streamingTransport == "wifi")
-    {
-        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
-        if (!peerToPeerBridge_->Start())
-        {
-            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
-            peerToPeerBridge_.reset();
-        }
-    }
 
     std::string ip = GetLocalIpAddress();
     spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
@@ -913,6 +921,12 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     return true;
 }
 
+bool StreamingServer::WifiDiscoveryHeld() const
+{
+    return oxrsys::peer_to_peer::WifiDiscoveryHeld(peerToPeerAdvertised_.load(), SteadyClockNowNs(),
+                                                   wifiDiscoveryHoldUntilNs_.load());
+}
+
 void StreamingServer::BroadcastThread()
 {
     oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
@@ -950,6 +964,12 @@ void StreamingServer::BroadcastThread()
                 }
                 freeifaddrs(interfaces);
             }
+        }
+
+        if (WifiDiscoveryHeld())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
         }
 
         oxrsys::runtime_socket::SendTo(broadcastSocket_, &announce, sizeof(announce), 0,
@@ -1104,7 +1124,7 @@ void StreamingServer::ControlThread()
             // Direct discovery is the unicast fallback for Apple clients that cannot receive the
             // UDP broadcast beacon. Keep it append-only and side-effect-free: the normal
             // ClientConnect handshake still selects codecs, capabilities, and stream state.
-            if (wifiEnabled_ && state_.load() == State::Broadcasting)
+            if (wifiEnabled_ && state_.load() == State::Broadcasting && !WifiDiscoveryHeld())
             {
                 const oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
                 oxrsys::runtime_socket::SendTo(controlSocket_,

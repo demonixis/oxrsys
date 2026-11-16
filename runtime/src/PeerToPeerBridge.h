@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 
 // Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi".
@@ -27,7 +28,8 @@ public:
     PeerToPeerBridge& operator=(const PeerToPeerBridge&) = delete;
 
     // Starts the listener and its Bonjour advertisement. False if the listener cannot be created.
-    bool Start();
+    // onAdvertised runs on the bridge queue once the Bonjour service is advertised.
+    bool Start(std::function<void()> onAdvertised);
     // Cancels the listener and the connection and closes the loopback sockets. Idempotent.
     void Stop();
 

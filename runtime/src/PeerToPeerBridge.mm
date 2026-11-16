@@ -417,7 +417,7 @@ PeerToPeerBridge::~PeerToPeerBridge()
     Stop();
 }
 
-bool PeerToPeerBridge::Start()
+bool PeerToPeerBridge::Start(std::function<void()> onAdvertised)
 {
     if (state_->queue != nullptr)
     {
@@ -473,6 +473,10 @@ bool PeerToPeerBridge::Start()
                 spdlog::info("PeerToPeerBridge: {} Bonjour service '{}' type {}",
                              added ? "advertising" : "stopped advertising",
                              name != nullptr ? name : "", kServiceType);
+                if (added)
+                {
+                    onAdvertised();
+                }
             });
         nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
             HandleNewConnection(state, connection);
