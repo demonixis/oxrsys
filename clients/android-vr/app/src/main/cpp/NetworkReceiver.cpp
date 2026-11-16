@@ -375,6 +375,7 @@ void NetworkReceiver::PublishReassemblyStats(const QuestFrameReassembler& reasse
     framesDropped_.store(reassembler.FramesDropped());
     fecRecoveries_.store(reassembler.FecRecoveries());
     nacksSent_.store(reassembler.NacksSent());
+    awaitingKeyframe_.store(reassembler.AwaitingKeyframe());
 }
 
 void NetworkReceiver::DeliverReassembledFrame(const uint8_t* data, size_t size,

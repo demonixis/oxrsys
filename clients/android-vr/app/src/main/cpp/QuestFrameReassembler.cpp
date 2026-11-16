@@ -115,6 +115,7 @@ void QuestFrameReassembler::Abandon(Slot& slot)
                        slot.frameIndex, slot.receivedPackets, slot.totalPackets, slot.nackRounds);
     }
     slot.active = false;
+    awaitingKeyframe_ = true;
 }
 
 void QuestFrameReassembler::DropAll()
@@ -253,6 +254,14 @@ void QuestFrameReassembler::Flush(int64_t nowNs)
 
 void QuestFrameReassembler::Deliver(Slot& slot)
 {
+    if (awaitingKeyframe_ && (slot.flags & protocol::VIDEO_FLAG_KEYFRAME) == 0)
+    {
+        // This frame references a lost one; decoding it would only spread corruption.
+        slot.active = false;
+        return;
+    }
+    awaitingKeyframe_ = false;
+
     size_t totalSize = 0;
     for (uint32_t i = 0; i < slot.totalPackets; i++)
     {

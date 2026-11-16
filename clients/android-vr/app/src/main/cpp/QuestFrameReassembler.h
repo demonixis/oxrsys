@@ -18,7 +18,8 @@ namespace oxr
  *
  * Keeps a few frames in flight so a late or retransmitted packet completes its own frame instead
  * of resetting a newer one, asks for retransmission while the server still caches the frame, and
- * delivers frames in frame-index order. A frame that cannot be completed in time is abandoned.
+ * delivers frames in frame-index order. A frame that cannot be completed in time is abandoned,
+ * and because later frames reference it, nothing more is delivered until the next keyframe.
  * Not thread-safe: one receive thread owns it.
  */
 class QuestFrameReassembler
@@ -52,6 +53,8 @@ public:
     uint32_t FramesDropped() const { return framesDropped_; }
     uint32_t FecRecoveries() const { return fecRecoveries_; }
     uint32_t NacksSent() const { return nacksSent_; }
+    // True after a frame was abandoned and until the next keyframe is delivered.
+    bool AwaitingKeyframe() const { return awaitingKeyframe_; }
 
 private:
     struct Slot
@@ -94,6 +97,7 @@ private:
     std::vector<uint8_t> compactedData_;
     bool hasNewestFrame_ = false;
     uint32_t newestFrameIndex_ = 0;
+    bool awaitingKeyframe_ = false;
     uint32_t framesDelivered_ = 0;
     uint32_t framesDropped_ = 0;
     uint32_t fecRecoveries_ = 0;

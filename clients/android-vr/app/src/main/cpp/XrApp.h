@@ -408,6 +408,8 @@ private:
     // Diagnostic counters
     uint32_t nalUnitsReceived_ = 0;
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
+    // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
+    std::atomic<bool> decoderAwaitingKeyframe_{false};
     uint32_t decodedFrameCount_ = 0;
 
     struct ShellControllerInput

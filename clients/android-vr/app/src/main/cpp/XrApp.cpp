@@ -82,6 +82,8 @@ namespace
 
 constexpr auto kUsbAdbRetryInterval = std::chrono::seconds(1);
 constexpr uint32_t kUsbAdbRetryLogInterval = 10;
+// The server coalesces keyframe requests; spacing them lets one IDR arrive before asking again.
+constexpr auto kKeyframeRequestCooldown = std::chrono::milliseconds(150);
 
 const char* VideoCodecName(oxr::protocol::VideoCodec codec)
 {
@@ -2358,6 +2360,7 @@ void XrApp::ResetConnection(const char* reason)
     latencySamples_ = {};
     nalUnitsReceived_ = 0;
     pendingDecoderSubmitFailures_.store(0);
+    decoderAwaitingKeyframe_.store(false);
     decodedFrameCount_ = 0;
 }
 
@@ -3465,7 +3468,7 @@ void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
 
     auto now = std::chrono::steady_clock::now();
     if (lastKeyframeRequestTime_.time_since_epoch().count() != 0 &&
-        now - lastKeyframeRequestTime_ < std::chrono::milliseconds(100))
+        now - lastKeyframeRequestTime_ < kKeyframeRequestCooldown)
     {
         return;
     }
@@ -3708,12 +3711,20 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         activeVideoCodec_.store(videoCodec);
     }
 
+    const bool keyframe = (flags & protocol::VIDEO_FLAG_KEYFRAME) != 0;
+    if (decoderAwaitingKeyframe_.load() && !keyframe)
+    {
+        // A frame the decoder never received is referenced by this one.
+        return;
+    }
+
     if (videoDecoder_ && videoDecoder_->IsInitialized())
     {
         const bool alphaBlend = (flags & protocol::VIDEO_FLAG_ALPHA_BLEND) != 0;
         streamHasPackedAlpha_.store((flags & protocol::VIDEO_FLAG_PACKED_ALPHA) != 0);
         bool submitted = videoDecoder_->SubmitNalUnit(
             data, size, timestampNs / 1000, receiveTimeNs, alphaBlend);
+        decoderAwaitingKeyframe_.store(!submitted);
         if (!submitted)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
@@ -4024,24 +4035,21 @@ void XrApp::RunFrame()
     {
         uint32_t droppedFrames = networkReceiver_->GetFramesDropped();
         auto now = std::chrono::steady_clock::now();
-        if (pendingDecoderSubmitFailures_.load() > 0 &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
+        // A lost frame breaks the reference chain: frames are held back until a keyframe, so keep
+        // asking for one (spaced by the cooldown) in case a request or the IDR itself is lost.
+        if ((decoderAwaitingKeyframe_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
+            now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
         {
-            const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0);
+            const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0) +
+                                    (droppedFrames - lastObservedDroppedFrames_);
             RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS, losses);
+            lastObservedDroppedFrames_ = droppedFrames;
         }
-        if (droppedFrames > lastObservedDroppedFrames_ &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
-        {
-            RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS,
-                            droppedFrames - lastObservedDroppedFrames_);
-        }
-        lastObservedDroppedFrames_ = droppedFrames;
 
         auto sinceVideo = now - lastVideoFrameTime_;
         if (IsConnected() && hasVideoTexture_ &&
             sinceVideo >= std::chrono::milliseconds(200) &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
+            now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
         {
             RequestKeyframe(protocol::KEYFRAME_REASON_DECODE_STALL,
                             static_cast<uint32_t>(
