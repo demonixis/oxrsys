@@ -267,6 +267,9 @@ final class AppModel {
     /// When the stream started, so the watchdog can distinguish "video never arrived" from
     /// "video stopped". 0 while disconnected.
     private var connectedAtNs: Int64 = 0
+    /// The ClientConnect of the current connection, resent until the first video packet arrives.
+    /// UDP can lose it, and until it lands the server never starts streaming. nil once video flows.
+    private var pendingClientConnect: ClientConnect?
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
     private var lastStatsTimeNs: Int64 = 0
@@ -621,11 +624,13 @@ final class AppModel {
                 self?.handleConnectionLost(reason: "The server ended the session")
             }
         })
-        controlChannel.sendClientConnect(DiscoveryClient.makeClientConnect(
+        let clientConnect = DiscoveryClient.makeClientConnect(
             deviceName: "OXRSys visionOS",
             refreshRateHz: UInt32(refreshRateHz),
             clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding
-        ))
+        )
+        controlChannel.sendClientConnect(clientConnect)
+        pendingClientConnect = clientConnect
         trackingSender.connect(serverIP: serverAddress)
 
         startStatsTimer()
@@ -651,6 +656,7 @@ final class AppModel {
             shouldAutoReconnect = false
         }
         connectedAtNs = 0
+        pendingClientConnect = nil
         lastDecodedFrames = 0
         lastDecodeProgressNs = 0
         lastPacketsReceived = 0
@@ -817,8 +823,19 @@ final class AppModel {
         }
         let linkAlive = lastPacketProgressNs != 0 && now - lastPacketProgressNs < 2_000_000_000
 
+        // Until the first video packet arrives, resend ClientConnect on every 500 ms health tick.
+        // The server treats a repeat from the same address as the same client.
+        if let clientConnect = pendingClientConnect {
+            if packets == 0 {
+                controlChannel.sendClientConnect(clientConnect)
+            } else {
+                pendingClientConnect = nil
+            }
+        }
+
         if videoReceiver.framesDelivered == 0 {
-            if connectedAtNs != 0, now - connectedAtNs > 5_000_000_000, !linkAlive {
+            // Bounded: after 10 s without any video, go back to discovery.
+            if connectedAtNs != 0, now - connectedAtNs > 10_000_000_000, !linkAlive {
                 handleConnectionLost(reason: "No video from the server")
             }
             return
