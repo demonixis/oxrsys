@@ -38,7 +38,7 @@ public final class FrameReassembler {
     /// An incomplete group is abandoned this long after its first packet arrived.
     static let abandonAfterNs: Int64 = 80_000_000
     /// ...or when the stream has moved this many frames past it.
-    static let maxFrameLag: Int32 = 3
+    static let maxFrameLag: Int32 = 6
     /// A keyframe packet this many frames behind the newest one means the server restarted its
     /// numbering (it resets to 0, with forced keyframes, whenever it rebuilds the encoder).
     static let streamRestartDistance: Int32 = 32
