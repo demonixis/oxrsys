@@ -4,7 +4,8 @@
 //
 // The server sends each NAL unit of an encoded frame as its own packet group: every group shares
 // the frame index, carries its own packet count, and is followed by one XOR parity packet per
-// FEC group. Server frame indices may skip (frames dropped before sending), so a gap in indices
+// FEC group. A keyframe's parameter sets are one-packet groups under the same frame index, so a
+// finished group's key may legitimately reappear for the next NAL unit of that frame. Server frame indices may skip (frames dropped before sending), so a gap in indices
 // is not a loss. Several groups are reassembled at once in a small, bounded set of slots and are
 // delivered strictly in order. Missing packets are requested with the existing NackRequest
 // message; a group that still cannot complete is abandoned, never delivered with holes, and every
@@ -48,6 +49,12 @@ public final class FrameReassembler {
     private struct GroupKey: Equatable {
         let frameIndex: UInt32
         let totalPackets: UInt16
+    }
+
+    private struct RetiredGroup {
+        let key: GroupKey
+        /// Retransmits may still arrive for a group that sent NACKs.
+        let mayReceiveRetransmits: Bool
     }
 
     private final class Slot {
@@ -152,8 +159,8 @@ public final class FrameReassembler {
     private var newestFrameIndex: UInt32?
     /// Newest frame index already delivered or abandoned. Older packets are late and ignored.
     private var retiredFrameIndex: UInt32?
-    /// Recently finished groups, so a late or retransmitted packet cannot reopen one.
-    private var retiredKeys: [GroupKey] = []
+    /// Recently finished groups, so trailing parity or a late retransmit cannot reopen one.
+    private var retiredGroups: [RetiredGroup] = []
 
     /// - Parameters:
     ///   - onFrame: a complete NAL unit, in stream order.
@@ -177,22 +184,26 @@ public final class FrameReassembler {
             print("[VideoRecv] Frame index jumped back from \(newest) to \(header.frameIndex); treating it as a new stream")
             restart()
         }
-        if retiredKeys.contains(key) {
-            return
-        }
         if let retired = retiredFrameIndex, Self.distance(header.frameIndex, from: retired) < 0 {
             return
         }
 
+        let isFec = header.flags & VideoFlags.fec != 0
         let slot: Slot
         if let existing = slots.first(where: { $0.key == key }) {
             slot = existing
         } else {
+            // A finished group's parity follows its data, and retransmits follow only its NACKs.
+            // The frame's next NAL unit with the same key starts at its first packet.
+            if let retired = retiredGroups.last(where: { $0.key == key }),
+               isFec || retired.mayReceiveRetransmits || header.packetIndex != 0 {
+                return
+            }
             guard let opened = openSlot(key: key, header: header, nowNs: nowNs) else { return }
             slot = opened
         }
 
-        if header.flags & VideoFlags.fec != 0 {
+        if isFec {
             let group = Int(header.packetIndex)
             guard group < slot.fecGroupCount, !slot.fecReceived[group] else { return }
             let length = min(payload.count, OXRProtocol.maxPacketPayload)
@@ -291,7 +302,7 @@ public final class FrameReassembler {
         while let first = slots.first {
             if first.isComplete {
                 deliver(first)
-                retire(first)
+                retire(first, mayReceiveRetransmits: first.nacksSent > 0)
                 continue
             }
             let lag = newestFrameIndex.map { Self.distance($0, from: first.key.frameIndex) } ?? 0
@@ -332,27 +343,28 @@ public final class FrameReassembler {
             print("[VideoRecv] Dropped frame \(slot.key.frameIndex): \(slot.receivedCount)/\(slot.total) packets, \(reason) (drop #\(framesDropped))")
         }
         isAwaitingKeyframe = true
-        retire(slot)
+        // Its missing packets may still arrive late; they must not reopen it.
+        retire(slot, mayReceiveRetransmits: true)
         onLoss()
     }
 
-    private func retire(_ slot: Slot) {
+    private func retire(_ slot: Slot, mayReceiveRetransmits: Bool) {
         slots.removeAll { $0 === slot }
-        markRetired(slot.key)
+        markRetired(slot.key, mayReceiveRetransmits: mayReceiveRetransmits)
         slot.releaseOversizedBuffers()
         spareSlots.append(slot)
     }
 
     /// Groups retire in stream order, so this only ever moves the in-order barrier forward.
-    private func markRetired(_ key: GroupKey) {
+    private func markRetired(_ key: GroupKey, mayReceiveRetransmits: Bool) {
         retiredFrameIndex = key.frameIndex
-        rememberRetiredKey(key)
+        rememberRetiredGroup(key, mayReceiveRetransmits: mayReceiveRetransmits)
     }
 
-    private func rememberRetiredKey(_ key: GroupKey) {
-        retiredKeys.append(key)
-        if retiredKeys.count > Self.retiredKeyCapacity {
-            retiredKeys.removeFirst()
+    private func rememberRetiredGroup(_ key: GroupKey, mayReceiveRetransmits: Bool) {
+        retiredGroups.append(RetiredGroup(key: key, mayReceiveRetransmits: mayReceiveRetransmits))
+        if retiredGroups.count > Self.retiredKeyCapacity {
+            retiredGroups.removeFirst()
         }
     }
 
@@ -363,7 +375,7 @@ public final class FrameReassembler {
         }
         // Remember it so its remaining packets are ignored, without moving the in-order barrier
         // past groups that are still being reassembled.
-        rememberRetiredKey(key)
+        rememberRetiredGroup(key, mayReceiveRetransmits: true)
         isAwaitingKeyframe = true
         onLoss()
     }
@@ -376,7 +388,7 @@ public final class FrameReassembler {
         slots.removeAll()
         newestFrameIndex = nil
         retiredFrameIndex = nil
-        retiredKeys.removeAll()
+        retiredGroups.removeAll()
         isAwaitingKeyframe = false
     }
 

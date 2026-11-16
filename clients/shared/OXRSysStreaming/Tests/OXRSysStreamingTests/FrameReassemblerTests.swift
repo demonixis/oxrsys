@@ -23,12 +23,12 @@ final class FrameReassemblerTests: XCTestCase {
         let keyframe: Bool
         let presentationTimeNs: Int64
 
-        init(frameIndex: UInt32, packets: Int, lastPacketSize: Int = 700, keyframe: Bool = false) {
+        init(frameIndex: UInt32, packets: Int, lastPacketSize: Int = 700, keyframe: Bool = false, seed: Int = 0) {
             self.frameIndex = frameIndex
             self.keyframe = keyframe
             presentationTimeNs = Int64(frameIndex) * 11_000_000 + 1
             let size = (packets - 1) * OXRProtocol.maxPacketPayload + lastPacketSize
-            payload = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(frameIndex) &* 7) }
+            payload = (0..<size).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ Int(frameIndex) &* 7 &+ seed) }
         }
 
         var totalPackets: Int { (payload.count + OXRProtocol.maxPacketPayload - 1) / OXRProtocol.maxPacketPayload }
@@ -87,6 +87,32 @@ final class FrameReassemblerTests: XCTestCase {
         XCTAssertEqual(Array(harness.frames[0].data), group.payload)
         XCTAssertEqual(harness.frames[0].presentationTimeNs, group.presentationTimeNs)
         XCTAssertTrue(harness.frames[0].isKeyframe)
+        XCTAssertTrue(harness.nacks.isEmpty)
+        XCTAssertEqual(harness.losses, 0)
+    }
+
+    func testKeyframeParameterSetsSharingOneFrameIndexAreAllDelivered() {
+        let harness = Harness()
+        // The server sends VPS, SPS, and PPS as one-packet groups, each followed by its parity,
+        // then the slice, all under one frame index.
+        let nals = [
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 24, keyframe: true, seed: 1),
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 60, keyframe: true, seed: 2),
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 8, keyframe: true, seed: 3),
+            Group(frameIndex: 7, packets: 14, keyframe: true, seed: 4),
+        ]
+        let now: Int64 = 1_000_000
+        for nal in nals {
+            for index in 0..<nal.totalPackets {
+                nal.send(packet: index, to: harness.reassembler, at: now)
+                if (index + 1) % FEC.groupSize == 0 || index + 1 == nal.totalPackets {
+                    nal.sendParity(group: index / FEC.groupSize, to: harness.reassembler, at: now)
+                }
+            }
+        }
+        Group(frameIndex: 8, packets: 2, seed: 5).sendAll(to: harness.reassembler, at: now)
+
+        XCTAssertEqual(harness.frames.map { Array($0.data) }, nals.map(\.payload) + [Group(frameIndex: 8, packets: 2, seed: 5).payload])
         XCTAssertTrue(harness.nacks.isEmpty)
         XCTAssertEqual(harness.losses, 0)
     }
