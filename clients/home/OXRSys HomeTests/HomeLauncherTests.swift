@@ -943,6 +943,27 @@ final class HomeLauncherTests: XCTestCase {
         )
     }
 
+    func testUsbReverseRefreshMessage() throws {
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(
+                selectedSerial: "Q1",
+                reversePorts: Set(QuestUsbBridge.reversePorts),
+                usableDeviceCount: 1
+            ) == "USB reverse active for Q1 on ports 9944, 9945, 9946, 9948.",
+            "Expected a fully mapped device to report active reverse"
+        )
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(selectedSerial: "Q1", reversePorts: [9944], usableDeviceCount: 1) ==
+                "Ready to configure USB ADB reverse for 1 authorized device. Active reverse ports: 9944.",
+            "Expected partial mappings to ask for configuration"
+        )
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(selectedSerial: nil, reversePorts: [], usableDeviceCount: 2) ==
+                "Ready to configure USB ADB reverse for 2 authorized devices.",
+            "Expected unmapped devices to ask for configuration"
+        )
+    }
+
     func testDeveloperModePreferencePersistence() throws {
         let suiteName = "oxrsys-home-preferences-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {

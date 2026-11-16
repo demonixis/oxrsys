@@ -703,11 +703,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             } else if let reverseReadErrorMessage {
                 statusMessage = "Failed to read USB reverse mappings: \(reverseReadErrorMessage)"
             } else {
-                var message = "Ready to configure USB ADB reverse for \(usableDevices.count) authorized device\(usableDevices.count == 1 ? "" : "s")."
-                if !reversePorts.isEmpty {
-                    message += " Active reverse ports: \(reversePorts.sorted().map(String.init).joined(separator: ", "))."
-                }
-                statusMessage = message
+                statusMessage = Self.usbReverseRefreshMessage(
+                    selectedSerial: selectedSerial,
+                    reversePorts: reversePorts,
+                    usableDeviceCount: usableDevices.count
+                )
             }
 
             return UsbTransportRefreshResult(
@@ -728,6 +728,22 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 reverseReadErrorMessage: nil
             )
         }
+    }
+
+    nonisolated static func usbReverseRefreshMessage(
+        selectedSerial: String?,
+        reversePorts: Set<Int>,
+        usableDeviceCount: Int
+    ) -> String {
+        let portsText = reversePorts.sorted().map(String.init).joined(separator: ", ")
+        if let selectedSerial, Set(QuestUsbBridge.reversePorts).isSubset(of: reversePorts) {
+            return "USB reverse active for \(selectedSerial) on ports \(portsText)."
+        }
+        var message = "Ready to configure USB ADB reverse for \(usableDeviceCount) authorized device\(usableDeviceCount == 1 ? "" : "s")."
+        if !reversePorts.isEmpty {
+            message += " Active reverse ports: \(portsText)."
+        }
+        return message
     }
 
     private func applyUsbTransportRefreshResult(_ result: UsbTransportRefreshResult) {
