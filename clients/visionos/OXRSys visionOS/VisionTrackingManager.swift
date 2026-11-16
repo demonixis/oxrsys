@@ -44,6 +44,13 @@ struct VisionControllerState: Sendable {
     var aimOrientation: simd_quatf? = nil
 }
 
+private struct TrackedControllerPose {
+    let position: SIMD3<Float>
+    let orientation: simd_quatf
+    var aimPosition: SIMD3<Float>?
+    var aimOrientation: simd_quatf?
+}
+
 struct VisionTrackingSnapshot: Sendable {
     var position: SIMD3<Float> = .zero
     var orientation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -92,6 +99,7 @@ final class VisionTrackingManager: @unchecked Sendable {
     private var lastLoggedControllerInput: [String] = ["", ""]
     /// Each hand's last controller input; a controller publishes a new state only when it changes.
     private var lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
+    private var lastTrackedControllerPose: [TrackedControllerPose?] = [nil, nil]
     /// The spatial controllers the running accessory provider was built from, or nil while a
     /// session start is still building it. A different set means a controller paired or left.
     private var trackedSpatialControllers: [GCController]?
@@ -248,6 +256,7 @@ final class VisionTrackingManager: @unchecked Sendable {
         lastHeadOrientation = nil
         lastLoggedControllerInput = ["", ""]
         lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
+        lastTrackedControllerPose = [nil, nil]
         trackedSpatialControllers = nil
         SpatialControllerSupport.resetDiagnostics()
         headVelocityEstimator.reset()
@@ -356,7 +365,8 @@ final class VisionTrackingManager: @unchecked Sendable {
     private func rerunSessionIfControllersChanged() {
         guard AccessoryTrackingProvider.isSupported,
               let tracked = trackedSpatialControllers,
-              Self.spatialControllers() != tracked else { return }
+              Set(Self.spatialControllers().map(ObjectIdentifier.init)) != Set(tracked.map(ObjectIdentifier.init))
+        else { return }
         print("[VisionTracking] Spatial controllers changed; rebuilding accessory tracking")
         trackedSpatialControllers = nil
         accessoryConsumeTask?.cancel()
@@ -783,16 +793,27 @@ final class VisionTrackingManager: @unchecked Sendable {
         print("[InputDiag] \(isLeftHand ? "L" : "R") \(signature)")
     }
 
-    private func makeControllerState(from anchor: AccessoryAnchor, isLeftHand: Bool) -> VisionControllerState {
-        let transform = accessoryTransform(anchor)
-        let position = transform.translation
-        // Apply the target profile's grip-convention correction (identity until tuned on-device).
-        let orientation = simd_normalize(
-            simd_quatf(transform.rotationMatrix)
-            * SpatialControllerSupport.gripCorrection(isLeftHand: isLeftHand))
+    /// nil until the hand's controller has been tracked once. Only a tracked anchor moves the pose:
+    /// an untracked anchor's coordinate space does not resolve to a real location (a controller
+    /// turned on mid-session reported one near the floor origin), so it keeps the hand's last
+    /// tracked pose while its input stays live.
+    private func makeControllerState(from anchor: AccessoryAnchor, isLeftHand: Bool) -> VisionControllerState? {
+        let hand = isLeftHand ? 0 : 1
+        if anchor.isTracked {
+            let transform = accessoryTransform(anchor)
+            // Apply the target profile's grip-convention correction (identity until tuned on-device).
+            let orientation = simd_normalize(
+                simd_quatf(transform.rotationMatrix)
+                * SpatialControllerSupport.gripCorrection(isLeftHand: isLeftHand))
+            var pose = TrackedControllerPose(position: transform.translation, orientation: orientation)
+            if let aim = accessoryAimTransform(anchor) {
+                pose.aimPosition = aim.translation
+                pose.aimOrientation = simd_normalize(simd_quatf(aim.rotationMatrix))
+            }
+            lastTrackedControllerPose[hand] = pose
+        }
 
         // PSVR2 Sense buttons/trigger/grip/thumbstick, mapped to Meta Touch (Quest 2) per hand.
-        let hand = isLeftHand ? 0 : 1
         if let controller = liveController(for: anchor, isLeftHand: isLeftHand) {
             if let next = SpatialControllerSupport.nextInput(from: controller, isLeftHand: isLeftHand) {
                 lastControllerInput[hand] = next
@@ -802,18 +823,17 @@ final class VisionTrackingManager: @unchecked Sendable {
         }
         let input = lastControllerInput[hand]
 
+        guard let pose = lastTrackedControllerPose[hand] else { return nil }
         var state = VisionControllerState(
-            position: position,
-            orientation: orientation,
+            position: pose.position,
+            orientation: pose.orientation,
             buttonState: input.buttons,
             trigger: input.trigger,
             grip: input.grip,
             thumbstick: input.thumbstick
         )
-        if let aim = accessoryAimTransform(anchor) {
-            state.aimPosition = aim.translation
-            state.aimOrientation = simd_normalize(simd_quatf(aim.rotationMatrix))
-        }
+        state.aimPosition = pose.aimPosition
+        state.aimOrientation = pose.aimOrientation
         return state
     }
 }
