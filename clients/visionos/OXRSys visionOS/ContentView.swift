@@ -10,8 +10,6 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        @Bindable var appModel = appModel
-
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("OXRSys")
@@ -25,25 +23,11 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            controls
-
-            Divider()
-
-            Toggle("Auto-enter immersive", isOn: $appModel.autoEnterImmersiveOnConnect)
-                .disabled(appModel.connectionState == .streaming)
-
-            Toggle("Show hands", isOn: $appModel.showHandsInImmersive)
-
-            Toggle("Keep window in immersive", isOn: $appModel.keepControlWindowVisibleInImmersive)
-                .disabled(appModel.connectionState == .streaming)
-
-            Toggle("Full immersion (no room-scale walking)", isOn: $appModel.useFullImmersion)
-
-            DisclosureGroup("Developer") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Emulate controllers (hands + gamepad)", isOn: $appModel.emulateControllers)
-                }
-                .padding(.top, 4)
+            // While immersed the window only shows the status: it stays open to keep the app in
+            // the foreground, and a button there would sit in view and catch stray presses. The
+            // Digital Crown leaves the immersive view and brings the full menu back.
+            if appModel.immersiveSpaceState != .open {
+                menu
             }
         }
         .padding(20)
@@ -68,6 +52,32 @@ struct ContentView: View {
             Task {
                 await synchronizePresentationState()
             }
+        }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        @Bindable var appModel = appModel
+
+        controls
+
+        Divider()
+
+        Toggle("Auto-enter immersive", isOn: $appModel.autoEnterImmersiveOnConnect)
+            .disabled(appModel.connectionState == .streaming)
+
+        Toggle("Show hands", isOn: $appModel.showHandsInImmersive)
+
+        Toggle("Keep window in immersive", isOn: $appModel.keepControlWindowVisibleInImmersive)
+            .disabled(appModel.connectionState == .streaming)
+
+        Toggle("Full immersion (no room-scale walking)", isOn: $appModel.useFullImmersion)
+
+        DisclosureGroup("Developer") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Emulate controllers (hands + gamepad)", isOn: $appModel.emulateControllers)
+            }
+            .padding(.top, 4)
         }
     }
 

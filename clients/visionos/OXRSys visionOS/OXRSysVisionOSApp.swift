@@ -39,6 +39,8 @@ struct Vision_PlayerApp: App {
                 // and GameController reads every button and axis at rest.
                 .handlesGameControllerEvents(matching: .gamepad)
         }
+        // The window shrinks to its status line while immersed.
+        .windowResizability(.contentSize)
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -63,5 +65,8 @@ struct Vision_PlayerApp: App {
             ),
             in: .mixed, .full)
         .upperLimbVisibility(appModel.showHandsInImmersive ? .visible : .hidden)
+        // Hide the system indicator over the stream: it reappears with every raised hand and
+        // sits on top of the game. On the scene, because a CompositorLayer has no view hierarchy.
+        .persistentSystemOverlays(.hidden)
     }
 }
