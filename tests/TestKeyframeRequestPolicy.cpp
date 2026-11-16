@@ -78,6 +78,20 @@ TEST_CASE("Keyframe coalescing: an IDR that never goes out stops holding request
     CHECK(coalescer.OnRequest(1'000 * kMs + kKeyframePendingTimeoutNs));
 }
 
+TEST_CASE("Keyframe coalescing: requests after a server-forced IDR coalesce into it",
+          "[keyframe-coalescing]")
+{
+    KeyframeRequestCoalescer coalescer;
+    // A dropped P-frame forced an IDR even right after the last keyframe was sent.
+    coalescer.OnKeyframeSent(1'000 * kMs);
+    coalescer.OnForced(1'010 * kMs);
+    // The client notices the broken chain and asks; the forced IDR answers it.
+    CHECK_FALSE(coalescer.OnRequest(1'020 * kMs));
+    coalescer.OnKeyframeSent(1'040 * kMs);
+    CHECK_FALSE(coalescer.OnRequest(1'100 * kMs));
+    CHECK(coalescer.OnRequest(1'040 * kMs + kKeyframeCoalesceWindowNs));
+}
+
 TEST_CASE("Keyframe coalescing: reset forgets the previous session", "[keyframe-coalescing]")
 {
     KeyframeRequestCoalescer coalescer;

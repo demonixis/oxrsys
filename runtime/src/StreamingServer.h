@@ -213,6 +213,10 @@ private:
     static void InvalidateCallbackAccess(const std::shared_ptr<CallbackAccess>& access);
     bool SendControlPayload(const void* payload, size_t payloadSize);
     void QueueEncodedVideoFrame(EncodedVideoFrame frame);
+    static bool HasKeyframeNal(const EncodedVideoFrame& frame);
+    // An encoded P-frame was not sent: every later P-frame references it, so the next encoded
+    // frame must be an IDR unless a keyframe newer than the dropped frame is already queued.
+    void ForceKeyframeAfterDrop();
     void ClearVideoSendQueue();
     void SendEncodedVideoFrame(const EncodedVideoFrame& frame);
     void SendRenderPosePacket(const EncodedVideoFrame& frame);

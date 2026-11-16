@@ -2966,6 +2966,7 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
         return;
     }
 
+    bool referenceChainBroken = false;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
         while (videoSendQueue_.size() >= MaxVideoSendQueueFrames)
@@ -2973,14 +2974,13 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
             auto droppable = std::find_if(
                 videoSendQueue_.begin(),
                 videoSendQueue_.end(),
-                [](const EncodedVideoFrame& queuedFrame) {
-                    return std::none_of(
-                        queuedFrame.nals.begin(),
-                        queuedFrame.nals.end(),
-                        [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
-                });
+                [](const EncodedVideoFrame& queuedFrame) { return !HasKeyframeNal(queuedFrame); });
             if (droppable != videoSendQueue_.end())
             {
+                const bool laterKeyframeQueued =
+                    HasKeyframeNal(frame) ||
+                    std::any_of(std::next(droppable), videoSendQueue_.end(), HasKeyframeNal);
+                referenceChainBroken = referenceChainBroken || !laterKeyframeQueued;
                 videoSendQueue_.erase(droppable);
             }
             else
@@ -2997,6 +2997,23 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
             static_cast<uint32_t>(videoSendQueue_.size())));
     }
     videoSendCv_.notify_one();
+    if (referenceChainBroken)
+    {
+        ForceKeyframeAfterDrop();
+    }
+}
+
+bool StreamingServer::HasKeyframeNal(const EncodedVideoFrame& frame)
+{
+    return std::any_of(frame.nals.begin(), frame.nals.end(),
+                       [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
+}
+
+void StreamingServer::ForceKeyframeAfterDrop()
+{
+    keyframeForcePending_.store(true);
+    std::lock_guard<std::mutex> lock(keyframeMutex_);
+    keyframeCoalescer_.OnForced(SteadyClockNowNs());
 }
 
 void StreamingServer::ClearVideoSendQueue()
@@ -3016,6 +3033,7 @@ void StreamingServer::VideoSendThread()
         EncodedVideoFrame frame = {};
         bool dropStaleFrame = false;
         bool hasKeyframeNal = false;
+        bool newerKeyframeQueued = false;
         {
             std::unique_lock<std::mutex> lock(videoSendMutex_);
             videoSendCv_.wait(lock, [this] {
@@ -3035,16 +3053,20 @@ void StreamingServer::VideoSendThread()
 
             const bool newerFrameQueued = !videoSendQueue_.empty();
             videoSendNewerFrameQueued_.store(newerFrameQueued);
-            hasKeyframeNal = std::any_of(
-                frame.nals.begin(), frame.nals.end(),
-                [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
+            hasKeyframeNal = HasKeyframeNal(frame);
             dropStaleFrame = newerFrameQueued && !hasKeyframeNal;
+            newerKeyframeQueued = dropStaleFrame &&
+                std::any_of(videoSendQueue_.begin(), videoSendQueue_.end(), HasKeyframeNal);
         }
 
         if (dropStaleFrame)
         {
             videoSendDroppedFrames_.fetch_add(1);
             videoSendDroppedFramesTotalForAbr_.fetch_add(1);
+            if (!newerKeyframeQueued)
+            {
+                ForceKeyframeAfterDrop();
+            }
             continue;
         }
 

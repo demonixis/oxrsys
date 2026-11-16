@@ -40,6 +40,14 @@ public:
         return true;
     }
 
+    // The server forced an IDR on its own (an encoded P-frame was dropped before it was sent).
+    // Requests the same damage provokes coalesce into that IDR.
+    void OnForced(int64_t nowNs)
+    {
+        pending_ = true;
+        pendingSinceNs_ = nowNs;
+    }
+
     // Any keyframe was sent, whether forced or periodic.
     void OnKeyframeSent(int64_t nowNs)
     {
