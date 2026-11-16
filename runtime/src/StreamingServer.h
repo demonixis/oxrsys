@@ -4,6 +4,7 @@
 
 #include "ClientAdmission.h"
 #include "ClientLiveness.h"
+#include "ControlReplies.h"
 
 #include <array>
 #include <atomic>
@@ -180,6 +181,15 @@ private:
     // WiFi/UDP path, which sends no disconnect), resume broadcasting so a new client can find us.
     // Runs from the control thread, never from the frame path.
     void CheckClientLiveness(int64_t nowNs);
+    // Control thread only: StreamIdle to a CLIENT_CAPABILITY_CONTROL_REPLIES client while no video
+    // has been sent for kStreamIdleIntervalNs (see ControlReplies.h).
+    void SendStreamIdleIfDue(int64_t nowNs);
+    // Replies to a ClientConnect from a CLIENT_CAPABILITY_CONTROL_REPLIES client: to wifiAddr, or
+    // over the USB ADB control socket when wifiAddr is null.
+    void SendConnectResult(const oxr::protocol::ClientConnect& clientConnect,
+                           oxr::protocol::ConnectResultCode result,
+                           const std::string& ownerName,
+                           const sockaddr_in* wifiAddr);
     void ResetClientLiveness();
     oxrsys::ClientLivenessMonitor clientLiveness_;
     // Guarded by clientMutex_ (WiFi control and USB control threads): which address was
@@ -236,6 +246,9 @@ private:
     std::atomic_bool clientSupportsStreamReconfigure_{false};
     std::atomic_bool clientSupportsMixedRealityPassthrough_{false};
     std::atomic_bool clientSupportsSpatialEntity_{false};
+    std::atomic_bool clientSupportsControlReplies_{false};
+    std::atomic<int64_t> lastVideoSentNs_{0};
+    int64_t lastStreamIdleSentNs_ = 0; // control thread only
     std::atomic<oxr::protocol::VideoCodec> activeVideoCodec_{oxr::protocol::VideoCodec::H265};
     std::atomic<uint32_t> targetRefreshRateHz_{90};
     std::atomic<float> clientPipelineLatencyMs_{18.0f};

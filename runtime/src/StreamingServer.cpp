@@ -60,8 +60,8 @@ constexpr int64_t kClientAdmissionLogIntervalNs =
 constexpr int64_t kClientLivenessTimeoutNs =
     std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::seconds(3)).count();
-// The control thread wakes at least this often to run the liveness check.
-constexpr long kControlReceiveTimeoutUs = 500 * 1000;
+// The control thread wakes at least this often to run the liveness check and send StreamIdle.
+constexpr long kControlReceiveTimeoutUs = 100 * 1000;
 // A USB reader waiting on a silent stream checks this often for a newer connection.
 constexpr long kUsbReadPollTimeoutUs = 250 * 1000;
 
@@ -1063,7 +1063,9 @@ void StreamingServer::ControlThread()
 
     while (running_.load())
     {
-        CheckClientLiveness(SteadyClockNowNs());
+        const int64_t nowNs = SteadyClockNowNs();
+        CheckClientLiveness(nowNs);
+        SendStreamIdleIfDue(nowNs);
         oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 0, kControlReceiveTimeoutUs);
 
         sockaddr_in clientAddr = {};
@@ -1851,11 +1853,14 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
             RuntimeStatus::SetLastRefusedClient(
                 refusedName.empty() ? ipStr : std::string(ipStr) + " (" + refusedName + ")");
+            SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Busy, connectedName,
+                              &clientAddr);
             return;
         }
     }
     if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/false, ntohs(clientAddr.sin_port)))
     {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, &clientAddr);
         return;
     }
 
@@ -1878,6 +1883,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         clientName_ = clientName;
         clientUsesUsbAdb_.store(false);
     }
+    clientSupportsControlReplies_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -2093,9 +2099,14 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     if (encoderReady)
     {
         HoldIdleSleepAssertion();
+        lastVideoSentNs_.store(SteadyClockNowNs());
+        clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, &clientAddr);
     }
     else
     {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::EncoderFailed, {},
+                          &clientAddr);
         ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
@@ -2144,11 +2155,14 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
             RuntimeStatus::SetLastRefusedClient(
                 refusedName.empty() ? "USB ADB" : "USB ADB (" + refusedName + ")");
+            SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Busy, connectedName,
+                              nullptr);
             return;
         }
     }
     if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/true, oxr::protocol::CONTROL_PORT))
     {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, nullptr);
         return;
     }
 
@@ -2169,6 +2183,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         clientName_ = clientName;
         clientUsesUsbAdb_.store(true);
     }
+    clientSupportsControlReplies_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -2379,9 +2394,13 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
     if (encoderReady)
     {
         HoldIdleSleepAssertion();
+        lastVideoSentNs_.store(SteadyClockNowNs());
+        clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, nullptr);
     }
     else
     {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::EncoderFailed, {}, nullptr);
         ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
@@ -2502,6 +2521,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
     }
 
     State previousState = state_.exchange(State::Broadcasting);
+    clientSupportsControlReplies_.store(false);
     bool hadClient = false;
     bool wasUsbClient = false;
     {
@@ -3131,6 +3151,44 @@ void StreamingServer::CheckClientLiveness(int64_t nowNs)
     }
 }
 
+void StreamingServer::SendStreamIdleIfDue(int64_t nowNs)
+{
+    if (state_.load() != State::Connected || !clientSupportsControlReplies_.load() ||
+        !oxrsys::ShouldSendStreamIdle(lastVideoSentNs_.load(), lastStreamIdleSentNs_, nowNs))
+    {
+        return;
+    }
+    lastStreamIdleSentNs_ = nowNs;
+    const oxr::protocol::StreamIdle idle;
+    SendControlPayload(&idle, sizeof(idle));
+}
+
+void StreamingServer::SendConnectResult(const oxr::protocol::ClientConnect& clientConnect,
+                                        oxr::protocol::ConnectResultCode result,
+                                        const std::string& ownerName,
+                                        const sockaddr_in* wifiAddr)
+{
+    if (!oxrsys::SupportsControlReplies(clientConnect))
+    {
+        return;
+    }
+    const oxr::protocol::ConnectResult message = oxrsys::BuildConnectResult(result, ownerName);
+    if (wifiAddr == nullptr)
+    {
+        // A refused USB client is the newest control connection, so this reaches it and not a
+        // Wi-Fi session owner.
+        std::lock_guard<std::mutex> lock(tcpSocketMutex_);
+        if (oxrsys::runtime_socket::IsValid(tcpControlClientSocket_))
+        {
+            SendTcpRecord(tcpControlClientSocket_, oxr::protocol::TcpRecordType::Control,
+                          &message, sizeof(message));
+        }
+        return;
+    }
+    oxrsys::runtime_socket::SendTo(controlSocket_, &message, sizeof(message), kBestEffortSendFlags,
+                                   reinterpret_cast<const sockaddr*>(wifiAddr), sizeof(*wifiAddr));
+}
+
 void StreamingServer::SendFrame(FrameSource frameSource,
                                 const float* renderHeadOrientation,
                                 const float* renderHeadPosition)
@@ -3385,6 +3443,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
     {
         videoPacingMaxLatenessUs_.store(latenessUs);
     }
+    lastVideoSentNs_.store(SteadyClockNowNs());
 }
 
 void StreamingServer::SendPacedVideoDatagram(SocketHandle socket, const uint8_t* data, size_t size,

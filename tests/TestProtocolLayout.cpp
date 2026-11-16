@@ -41,6 +41,18 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(CLIENT_MAX_BITRATE_USE_SERVER_CONFIG == 0);
     STATIC_REQUIRE(SPATIAL_PORT == 9948);
     STATIC_REQUIRE(static_cast<uint8_t>(MessageType::DiscoveryRequest) == 0x04);
+    STATIC_REQUIRE(static_cast<uint8_t>(MessageType::StreamIdle) == 0x05);
+    STATIC_REQUIRE(static_cast<uint8_t>(MessageType::ConnectResult) == 0x06);
+    STATIC_REQUIRE(CLIENT_CAPABILITY_CONTROL_REPLIES == 0x00001000);
+    STATIC_REQUIRE(sizeof(StreamIdle) == 2);
+    STATIC_REQUIRE(offsetof(StreamIdle, reason) == 1);
+    STATIC_REQUIRE(static_cast<uint8_t>(StreamIdleReason::NoFramesSubmitted) == 0);
+    STATIC_REQUIRE(sizeof(ConnectResult) == 68);
+    STATIC_REQUIRE(offsetof(ConnectResult, result) == 1);
+    STATIC_REQUIRE(offsetof(ConnectResult, ownerName) == 4);
+    STATIC_REQUIRE(static_cast<uint8_t>(ConnectResultCode::Accepted) == 0);
+    STATIC_REQUIRE(static_cast<uint8_t>(ConnectResultCode::Busy) == 1);
+    STATIC_REQUIRE(static_cast<uint8_t>(ConnectResultCode::EncoderFailed) == 2);
 
     STATIC_REQUIRE(sizeof(LatencyReport) == 40);
     STATIC_REQUIRE(sizeof(RequestKeyframe) == 12);
