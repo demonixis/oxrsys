@@ -21,6 +21,12 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 14) {
+                    controllerIndicator("L", appModel.leftControllerIndicator)
+                    controllerIndicator("R", appModel.rightControllerIndicator)
+                }
+                .font(.callout)
             }
 
             // While immersed the window only shows the status: it stays open to keep the app in
@@ -62,6 +68,21 @@ struct ContentView: View {
             Task {
                 await synchronizePresentationState()
             }
+        }
+    }
+
+    /// Gray: not paired. Orange: paired, not tracked yet. Yellow: tracked, no button or axis seen
+    /// yet. Green: input arriving.
+    private func controllerIndicator(_ label: String, _ state: AppModel.ControllerIndicator) -> some View {
+        let color: Color = switch state {
+        case .unpaired: .gray
+        case .paired: .orange
+        case .tracked: .yellow
+        case .working: .green
+        }
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            Text(label)
         }
     }
 

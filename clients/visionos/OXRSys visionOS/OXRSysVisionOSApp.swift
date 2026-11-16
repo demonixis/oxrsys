@@ -31,6 +31,12 @@ struct Vision_PlayerApp: App {
     @State private var appModel = AppModel()
     @Environment(\.scenePhase) private var scenePhase
 
+    init() {
+        // Keep controller input arriving while the window is not the focused scene, as when the
+        // user looks at the immersive stream. The window's opt-in below is still required.
+        GCController.shouldMonitorBackgroundEvents = true
+    }
+
     var body: some SwiftUI.Scene {
         WindowGroup(id: appModel.controlWindowID) {
             ContentView()
@@ -42,6 +48,7 @@ struct Vision_PlayerApp: App {
         // The window shrinks to its status line while immersed.
         .windowResizability(.contentSize)
         .onChange(of: scenePhase) { _, phase in
+            print("[Window] App scene phase \(phase)")
             switch phase {
             case .background:
                 appModel.appDidEnterBackground()

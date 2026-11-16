@@ -4,6 +4,7 @@ import ARKit
 import CoreMedia
 import CoreVideo
 import Foundation
+import GameController
 import Observation
 import OXRSysStreaming
 import os
@@ -249,6 +250,33 @@ final class AppModel {
     ) ?? ""
     var framesDecoded: UInt64 = 0
     var isTrackingActive = false
+    /// Per-hand controller state shown in the window, so a dead button path is visible at once.
+    enum ControllerIndicator {
+        case unpaired
+        case paired      // GameController sees it, ARKit has not tracked it yet
+        case tracked     // pose streaming, no button or axis seen yet
+        case working     // input has arrived from it
+    }
+    var leftControllerIndicator = ControllerIndicator.unpaired
+    var rightControllerIndicator = ControllerIndicator.unpaired
+
+    private func updateControllerIndicators(left: VisionControllerState?, right: VisionControllerState?) {
+        let paired = GCController.controllers()
+            .filter { $0.productCategory == GCProductCategorySpatialController }
+            .map { $0.vendorName ?? "" }
+        let next = { (current: ControllerIndicator, state: VisionControllerState?, suffix: String) -> ControllerIndicator in
+            guard paired.contains(where: { $0.hasSuffix(suffix) }) else { return .unpaired }
+            guard let state else { return current == .unpaired ? .paired : current }
+            let hasInput = state.buttonState != 0 || state.trigger > 0.1 || state.grip > 0.1 ||
+                simd_length(state.thumbstick) > 0.2
+            if current == .working || hasInput { return .working }
+            return .tracked
+        }
+        let newLeft = next(leftControllerIndicator, left, "(L)")
+        if newLeft != leftControllerIndicator { leftControllerIndicator = newLeft }
+        let newRight = next(rightControllerIndicator, right, "(R)")
+        if newRight != rightControllerIndicator { rightControllerIndicator = newRight }
+    }
     var stats = StreamStats()
     var showStats = true
 
@@ -484,6 +512,7 @@ final class AppModel {
 
             Task { @MainActor [weak self] in
                 self?.isTrackingActive = snapshot.isTracking
+                self?.updateControllerIndicators(left: snapshot.leftController, right: snapshot.rightController)
             }
         }
     }
