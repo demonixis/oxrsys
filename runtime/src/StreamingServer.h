@@ -21,6 +21,7 @@
 #include "PacketPacer.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
+#include "KeyframeRequestPolicy.h"
 #include "StreamingAbr.h"
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingFrameQueue.h"
@@ -196,6 +197,7 @@ private:
     oxrsys::ClientAdmissionState clientAdmission_;
     void HandleLatencyReport(const oxr::protocol::LatencyReport& report);
     void HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request);
+    void ResetKeyframeRequests();
     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
     void HandleNackRequest(const oxr::protocol::NackRequest& request);
     void HandleControlPayload(const uint8_t* data, size_t size);
@@ -308,6 +310,10 @@ private:
     std::atomic<uint32_t> pendingFrameDepthMax_{0};
     std::atomic<uint32_t> replacedFrameCount_{0};
     std::atomic<uint32_t> requestKeyframeCount_{0};
+    // Set when an IDR should be forced; the encode thread consumes it before the next frame.
+    std::atomic<bool> keyframeForcePending_{false};
+    std::mutex keyframeMutex_;
+    oxrsys::KeyframeRequestCoalescer keyframeCoalescer_; // guarded by keyframeMutex_
     std::atomic<uint32_t> requestKeyframeTotalForAbr_{0};
     std::atomic<uint32_t> encoderDroppedFramesTotalForAbr_{0};
     std::atomic<uint32_t> videoSendQueueDepthMax_{0};

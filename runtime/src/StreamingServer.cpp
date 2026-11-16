@@ -1445,7 +1445,7 @@ void StreamingServer::EncodeThread()
             continue;
         }
 
-        if (forceKeyframe)
+        if (keyframeForcePending_.exchange(false) || forceKeyframe)
         {
             encoder->ForceKeyframe();
         }
@@ -1954,6 +1954,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         }
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
+                        ResetKeyframeRequests();
                         frameIndex_ = 0;
                         encoderReady = true;
                         const bool usbNetworkClient =
@@ -2215,6 +2216,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         }
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
+                        ResetKeyframeRequests();
                         frameIndex_ = 0;
                         encoderReady = true;
                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
@@ -2333,6 +2335,7 @@ void StreamingServer::HandleClientDisconnect()
         }
     }
 
+    ResetKeyframeRequests();
     targetRefreshRateHz_.store(refreshRateHz_);
     clientFoveatedEncodingActive_.store(false);
     tenBitEncodingActive_.store(false);
@@ -2464,14 +2467,28 @@ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe
     requestKeyframeCount_.fetch_add(1);
     requestKeyframeTotalForAbr_.fetch_add(1);
 
-    std::lock_guard<std::mutex> lock(encoderMutex_);
-    if (encoder_ != nullptr)
+    bool force = false;
     {
-        encoder_->ForceKeyframe();
+        std::lock_guard<std::mutex> lock(keyframeMutex_);
+        force = keyframeCoalescer_.OnRequest(SteadyClockNowNs());
     }
+    if (!force)
+    {
+        spdlog::debug("StreamingServer: Keyframe request coalesced (reasons=0x{:x}, detail={})",
+                      request.reasonFlags, request.detail);
+        return;
+    }
+    keyframeForcePending_.store(true);
 
     spdlog::info("StreamingServer: Keyframe requested (reasons=0x{:x}, detail={})",
                   request.reasonFlags, request.detail);
+}
+
+void StreamingServer::ResetKeyframeRequests()
+{
+    keyframeForcePending_.store(false);
+    std::lock_guard<std::mutex> lock(keyframeMutex_);
+    keyframeCoalescer_.Reset();
 }
 
 bool StreamingServer::SendControlPayload(const void* payload, size_t payloadSize)
@@ -2998,6 +3015,7 @@ void StreamingServer::VideoSendThread()
 
         EncodedVideoFrame frame = {};
         bool dropStaleFrame = false;
+        bool hasKeyframeNal = false;
         {
             std::unique_lock<std::mutex> lock(videoSendMutex_);
             videoSendCv_.wait(lock, [this] {
@@ -3017,7 +3035,7 @@ void StreamingServer::VideoSendThread()
 
             const bool newerFrameQueued = !videoSendQueue_.empty();
             videoSendNewerFrameQueued_.store(newerFrameQueued);
-            const bool hasKeyframeNal = std::any_of(
+            hasKeyframeNal = std::any_of(
                 frame.nals.begin(), frame.nals.end(),
                 [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
             dropStaleFrame = newerFrameQueued && !hasKeyframeNal;
@@ -3031,6 +3049,11 @@ void StreamingServer::VideoSendThread()
         }
 
         SendEncodedVideoFrame(frame);
+        if (hasKeyframeNal)
+        {
+            std::lock_guard<std::mutex> lock(keyframeMutex_);
+            keyframeCoalescer_.OnKeyframeSent(SteadyClockNowNs());
+        }
     }
 
     ClearVideoSendQueue();
