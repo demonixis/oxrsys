@@ -28,11 +28,22 @@ extension ImmersiveSpaceContent: CompositorLayerConfiguration {
 struct Vision_PlayerApp: App {
 
     @State private var appModel = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some SwiftUI.Scene {
         WindowGroup(id: appModel.controlWindowID) {
             ContentView()
                 .environment(appModel)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                appModel.appDidEnterBackground()
+            case .active:
+                appModel.appDidBecomeActive()
+            default:
+                break
+            }
         }
 
         ImmersiveSpace(id: appModel.immersiveSpaceID) {

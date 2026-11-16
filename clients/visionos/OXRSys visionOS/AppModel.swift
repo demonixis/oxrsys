@@ -277,6 +277,8 @@ final class AppModel {
     private var rememberedConnectedServer = false
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
+    /// Set when the app left the foreground with a session or search to resume.
+    private var resumeDiscoveryOnForeground = false
     private var lastStatsTimeNs: Int64 = 0
     private var lastDeliveredFrames: UInt32 = 0
     // Decoder-progress watchdog: video can keep arriving over the network long after the decode
@@ -760,6 +762,22 @@ final class AppModel {
 
     func requestKeyframe() {
         controlChannel.requestKeyframe()
+    }
+
+    /// The app is no longer visible: end the session (sending the goodbye) rather than leave the
+    /// server streaming to a client that cannot show it.
+    func appDidEnterBackground() {
+        guard connectionState != .disconnected else { return }
+        resumeDiscoveryOnForeground = shouldAutoReconnect
+        disconnect(userInitiated: false)
+        statusText = "Paused while in the background"
+    }
+
+    /// Back in the foreground: search again, which also asks the remembered server directly.
+    func appDidBecomeActive() {
+        guard resumeDiscoveryOnForeground else { return }
+        resumeDiscoveryOnForeground = false
+        startDiscovery()
     }
 
     func immersiveSpaceDidOpen() {
