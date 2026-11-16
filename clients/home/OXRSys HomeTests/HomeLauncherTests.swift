@@ -836,6 +836,32 @@ final class HomeLauncherTests: XCTestCase {
         try expect(!decide(status: ready), "Expected no restore when the USB network is ready")
     }
 
+    func testMacNetworkAddressClassification() throws {
+        let addresses = MacNetworkAddresses.addresses(
+            from: [
+                (interfaceName: "utun3", address: "10.8.0.2"),
+                (interfaceName: "en7", address: "192.168.42.1"),
+                (interfaceName: "en5", address: "10.0.0.20"),
+                (interfaceName: "en0", address: "192.168.1.20"),
+                (interfaceName: "en8", address: "169.254.10.4"),
+                (interfaceName: "bridge100", address: "192.168.64.1"),
+            ],
+            wifiInterface: "en0"
+        )
+        try expect(
+            addresses.map(\.address) == ["192.168.1.20", "10.0.0.20", "192.168.42.1", "10.8.0.2", "192.168.64.1"],
+            "Expected link-local addresses dropped and Wi-Fi listed first, got \(addresses.map(\.address))"
+        )
+        try expect(
+            addresses.map(\.kind) == [.wifi, .ethernet, .usbNetwork, .vpn, .other],
+            "Expected Wi-Fi, Ethernet, USB Net, VPN, and other labels"
+        )
+        try expect(
+            MacNetworkAddresses.kind(interfaceName: "en0", address: "192.168.1.20", wifiInterface: nil) == .ethernet,
+            "Expected an unknown Wi-Fi interface to fall back to Ethernet"
+        )
+    }
+
     func testDeveloperModePreferencePersistence() throws {
         let suiteName = "oxrsys-home-preferences-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {

@@ -57,6 +57,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var questUsbStatus = "USB ADB transport is not configured."
     @Published var selectedQuestUsbReversePorts: Set<Int> = []
     @Published var wifiStatus = MacWifiStatus.unknown
+    @Published private(set) var macNetworkAddresses: [MacNetworkAddress] = []
     @Published var adbStatus = HomeAdbStatus.unknown
     @Published var adbMode: HomeAdbMode = .internalAutomatic
     @Published var customAdbPath: String = ""
@@ -457,6 +458,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
         lastTransportHealthRefreshDate = now
         wifiStatus = MacWifiBridge.status()
+        let addresses = MacNetworkAddresses.current(wifiInterface: wifiStatus.interfaceName)
+        if addresses != macNetworkAddresses {
+            macNetworkAddresses = addresses
+        }
         if !isUsbSetupInProgress {
             startUsbTransportRefresh(showCheckingStatus: force)
         }
@@ -1080,6 +1085,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         usbReverseArmedSerial = result.selectedSerial
         usbReverseBackoff.reset()
         statusMessage = "Restored Quest USB reverse."
+    }
+
+    func copyMacNetworkAddress(_ address: MacNetworkAddress) {
+        MacPlatform.copyToPasteboard(address.address)
+        statusMessage = "Copied \(address.address) to the clipboard."
     }
 
     func presentAdbInstallGuidance() {

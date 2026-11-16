@@ -15,7 +15,9 @@ tab. Its first tool opens the integrated OXRSys Simulator in a single Home-owned
 
 The main window also shows the current runtime activity: idle or streaming, the active transport
 when streaming, the connected device family, the OpenXR application name reported by the runtime,
-and a WiFi/USB/USB Net transport readiness control.
+and a WiFi/USB/USB Net transport readiness control. Below it, Home lists this Mac's reachable IPv4
+addresses labeled Wi-Fi, Ethernet, USB Net, or VPN; clicking one copies it for a headset's manual
+connect field.
 
 The Home app now targets direct notarized distribution instead of App Store/TestFlight sandboxing.
 The launcher and registration workflow need access to `/Applications`, app executables, Terminal

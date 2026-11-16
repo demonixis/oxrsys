@@ -24,6 +24,10 @@ struct ContentView: View {
 
             runtimeActivitySummary
                 .padding(.horizontal, 20)
+                .padding(.bottom, 4)
+
+            macAddressesRow
+                .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
             TabView(selection: $model.selectedTab) {
@@ -171,6 +175,30 @@ struct ContentView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(Color.secondary.opacity(0.18))
         )
+    }
+
+    private var macAddressesRow: some View {
+        HStack(spacing: 10) {
+            Text("This Mac:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if model.macNetworkAddresses.isEmpty {
+                Text("No network address. Connect to Wi-Fi or Ethernet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(model.macNetworkAddresses) { address in
+                Button {
+                    model.copyMacNetworkAddress(address)
+                } label: {
+                    Label("\(address.address) (\(address.kind.displayName))", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Copy \(address.address) (\(address.interfaceName)) to type into a headset's manual connect field.")
+            }
+            Spacer(minLength: 0)
+        }
     }
 
     private var transportHealthControl: some View {

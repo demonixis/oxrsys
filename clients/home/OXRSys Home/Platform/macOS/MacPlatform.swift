@@ -12,4 +12,9 @@ enum MacPlatform {
     static func open(_ url: URL) -> Bool {
         NSWorkspace.shared.open(url)
     }
+
+    static func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
 }
