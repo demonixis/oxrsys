@@ -332,6 +332,11 @@ void HandleConnectionState(const BridgeState& state, nw_connection_t connection,
     }
 }
 
+constexpr int kLoopbackOpenAttempts = 25;
+constexpr int64_t kLoopbackOpenRetryNs = 20 * NSEC_PER_MSEC;
+
+void OpenLink(const BridgeState& state, nw_connection_t connection, int attemptsLeft);
+
 void HandleNewConnection(const BridgeState& state, nw_connection_t connection)
 {
     nw_endpoint_t remote = nw_connection_copy_endpoint(connection);
@@ -346,13 +351,27 @@ void HandleNewConnection(const BridgeState& state, nw_connection_t connection)
     {
         RuntimeStatus::SetPeerToPeerLink("advertising");
     }
+    nw_retain(connection);
+    OpenLink(state, connection, kLoopbackOpenAttempts);
+}
 
+// A replaced link's sockets close in their read sources' cancel handlers, which run later on the
+// bridge queue, so the video port can still be bound for a moment: retry before refusing.
+// Takes over the caller's retain of connection.
+void OpenLink(const BridgeState& state, nw_connection_t connection, int attemptsLeft)
+{
+    if (state->listener == nullptr || state->connection != nullptr)
+    {
+        // Stopped, or a newer connection arrived while this one waited.
+        nw_connection_cancel(connection);
+        nw_release(connection);
+        return;
+    }
     const int controlSocket = OpenLoopbackSocket(0);
     const int trackingSocket = OpenLoopbackSocket(0);
     const int videoSocket = OpenLoopbackSocket(oxr::protocol::VIDEO_PORT);
     if (controlSocket < 0 || trackingSocket < 0 || videoSocket < 0)
     {
-        spdlog::error("PeerToPeerBridge: refusing the connection; its loopback sockets could not open");
         for (const int fd : {controlSocket, trackingSocket, videoSocket})
         {
             if (fd >= 0)
@@ -360,13 +379,21 @@ void HandleNewConnection(const BridgeState& state, nw_connection_t connection)
                 close(fd);
             }
         }
+        if (attemptsLeft > 1)
+        {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kLoopbackOpenRetryNs), state->queue, ^{
+                OpenLink(state, connection, attemptsLeft - 1);
+            });
+            return;
+        }
+        spdlog::error("PeerToPeerBridge: refusing the connection; its loopback sockets could not open");
         nw_connection_cancel(connection);
+        nw_release(connection);
         return;
     }
     setsockopt(videoSocket, SOL_SOCKET, SO_RCVBUF, &kVideoReceiveBufferBytes,
                sizeof(kVideoReceiveBufferBytes));
 
-    nw_retain(connection);
     state->connection = connection;
     state->connectionReady = false;
     state->controlSocket = controlSocket;
