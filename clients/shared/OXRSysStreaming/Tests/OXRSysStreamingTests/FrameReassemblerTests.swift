@@ -368,6 +368,22 @@ final class FrameReassemblerTests: XCTestCase {
         XCTAssertEqual(harness.frames.map(\.frameIndex), [500, 501, 0, 1])
     }
 
+    func testLateResendOfAnOldKeyframeIsNotANewStream() {
+        let harness = Harness()
+        let now: Int64 = 1_000_000
+        Group(frameIndex: 7244, packets: 1, keyframe: true).sendAll(to: harness.reassembler, at: now)
+        for frameIndex in UInt32(7245)...7277 {
+            Group(frameIndex: frameIndex, packets: 1).sendAll(to: harness.reassembler, at: now)
+        }
+        // A resent keyframe packet arriving 33 frames late must not reset the stream.
+        Group(frameIndex: 7244, packets: 2, keyframe: true).send(packet: 1, to: harness.reassembler, at: now)
+        Group(frameIndex: 7278, packets: 1).sendAll(to: harness.reassembler, at: now)
+
+        XCTAssertEqual(harness.frames.count, 35)
+        XCTAssertEqual(harness.frames.last?.frameIndex, 7278)
+        XCTAssertEqual(harness.losses, 0)
+    }
+
     func testOversizedGroupIsDroppedOnce() {
         let harness = Harness()
         var header = VideoPacketHeader()

@@ -186,6 +186,11 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
             }
             if (age >= LateFrameWindow)
             {
+                // A restarted stream numbers from 0 again; a very late resend does not.
+                if (header.frameIndex >= static_cast<uint32_t>(LateFrameWindow))
+                {
+                    return;
+                }
                 DropAll();
             }
         }

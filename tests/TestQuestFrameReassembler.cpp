@@ -306,6 +306,18 @@ TEST_CASE("Quest reassembler follows a restarted stream", "[quest][reassembly]")
     REQUIRE(h.frames[1].data == Harness::Expected(0, 2));
 }
 
+TEST_CASE("Quest reassembler ignores a very late resend instead of restarting", "[quest][reassembly]")
+{
+    Harness h;
+    h.SendFrame(5000, 2, 0);
+    h.SendFrame(5100, 2, 1 * Ms);
+    h.Send(5000, 1, 2, 2 * Ms);  // a resend 100 frames late, not a restarted stream
+    h.SendFrame(5101, 2, 3 * Ms);
+
+    REQUIRE(h.frames.size() == 3);
+    REQUIRE(h.frames[2].data == Harness::Expected(5101, 2));
+}
+
 TEST_CASE("Quest reassembler recovers one lost packet per group with FEC", "[quest][reassembly]")
 {
     Harness h;

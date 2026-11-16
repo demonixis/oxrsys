@@ -178,8 +178,10 @@ public final class FrameReassembler {
     public func ingest(header: VideoPacketHeader, payload: UnsafeRawBufferPointer, nowNs: Int64) {
         let key = GroupKey(frameIndex: header.frameIndex, totalPackets: header.totalPackets)
 
+        // A restarted stream numbers from 0 again; a late resend of an older keyframe does not.
         if let newest = newestFrameIndex,
            header.flags & VideoFlags.keyframe != 0,
+           header.frameIndex < UInt32(Self.streamRestartDistance),
            Self.distance(header.frameIndex, from: newest) < -Self.streamRestartDistance {
             print("[VideoRecv] Frame index jumped back from \(newest) to \(header.frameIndex); treating it as a new stream")
             restart()
