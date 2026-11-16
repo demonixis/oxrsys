@@ -97,8 +97,6 @@ final class VisionTrackingManager: @unchecked Sendable {
     // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
     // rather than on a timer that would usually miss them.
     private var lastLoggedControllerInput: [String] = ["", ""]
-    /// Each hand's last controller input; a controller publishes a new state only when it changes.
-    private var lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
     private var lastTrackedControllerPose: [TrackedControllerPose?] = [nil, nil]
     /// The spatial controllers the running accessory provider was built from, or nil while a
     /// session start is still building it. A different set means a controller paired or left.
@@ -255,7 +253,6 @@ final class VisionTrackingManager: @unchecked Sendable {
         accessoryAnchorLock.unlock()
         lastHeadOrientation = nil
         lastLoggedControllerInput = ["", ""]
-        lastControllerInput = [SpatialControllerSupport.Input(), SpatialControllerSupport.Input()]
         lastTrackedControllerPose = [nil, nil]
         trackedSpatialControllers = nil
         SpatialControllerSupport.resetDiagnostics()
@@ -814,14 +811,9 @@ final class VisionTrackingManager: @unchecked Sendable {
         }
 
         // PSVR2 Sense buttons/trigger/grip/thumbstick, mapped to Meta Touch (Quest 2) per hand.
-        if let controller = liveController(for: anchor, isLeftHand: isLeftHand) {
-            if let next = SpatialControllerSupport.nextInput(from: controller, isLeftHand: isLeftHand) {
-                lastControllerInput[hand] = next
-            }
-        } else {
-            lastControllerInput[hand] = SpatialControllerSupport.Input()
-        }
-        let input = lastControllerInput[hand]
+        let input = liveController(for: anchor, isLeftHand: isLeftHand).map {
+            SpatialControllerSupport.input(from: $0, isLeftHand: isLeftHand)
+        } ?? SpatialControllerSupport.Input()
 
         guard let pose = lastTrackedControllerPose[hand] else { return nil }
         var state = VisionControllerState(

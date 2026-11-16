@@ -40,22 +40,21 @@ enum SpatialControllerSupport {
         static let menuNames = ["Button Menu", "Button Share", "Button Options"]
     }
 
-    /// The controller's newest input state mapped to `target` for the given hand, or nil when
-    /// nothing changed since the last call. nil means "unchanged", never "released": a controller
-    /// nobody touches publishes no new state, so the caller keeps its last sample.
+    /// The controller's current input mapped to `target` for the given hand.
     ///
-    /// Read through `GCController.input`, not `physicalInputProfile`: buttons read from the profile
-    /// on device worked briefly and then stayed released for the rest of the session.
+    /// Read from the live `GCController.input` state, as Apple recommends for the Sense. Neither the
+    /// physical input profile nor the `nextInputState()` queue held up on device: after the
+    /// tracking session restarted, the queue returned one state and then nothing while buttons
+    /// were pressed.
     /// Per-hand because Touch splits its face buttons across the pair: the Sense names both face
     /// buttons A/B on either controller, while Touch calls the left pair X/Y and the right pair A/B.
     /// The packet ORs the two hands together, and the Touch interaction profile only binds `menu` on
     /// one hand, so publishing menu on both never cross-fires.
-    static func nextInput(from controller: GCController,
-                          isLeftHand: Bool,
-                          target: Target = .metaTouch) -> Input? {
+    static func input(from controller: GCController,
+                      isLeftHand: Bool,
+                      target: Target = .metaTouch) -> Input {
         logElementNamesOnce(controller)
-        controller.input.inputStateQueueDepth = 1
-        guard let state = controller.input.nextInputState() else { return nil }
+        let state = controller.input
         let buttons = state.buttons
         let axes = state.axes
         let dpads = state.dpads
