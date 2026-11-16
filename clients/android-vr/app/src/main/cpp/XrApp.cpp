@@ -2221,6 +2221,10 @@ void XrApp::StartNetworking()
     lastObservedDroppedFrames_ = 0;
     lastObservedPacketsReceived_ = 0;
     lastPacketProgressNs_ = 0;
+    {
+        std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
+        serverReplies_ = {};
+    }
     latencySamples_ = {};
     lastFrameReceiveTimeNs_ = 0;
     lastFrameSubmitTimeNs_ = 0;
@@ -2397,6 +2401,10 @@ void XrApp::ResetConnection(const char* reason)
     lastObservedDroppedFrames_ = 0;
     lastObservedPacketsReceived_ = 0;
     lastPacketProgressNs_ = 0;
+    {
+        std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
+        serverReplies_ = {};
+    }
     {
         std::lock_guard<std::mutex> pendingLock(pendingStreamConfigMutex_);
         pendingStreamConfigUpdate_ = {};
@@ -2991,7 +2999,8 @@ void XrApp::SendClientConnect(const char* serverIp)
         protocol::CLIENT_CAPABILITY_FOVEATED_ENCODING |
         protocol::CLIENT_CAPABILITY_FOVEATION_EYE_CENTER |
         protocol::CLIENT_CAPABILITY_CLIENT_UPSCALING |
-        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE;
+        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE |
+        protocol::CLIENT_CAPABILITY_CONTROL_REPLIES;
     if (foveationAvailable_ && foveationConfigurationAvailable_ && swapchainUpdateAvailable_)
     {
         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CLIENT_FOVEATION;
@@ -3128,6 +3137,19 @@ void XrApp::HandleControlPayload(const uint8_t* data, size_t size)
     if (data == nullptr || size < 1)
     {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(serverRepliesMutex_);
+        if (quest_link::ApplyControlReply(serverReplies_, data, size, SteadyClockNowNs()))
+        {
+            if (data[0] == static_cast<uint8_t>(protocol::MessageType::ConnectResult))
+            {
+                LOGI("ConnectResult %u from server (owner='%s')",
+                     static_cast<uint32_t>(serverReplies_.connectResult),
+                     serverReplies_.ownerName.c_str());
+            }
+            return;
+        }
     }
     const auto type = static_cast<protocol::ControlType>(data[0]);
     if (type == protocol::ControlType::StreamConfigUpdate &&
@@ -3889,9 +3911,15 @@ void XrApp::RunFrame()
             lastObservedPacketsReceived_ = packets;
             lastPacketProgressNs_ = nowNs;
         }
+        quest_link::ServerReplies replies;
+        {
+            std::lock_guard<std::mutex> lock(serverRepliesMutex_);
+            replies = serverReplies_;
+        }
         // A single UDP ClientConnect can be lost; repeat it until the server starts streaming.
-        if (transportMode_ != TransportMode::UsbAdbTcp &&
-            quest_link::ShouldResendClientConnect(packets, lastClientConnectSentNs_, nowNs))
+        // A refused one is retried over USB too.
+        if ((transportMode_ != TransportMode::UsbAdbTcp || replies.Refused()) &&
+            quest_link::ShouldResendClientConnect(packets, lastClientConnectSentNs_, nowNs, replies))
         {
             SendClientConnect(serverIp_);
         }
@@ -3900,7 +3928,17 @@ void XrApp::RunFrame()
         activity.connectedNs = SteadyClockNs(connectionTime_);
         activity.lastPacketNs = lastPacketProgressNs_;
         activity.lastDecodedNs = hasVideoTexture_ ? SteadyClockNs(lastVideoFrameTime_) : 0;
-        switch (quest_link::EvaluateVideoHealth(activity, nowNs))
+        activity.lastServerReplyNs = replies.lastReplyNs;
+        activity.lastStreamIdleNs = replies.lastStreamIdleNs;
+        const quest_link::VideoHealth health = quest_link::EvaluateVideoHealth(activity, nowNs);
+        const quest_link::ServerWaitText waitText =
+            quest_link::TextForServerWait(replies, health, serverName_);
+        if (!waitText.status.empty())
+        {
+            shellStatusText_ = waitText.status;
+            shellHint_ = waitText.hint;
+        }
+        switch (health)
         {
         case quest_link::VideoHealth::NoInitialVideo:
             OnConnectionLost("no initial video frames for 5 seconds");
@@ -3924,6 +3962,7 @@ void XrApp::RunFrame()
                                 static_cast<uint32_t>(sinceNs / 1000000));
             }
             break;
+        case quest_link::VideoHealth::WaitingForApp:
         case quest_link::VideoHealth::Healthy:
             break;
         }

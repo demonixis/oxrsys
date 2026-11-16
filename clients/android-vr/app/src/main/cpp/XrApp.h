@@ -420,6 +420,9 @@ private:
     uint32_t lastObservedPacketsReceived_ = 0;
     int64_t lastPacketProgressNs_ = 0;
     int64_t lastClientConnectSentNs_ = 0;
+    // StreamIdle and ConnectResult from the control receive thread, read by the frame loop.
+    std::mutex serverRepliesMutex_;
+    quest_link::ServerReplies serverReplies_;
 
     struct LatencySamples
     {

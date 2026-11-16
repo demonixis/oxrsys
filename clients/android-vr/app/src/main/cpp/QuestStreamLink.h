@@ -8,6 +8,8 @@
 #include <cstring>
 #include <string>
 
+#include <Protocol.h>
+
 namespace oxr::quest_link
 {
 
@@ -20,12 +22,16 @@ constexpr int64_t DecodeStallNs = 200'000'000;
 // UDP ClientConnect is repeated at this interval until the first video packet arrives; the
 // initial video timeout bounds the retries.
 constexpr int64_t ClientConnectResendNs = 500'000'000;
+// A ClientConnect the server refused (busy) or could not serve (encoder failed) is retried this often.
+constexpr int64_t ClientConnectRetryNs = 3'000'000'000;
 
 enum class VideoHealth
 {
     Healthy,
     // Not decoding, but packets still arrive (or may still): ask for a keyframe, keep the session.
     Stalled,
+    // No video, but the server's StreamIdle says the OpenXR app submits no frames.
+    WaitingForApp,
     NoInitialVideo,
     StreamLost,
 };
@@ -36,18 +42,31 @@ struct VideoActivity
     int64_t connectedNs = 0;
     int64_t lastPacketNs = 0;
     int64_t lastDecodedNs = 0;
+    // Control replies (CLIENT_CAPABILITY_CONTROL_REPLIES): the last StreamIdle or ConnectResult,
+    // and the last StreamIdle alone.
+    int64_t lastServerReplyNs = 0;
+    int64_t lastStreamIdleNs = 0;
 };
 
 // Packet arrival is tracked separately from frame completion: a lossy link keeps delivering
 // packets while no whole frame decodes, which must not be mistaken for a server that went away.
+// A control reply also shows that the server is there, and a StreamIdle newer than the last video
+// packet means the server has no frames to send.
 inline VideoHealth EvaluateVideoHealth(const VideoActivity& activity, int64_t nowNs)
 {
+    const bool waitingForApp =
+        activity.lastStreamIdleNs != 0 && activity.lastStreamIdleNs >= activity.lastPacketNs;
     if (activity.lastDecodedNs == 0)
     {
-        const int64_t lastSign = std::max(activity.connectedNs, activity.lastPacketNs);
+        const int64_t lastSign = std::max({activity.connectedNs, activity.lastPacketNs,
+                                           activity.lastServerReplyNs});
         if (nowNs - lastSign >= InitialVideoTimeoutNs)
         {
             return VideoHealth::NoInitialVideo;
+        }
+        if (waitingForApp)
+        {
+            return VideoHealth::WaitingForApp;
         }
         const bool packetsArrive = activity.lastPacketNs != 0;
         return packetsArrive && nowNs - activity.connectedNs >= DecodeStallNs
@@ -59,15 +78,70 @@ inline VideoHealth EvaluateVideoHealth(const VideoActivity& activity, int64_t no
     {
         return VideoHealth::Healthy;
     }
-    const int64_t lastSign = std::max(activity.lastDecodedNs, activity.lastPacketNs);
-    return nowNs - lastSign >= StreamSilenceTimeoutNs ? VideoHealth::StreamLost
-                                                      : VideoHealth::Stalled;
+    const int64_t lastSign = std::max({activity.lastDecodedNs, activity.lastPacketNs,
+                                       activity.lastServerReplyNs});
+    if (nowNs - lastSign >= StreamSilenceTimeoutNs)
+    {
+        return VideoHealth::StreamLost;
+    }
+    return waitingForApp ? VideoHealth::WaitingForApp : VideoHealth::Stalled;
 }
 
-inline bool ShouldResendClientConnect(uint32_t videoPacketsReceived, int64_t lastSentNs,
-                                      int64_t nowNs)
+// What the server's control replies said about the current connection.
+struct ServerReplies
 {
-    return videoPacketsReceived == 0 && nowNs - lastSentNs >= ClientConnectResendNs;
+    int64_t lastReplyNs = 0;      // last StreamIdle or ConnectResult
+    int64_t lastStreamIdleNs = 0;
+    bool hasConnectResult = false;
+    protocol::ConnectResultCode connectResult = protocol::ConnectResultCode::Accepted;
+    std::string ownerName; // the session owner named by a Busy result
+
+    bool Refused() const
+    {
+        return hasConnectResult && (connectResult == protocol::ConnectResultCode::Busy ||
+                                    connectResult == protocol::ConnectResultCode::EncoderFailed);
+    }
+};
+
+// Records a StreamIdle or ConnectResult payload. Returns false for any other payload.
+inline bool ApplyControlReply(ServerReplies& replies, const uint8_t* data, size_t size, int64_t nowNs)
+{
+    if (data == nullptr || size < 1)
+    {
+        return false;
+    }
+    if (data[0] == static_cast<uint8_t>(protocol::MessageType::StreamIdle) &&
+        size >= sizeof(protocol::StreamIdle))
+    {
+        replies.lastReplyNs = nowNs;
+        replies.lastStreamIdleNs = nowNs;
+        return true;
+    }
+    if (data[0] == static_cast<uint8_t>(protocol::MessageType::ConnectResult) &&
+        size >= sizeof(protocol::ConnectResult))
+    {
+        protocol::ConnectResult result = {};
+        std::memcpy(&result, data, sizeof(result));
+        replies.lastReplyNs = nowNs;
+        replies.hasConnectResult = true;
+        replies.connectResult = result.result;
+        replies.ownerName.assign(result.ownerName, strnlen(result.ownerName, sizeof(result.ownerName)));
+        return true;
+    }
+    return false;
+}
+
+// Until video arrives, ClientConnect is resent every ClientConnectResendNs while the server has not
+// answered, every ClientConnectRetryNs after it refused, and not at all once it accepted.
+inline bool ShouldResendClientConnect(uint32_t videoPacketsReceived, int64_t lastSentNs,
+                                      int64_t nowNs, const ServerReplies& replies)
+{
+    if (videoPacketsReceived != 0 || (replies.hasConnectResult && !replies.Refused()))
+    {
+        return false;
+    }
+    const int64_t interval = replies.Refused() ? ClientConnectRetryNs : ClientConnectResendNs;
+    return nowNs - lastSentNs >= interval;
 }
 
 // Width of one shell hint line in panel glyphs.
@@ -80,12 +154,12 @@ struct ShellHint
     std::string line2;
 };
 
-// Maps an internal connection-loss reason to shell text. The shell font has letters, digits, and
-// a few symbols, so the server name keeps only letters, digits, spaces, '-' and '.'.
-inline ShellHint HintForConnectionLoss(const char* reason, const char* serverName)
+// The shell font has letters, digits, and a few symbols, so a name keeps only letters, digits,
+// spaces, '-' and '.'.
+inline std::string ShellName(const char* value, const char* fallback)
 {
     std::string name;
-    for (const char* ch = serverName; ch != nullptr && *ch != '\0'; ++ch)
+    for (const char* ch = value; ch != nullptr && *ch != '\0'; ++ch)
     {
         const unsigned char c = static_cast<unsigned char>(*ch);
         if (std::isalnum(c) || c == ' ' || c == '-' || c == '.')
@@ -93,10 +167,19 @@ inline ShellHint HintForConnectionLoss(const char* reason, const char* serverNam
             name.push_back(static_cast<char>(c));
         }
     }
-    if (name.empty())
-    {
-        name = "the Mac";
-    }
+    return name.empty() ? fallback : name;
+}
+
+inline void ClampShellHint(ShellHint& hint)
+{
+    hint.line1.resize(std::min(hint.line1.size(), ShellHintLineChars));
+    hint.line2.resize(std::min(hint.line2.size(), ShellHintLineChars));
+}
+
+// Maps an internal connection-loss reason to shell text.
+inline ShellHint HintForConnectionLoss(const char* reason, const char* serverName)
+{
+    const std::string name = ShellName(serverName, "the Mac");
 
     ShellHint hint;
     if (reason == nullptr)
@@ -124,9 +207,38 @@ inline ShellHint HintForConnectionLoss(const char* reason, const char* serverNam
     {
         hint = {"Lost contact with " + name, "Check Wi-Fi and the Mac"};
     }
-    hint.line1.resize(std::min(hint.line1.size(), ShellHintLineChars));
-    hint.line2.resize(std::min(hint.line2.size(), ShellHintLineChars));
+    ClampShellHint(hint);
     return hint;
+}
+
+// Shell status and hint while the server answers without video. An empty status means the
+// replies have nothing to show.
+struct ServerWaitText
+{
+    std::string status;
+    ShellHint hint;
+};
+
+inline ServerWaitText TextForServerWait(const ServerReplies& replies, VideoHealth health,
+                                        const char* serverName)
+{
+    const std::string name = ShellName(serverName, "the Mac");
+    ServerWaitText text;
+    if (health == VideoHealth::WaitingForApp)
+    {
+        text = {"Waiting for app", {"Waiting for the app on", name}};
+    }
+    else if (replies.Refused() && replies.connectResult == protocol::ConnectResultCode::Busy)
+    {
+        text = {"Server busy",
+                {name + " is streaming", "to " + ShellName(replies.ownerName.c_str(), "another headset")}};
+    }
+    else if (replies.Refused())
+    {
+        text = {"Encoder failed - retrying", {"Video encoder failed on", name}};
+    }
+    ClampShellHint(text.hint);
+    return text;
 }
 
 } // namespace oxr::quest_link
