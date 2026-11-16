@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ClientAdmission.h"
+#include "ClientLiveness.h"
 
 #include <array>
 #include <atomic>
@@ -186,9 +187,10 @@ private:
     void HandleClientDisconnect();
     // Watchdog: if a connected client stops sending tracking (e.g. killed abruptly on the
     // WiFi/UDP path, which sends no disconnect), resume broadcasting so a new client can find us.
+    // Runs from the control thread, never from the frame path.
     void CheckClientLiveness(int64_t nowNs);
-    std::atomic<uint64_t> lastTrackingCountSeen_{0};
-    std::atomic<int64_t> lastClientActivityNs_{0};
+    void ResetClientLiveness();
+    oxrsys::ClientLivenessMonitor clientLiveness_;
     // Guarded by clientMutex_ (WiFi control and USB control threads): which address was
     // last refused a ClientConnect and when that was last logged (see ClientAdmission.h).
     oxrsys::ClientAdmissionState clientAdmission_;
