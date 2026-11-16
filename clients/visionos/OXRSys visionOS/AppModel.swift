@@ -184,6 +184,15 @@ final class AppModel {
     private static let directServerHostPreferenceKey = "visionOSDirectServerHost"
     /// IPv4 address of the last server this client decoded video from, by either path.
     private static let lastStreamingServerPreferenceKey = "visionOSLastStreamingServer"
+    #if targetEnvironment(simulator)
+    /// The simulator shares the Mac's network stack, where the runtime itself owns the loopback
+    /// ports the link's relay would bind.
+    private static let usesPeerLink = false
+    #else
+    private static let usesPeerLink = true
+    #endif
+    /// How long a server found over Wi-Fi waits for the same runtime over the direct link.
+    private static let peerLinkPreferenceWindow = Duration.milliseconds(1500)
 
     enum ConnectionState {
         case disconnected
@@ -257,6 +266,7 @@ final class AppModel {
     private let videoReceiver = VideoReceiver()
     private let trackingSender = TrackingSender()
     private let controlChannel = ControlChannel()
+    private let peerLink = PeerToPeerLink()
     private let decoder = VideoDecoder()
     private let latencyReporter = LatencyReporter()
     private let trackingManager = VisionTrackingManager()
@@ -302,6 +312,13 @@ final class AppModel {
     /// the request or the keyframe itself is lost.
     private let lossKeyframeRequestCooldownNs: UInt64 = 250_000_000
     private var usesDirectServerAddress = false
+    /// Bonjour name and interface of the ready direct link; the name is nil while it is down.
+    private var peerLinkServiceName: String?
+    private var peerLinkInterfaceName = ""
+    /// The current session goes through the direct link's loopback relay.
+    private var streamsOverPeerLink = false
+    /// Connects to a server found over Wi-Fi unless the direct link finds the runtime first.
+    private var pendingWiFiConnect: Task<Void, Never>?
 
     init() {
         trackingManager.onTrackingUpdate = { [weak self] snapshot in
@@ -500,18 +517,74 @@ final class AppModel {
         if let direct = DiscoveryClient.normalizedDirectHost(directServerHost), !probeHosts.contains(direct) {
             probeHosts.append(direct)
         }
+        // Once the direct link is ready its relay answers on the loopback control port, so the
+        // same probe gets the runtime's real ServerAnnounce through the link.
+        if Self.usesPeerLink {
+            startPeerLink()
+            if !probeHosts.contains(PeerToPeerLink.relayHost) {
+                probeHosts.append(PeerToPeerLink.relayHost)
+            }
+        }
 
         discovery.start(probeHosts: probeHosts) { [weak self] server in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionState == .discovering else { return }
-                self.discoveredServer = server
-                self.discovery.stop()
-                // Connect as soon as a server appears, like the Android client. Whether we then
-                // enter the immersive space is a separate choice (autoEnterImmersiveOnConnect).
-                self.statusText = "Found \(server.name), connecting..."
-                self.connect()
+                self.serverFound(server)
             }
         }
+    }
+
+    /// Prefers the direct link: a server found over it connects at once, and one found over Wi-Fi
+    /// waits a short window for the direct link to find the runtime too.
+    private func serverFound(_ server: DiscoveredServer) {
+        guard Self.usesPeerLink, server.address != PeerToPeerLink.relayHost else {
+            connect(to: server)
+            return
+        }
+        guard pendingWiFiConnect == nil else { return }
+        statusText = "Found \(server.name), looking for a direct link..."
+        pendingWiFiConnect = Task { [weak self] in
+            try? await Task.sleep(for: Self.peerLinkPreferenceWindow)
+            guard let self, !Task.isCancelled, self.connectionState == .discovering else { return }
+            self.connect(to: server)
+        }
+    }
+
+    private func connect(to server: DiscoveredServer) {
+        pendingWiFiConnect?.cancel()
+        pendingWiFiConnect = nil
+        discoveredServer = server
+        discovery.stop()
+        // Connect as soon as a server appears, like the Android client. Whether we then
+        // enter the immersive space is a separate choice (autoEnterImmersiveOnConnect).
+        statusText = "Found \(server.name), connecting..."
+        connect()
+    }
+
+    private func startPeerLink() {
+        peerLink.start { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handlePeerLinkEvent(event)
+            }
+        }
+    }
+
+    private func handlePeerLinkEvent(_ event: PeerToPeerLink.Event) {
+        switch event {
+        case let .ready(serviceName, interfaceName):
+            peerLinkServiceName = serviceName
+            peerLinkInterfaceName = interfaceName
+        case .lost:
+            peerLinkServiceName = nil
+            if streamsOverPeerLink {
+                handleConnectionLost(reason: "The direct link was lost")
+            }
+        }
+    }
+
+    private func stopPeerLink() {
+        peerLink.stop()
+        peerLinkServiceName = nil
     }
 
     func connectDirect() {
@@ -655,7 +728,8 @@ final class AppModel {
         controlChannel.sendClientConnect(clientConnect)
         pendingClientConnect = clientConnect
         lastClientConnectSentNs = VideoReceiver.monotonicNs()
-        connectedServerName = server.name
+        streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
+        connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
         trackingSender.connect(serverIP: serverAddress)
         connectedServerAddress = serverAddress
         rememberedConnectedServer = false
@@ -666,7 +740,9 @@ final class AppModel {
         connectionState = .streaming
         connectedAtNs = VideoReceiver.monotonicNs()
         wantsImmersiveSpace = autoEnterImmersiveOnConnect
-        streamingStatusText = "Streaming from \(server.name) via \(serverAddress)"
+        streamingStatusText = streamsOverPeerLink
+            ? "Streaming from \(connectedServerName) via direct link (\(peerLinkInterfaceName))"
+            : "Streaming from \(server.name) via \(serverAddress)"
         statusText = streamingStatusText
     }
 
@@ -700,6 +776,14 @@ final class AppModel {
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()
+        pendingWiFiConnect?.cancel()
+        pendingWiFiConnect = nil
+        streamsOverPeerLink = false
+        // After the goodbye, which the link forwards before it closes. A lost connection keeps the
+        // link, which reconnects on its own while discovery runs again.
+        if userInitiated {
+            stopPeerLink()
+        }
         latencyReporter.reset()
 
         connectionState = .disconnected
@@ -779,6 +863,7 @@ final class AppModel {
         guard connectionState != .disconnected else { return }
         resumeDiscoveryOnForeground = shouldAutoReconnect
         disconnect(userInitiated: false)
+        stopPeerLink()
         statusText = "Paused while in the background"
     }
 
@@ -921,7 +1006,10 @@ final class AppModel {
         if framesDecoded != lastDecodedFrames {
             if !rememberedConnectedServer {
                 rememberedConnectedServer = true
-                UserDefaults.standard.set(connectedServerAddress, forKey: Self.lastStreamingServerPreferenceKey)
+                // The relay address says nothing about where the runtime is on Wi-Fi.
+                if !streamsOverPeerLink {
+                    UserDefaults.standard.set(connectedServerAddress, forKey: Self.lastStreamingServerPreferenceKey)
+                }
             }
             lastDecodedFrames = framesDecoded
             lastDecodeProgressNs = now
