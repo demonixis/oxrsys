@@ -53,6 +53,7 @@ enum SpatialControllerSupport {
     static func input(from controller: GCController,
                       isLeftHand: Bool,
                       target: Target = .metaTouch) -> Input {
+        claimFromSystemGestures(controller)
         logElementNamesOnce(controller)
         let state = controller.input
         let buttons = state.buttons
@@ -121,6 +122,21 @@ enum SpatialControllerSupport {
         print("[SpatialDiag]   buttons: \(profile.buttons.keys.sorted())")
         print("[SpatialDiag]   axes:    \(profile.axes.keys.sorted())")
         print("[SpatialDiag]   dpads:   \(profile.dpads.keys.sorted())")
+        let bound = profile.allElements.filter(\.isBoundToSystemGesture).flatMap(\.aliases).sorted()
+        let refused = profile.allElements.filter { $0.preferredSystemGestureState != .disabled }
+            .flatMap(\.aliases).sorted()
+        print("[SpatialDiag]   system gestures: bound=\(bound) refused=\(refused)")
+    }
+
+    /// Asks visionOS not to treat any of the controller's elements as a system gesture. By default
+    /// it turns presses into pinches aimed at whatever window the user looks at, so a press while
+    /// looking at another app (Mac Virtual Display) or at the stream never reached GameController.
+    /// Applied on every read because a reconnected controller comes back with the defaults.
+    private static func claimFromSystemGestures(_ controller: GCController) {
+        for element in controller.physicalInputProfile.allElements
+        where element.preferredSystemGestureState != .disabled {
+            element.preferredSystemGestureState = .disabled
+        }
     }
 
     /// Orientation correction applied to the tracked accessory pose to match the target profile's
