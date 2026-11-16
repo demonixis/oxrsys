@@ -33,7 +33,17 @@ struct ContentView: View {
         .padding(20)
         .frame(width: 360)
         .onAppear {
+            print("[Window] Control window open")
             VisionTrackingManager.logLaunchDiagnostics()
+        }
+        .onDisappear {
+            print("[Window] Control window closed")
+            // The window holds the app's game-controller opt-in, and a CompositorLayer has no view to
+            // carry it, so visionOS delivers no controller buttons while it is closed. Bring it back
+            // while streaming, unless the user chose to hide it in the immersive view.
+            guard appModel.connectionState == .streaming,
+                  appModel.keepControlWindowVisibleInImmersive else { return }
+            openWindow(id: appModel.controlWindowID)
         }
         .task {
             // Start looking for a server immediately, like the Android client, so a launch with
