@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MPL-2.0
+
+import Foundation
+import XCTest
+@testable import OXRSysStreaming
+
+final class ControlChannelTests: XCTestCase {
+    /// A loopback UDP socket standing in for the runtime's control port.
+    private final class FakeServer {
+        let fd: Int32
+        let port: UInt16
+
+        init() throws {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { throw XCTSkip("no UDP socket") }
+            self.fd = fd
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let bound = withUnsafeMutablePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, length) == 0 && getsockname(fd, sa, &length) == 0
+                }
+            }
+            guard bound else {
+                close(fd)
+                throw XCTSkip("cannot bind loopback UDP")
+            }
+            port = UInt16(bigEndian: addr.sin_port)
+            var timeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        deinit { close(fd) }
+
+        func receive() -> (bytes: [UInt8], sender: sockaddr_in)? {
+            var buffer = [UInt8](repeating: 0, count: 2048)
+            var sender = sockaddr_in()
+            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let count = withUnsafeMutablePointer(to: &sender) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    recvfrom(fd, &buffer, buffer.count, 0, sa, &length)
+                }
+            }
+            guard count > 0 else { return nil }
+            return (Array(buffer.prefix(count)), sender)
+        }
+
+        func send(_ bytes: [UInt8], to address: sockaddr_in) {
+            var address = address
+            _ = withUnsafePointer(to: &address) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, bytes, bytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    func testGoodbyeIsTheOneByteServerDisconnectMessage() throws {
+        let server = try FakeServer()
+        let channel = ControlChannel()
+        channel.connect(serverIP: "127.0.0.1", port: server.port)
+        channel.sendGoodbye()
+        channel.disconnect()
+
+        for _ in 0..<3 {
+            XCTAssertEqual(server.receive()?.bytes, [0x03])
+        }
+    }
+
+    func testServerDisconnectToClientConnectSourceIsReported() throws {
+        let server = try FakeServer()
+        let channel = ControlChannel()
+        let disconnected = expectation(description: "server disconnect reported")
+        channel.connect(serverIP: "127.0.0.1", port: server.port, onServerDisconnect: {
+            disconnected.fulfill()
+        })
+        channel.sendClientConnect(DiscoveryClient.makeClientConnect(deviceName: "Test"))
+
+        let connect = try XCTUnwrap(server.receive())
+        XCTAssertEqual(connect.bytes.count, MemoryLayout<ClientConnect>.size)
+        XCTAssertEqual(connect.bytes.first, MessageType.clientConnect.rawValue)
+
+        // The runtime addresses its control messages to the ClientConnect source port.
+        server.send([ControlType.haptics.rawValue, 0, 0, 0], to: connect.sender)
+        server.send([MessageType.serverDisconnect.rawValue], to: connect.sender)
+        wait(for: [disconnected], timeout: 2)
+        channel.disconnect()
+    }
+}

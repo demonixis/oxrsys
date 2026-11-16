@@ -613,15 +613,20 @@ final class AppModel {
         foveationState.set(Self.foveationParams(announce: server.announce, enabled: true))
         postFXState.setSharpen(Self.sharpenStrength(from: server.announce))
 
-        let connectionServer = DiscoveredServer(announce: server.announce, address: serverAddress)
-        discovery.sendConnect(
-            to: connectionServer,
+        // ClientConnect goes out on the control socket, so the server's control messages,
+        // including its ServerDisconnect, come back to that socket.
+        discovery.stop()
+        controlChannel.connect(serverIP: serverAddress, onServerDisconnect: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleConnectionLost(reason: "The server ended the session")
+            }
+        })
+        controlChannel.sendClientConnect(DiscoveryClient.makeClientConnect(
             deviceName: "OXRSys visionOS",
             refreshRateHz: UInt32(refreshRateHz),
             clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding
-        )
+        ))
         trackingSender.connect(serverIP: serverAddress)
-        controlChannel.connect(serverIP: serverAddress)
 
         startStatsTimer()
         updateTrackingState()
@@ -655,6 +660,9 @@ final class AppModel {
         stopStatsTimer()
         videoReceiver.stop()
         trackingSender.disconnect()
+        // Let the server end the session now instead of waiting out its tracking timeout, so it
+        // returns to discovery and can answer this client's next request immediately.
+        controlChannel.sendGoodbye()
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()

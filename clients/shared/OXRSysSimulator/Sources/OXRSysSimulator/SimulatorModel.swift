@@ -248,6 +248,7 @@ final class SimulatorModel {
         stopStatsTimer()
         videoReceiver.stop()
         trackingSender.disconnect()
+        controlChannel.sendGoodbye()
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()

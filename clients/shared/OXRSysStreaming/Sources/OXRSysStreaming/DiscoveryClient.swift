@@ -321,6 +321,23 @@ public final class DiscoveryClient: @unchecked Sendable {
         }
     }
 
+    /// The ClientConnect this client sends: H.265 preferred, H.264 also supported.
+    public static func makeClientConnect(
+        deviceName: String,
+        maxBitrateMbps: UInt32 = OXRProtocol.clientMaxBitrateUseServerConfig,
+        refreshRateHz: UInt32 = 0,
+        clientCapabilities: UInt32 = 0
+    ) -> ClientConnect {
+        var connect = ClientConnect()
+        connect.preferredCodec = VideoCodec.h265.rawValue
+        connect.supportedCodecs = ClientCodecCapability.h265 | ClientCodecCapability.h264
+        connect.maxBitrateMbps = maxBitrateMbps
+        connect.refreshRateHz = refreshRateHz
+        connect.clientCapabilities = clientCapabilities
+        connect.setDeviceName(deviceName)
+        return connect
+    }
+
     /// Send ClientConnect and stop discovery. Does NOT block — sends immediately.
     public func sendConnect(
         to server: DiscoveredServer,
@@ -336,13 +353,12 @@ public final class DiscoveryClient: @unchecked Sendable {
             return
         }
 
-        var connect = ClientConnect()
-        connect.preferredCodec = VideoCodec.h265.rawValue
-        connect.supportedCodecs = ClientCodecCapability.h265 | ClientCodecCapability.h264
-        connect.maxBitrateMbps = maxBitrateMbps
-        connect.refreshRateHz = refreshRateHz
-        connect.clientCapabilities = clientCapabilities
-        connect.setDeviceName(deviceName)
+        var connect = Self.makeClientConnect(
+            deviceName: deviceName,
+            maxBitrateMbps: maxBitrateMbps,
+            refreshRateHz: refreshRateHz,
+            clientCapabilities: clientCapabilities
+        )
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
