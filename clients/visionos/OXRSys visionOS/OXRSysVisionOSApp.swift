@@ -42,10 +42,10 @@ struct Vision_PlayerApp: App {
             ContentView()
                 .environment(appModel)
                 // Without this opt-in visionOS turns controller buttons into pinch gestures,
-                // and GameController reads every button and axis at rest. Events still reach
-                // the window too, so the trigger can press its buttons.
-                .handlesGameControllerEvents(matching: .gamepad,
-                                             withOptions: .receivesEventsInView(true))
+                // and GameController reads every button and axis at rest. Delivering the events
+                // to the window as well (receivesEventsInView) left the first session after
+                // launch without any controller input on device.
+                .handlesGameControllerEvents(matching: .gamepad)
         }
         // The window shrinks to its status line while immersed.
         .windowResizability(.contentSize)
