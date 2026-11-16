@@ -2311,6 +2311,7 @@ void XrApp::StopNetworking()
 void XrApp::ResetConnection(const char* reason)
 {
     LOGI("Resetting connection: %s", reason != nullptr ? reason : "unspecified");
+    DiscardUsbAdbProbe();
     StopControlReceiver();
     StopStreamConfigWorker();
     CloseControlSocket();
@@ -2467,37 +2468,30 @@ bool XrApp::OpenControlSocket(const char* serverIp)
     return true;
 }
 
-bool XrApp::OpenUsbControlSocket()
+int XrApp::OpenUsbControlSocket()
 {
-    if (controlTcpSocket_ >= 0)
-    {
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-    }
-
-    controlTcpSocket_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (controlTcpSocket_ < 0)
+    int controlSocket = socket(AF_INET, SOCK_STREAM, 0);
+    if (controlSocket < 0)
     {
         LOGE("Failed to create USB TCP control socket");
-        return false;
+        return -1;
     }
-    ConfigureTcpSocket(controlTcpSocket_);
+    ConfigureTcpSocket(controlSocket);
     timeval timeout = {0, 250000};
-    setsockopt(controlTcpSocket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(controlSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(protocol::CONTROL_PORT);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (connect(controlTcpSocket_, (sockaddr*)&addr, sizeof(addr)) < 0)
+    if (connect(controlSocket, (sockaddr*)&addr, sizeof(addr)) < 0)
     {
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-        return false;
+        close(controlSocket);
+        return -1;
     }
 
-    return true;
+    return controlSocket;
 }
 
 void XrApp::CloseControlSocket()
@@ -2568,27 +2562,22 @@ void XrApp::OnServerFound(const protocol::ServerAnnounce& server, const char* se
                                   : TransportMode::WifiUdp);
 }
 
-bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
+XrApp::UsbAdbProbe XrApp::ProbeUsbAdbServer(bool logUnavailable)
 {
-    if (IsConnected() || needsReconnect_.load())
-    {
-        return false;
-    }
-
-    ConnectionState previousState = connectionState_.load();
-    if (!OpenUsbControlSocket())
+    UsbAdbProbe probe;
+    const int controlSocket = OpenUsbControlSocket();
+    if (controlSocket < 0)
     {
         if (logUnavailable)
         {
             LOGI("USB ADB control socket not available; adb reverse may not be configured");
         }
-        connectionState_.store(previousState);
-        return false;
+        return probe;
     }
 
     protocol::TcpRecordHeader header = {};
     std::vector<uint8_t> payload;
-    if (!ReadTcpRecord(controlTcpSocket_, header, payload) ||
+    if (!ReadTcpRecord(controlSocket, header, payload) ||
         header.type != protocol::TcpRecordType::ServerAnnounce ||
         payload.size() < protocol::SERVER_ANNOUNCE_BASE_SIZE)
     {
@@ -2596,20 +2585,74 @@ bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
         {
             LOGW("USB ADB control connected but no valid ServerAnnounce was received");
         }
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-        connectionState_.store(previousState);
+        close(controlSocket);
+        return probe;
+    }
+
+    memcpy(&probe.server, payload.data(), std::min(payload.size(), sizeof(probe.server)));
+    probe.socket = controlSocket;
+    return probe;
+}
+
+bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
+{
+    if (probe.socket < 0)
+    {
+        return false;
+    }
+    if (IsConnected() || needsReconnect_.load())
+    {
+        close(probe.socket);
         return false;
     }
 
-    protocol::ServerAnnounce server = {};
-    memcpy(&server, payload.data(), std::min(payload.size(), sizeof(server)));
-    ConfigureServerConnection(server, "127.0.0.1", TransportMode::UsbAdbTcp);
+    if (controlTcpSocket_ >= 0)
+    {
+        close(controlTcpSocket_);
+    }
+    controlTcpSocket_ = probe.socket;
+    ConfigureServerConnection(probe.server, "127.0.0.1", TransportMode::UsbAdbTcp);
     return IsConnected();
+}
+
+void XrApp::DiscardUsbAdbProbe()
+{
+    if (usbAdbProbe_.valid())
+    {
+        const UsbAdbProbe probe = usbAdbProbe_.get();
+        if (probe.socket >= 0)
+        {
+            close(probe.socket);
+        }
+    }
+}
+
+bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
+{
+    if (IsConnected() || needsReconnect_.load())
+    {
+        return false;
+    }
+    return AdoptUsbAdbProbe(ProbeUsbAdbServer(logUnavailable));
 }
 
 void XrApp::RetryUsbAdbTransportIfNeeded()
 {
+    // The probe connects and waits up to 250 ms for a ServerAnnounce, so it runs off the XR frame
+    // thread; its result is adopted here once it is ready.
+    if (usbAdbProbe_.valid())
+    {
+        if (usbAdbProbe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return;
+        }
+        if (AdoptUsbAdbProbe(usbAdbProbe_.get()))
+        {
+            LOGI("USB ADB transport selected after retry");
+        }
+        return;
+    }
+
     if (IsConnected() || needsReconnect_.load())
     {
         return;
@@ -2635,10 +2678,7 @@ void XrApp::RetryUsbAdbTransportIfNeeded()
         LOGI("Retrying USB ADB transport (attempt %u)", usbAdbRetryAttempts_);
     }
 
-    if (TryStartUsbAdbTransport(logAttempt))
-    {
-        LOGI("USB ADB transport selected after retry");
-    }
+    usbAdbProbe_ = std::async(std::launch::async, &XrApp::ProbeUsbAdbServer, logAttempt);
 }
 
 void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,

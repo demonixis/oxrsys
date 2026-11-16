@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -102,10 +103,19 @@ private:
     void OnServerFound(const protocol::ServerAnnounce& server, const char* serverIp);
     void ConfigureServerConnection(const protocol::ServerAnnounce& server, const char* serverIp,
                                    TransportMode transportMode);
+    // A USB ADB control connection that answered with a ServerAnnounce (socket -1 otherwise).
+    struct UsbAdbProbe
+    {
+        int socket = -1;
+        protocol::ServerAnnounce server = {};
+    };
+    static UsbAdbProbe ProbeUsbAdbServer(bool logUnavailable);
+    bool AdoptUsbAdbProbe(const UsbAdbProbe& probe);
+    void DiscardUsbAdbProbe();
     bool TryStartUsbAdbTransport(bool logUnavailable = true);
     void RetryUsbAdbTransportIfNeeded();
     bool OpenControlSocket(const char* serverIp);
-    bool OpenUsbControlSocket();
+    static int OpenUsbControlSocket();
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
@@ -280,6 +290,7 @@ private:
     std::atomic<bool> shellPendingNetworkReset_{false};
     std::chrono::steady_clock::time_point lastUsbAdbRetryTime_;
     uint32_t usbAdbRetryAttempts_ = 0;
+    std::future<UsbAdbProbe> usbAdbProbe_;
     char serverIp_[64] = {};
     // Last server that streamed over Wi-Fi, persisted in the app's internal storage.
     std::string rememberedServerPath_;
