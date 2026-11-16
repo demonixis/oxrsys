@@ -332,11 +332,12 @@ actor ImmersiveRenderer {
                                  index: 2)
 
         // Post-process (contrast-adaptive sharpening); sharpen == 0 is a passthrough. A stale
-        // frame is dimmed, and a stalled stream shows a ring pulsing once a second.
+        // frame is dimmed, and a stalled stream shows a ring pulsing once a second unless the
+        // server says it is only waiting for the app.
         var postfx = PostFXParams(sharpen: appModel.sharpenStrength())
         postfx.brightness = presentation.brightness
         postfx.staleFrame = presentation.warp == .rotationOnly ? 1 : 0
-        if presentation.showsStallIndicator {
+        if presentation.showsStallIndicator && !appModel.isServerWaitingForApp() {
             let phase = Float(nowNs % 1_000_000_000) / 1_000_000_000
             postfx.stallPulse = 0.35 + 0.35 * (1 + sin(phase * 2 * .pi)) / 2
         }

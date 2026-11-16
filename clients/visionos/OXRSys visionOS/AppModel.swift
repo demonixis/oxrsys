@@ -272,6 +272,8 @@ final class AppModel {
     /// The ClientConnect of the current connection, resent until the first video packet arrives.
     /// UDP can lose it, and until it lands the server never starts streaming. nil once video flows.
     private var pendingClientConnect: ClientConnect?
+    private var lastClientConnectSentNs: Int64 = 0
+    private var connectedServerName = ""
     /// Address of the current connection, remembered once its first frame decodes.
     private var connectedServerAddress = ""
     private var streamingStatusText = ""
@@ -645,10 +647,13 @@ final class AppModel {
         let clientConnect = DiscoveryClient.makeClientConnect(
             deviceName: "OXRSys visionOS",
             refreshRateHz: UInt32(refreshRateHz),
-            clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding
+            clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding |
+                ClientCapabilityFlags.controlReplies
         )
         controlChannel.sendClientConnect(clientConnect)
         pendingClientConnect = clientConnect
+        lastClientConnectSentNs = VideoReceiver.monotonicNs()
+        connectedServerName = server.name
         trackingSender.connect(serverIP: serverAddress)
         connectedServerAddress = serverAddress
         rememberedConnectedServer = false
@@ -858,21 +863,27 @@ final class AppModel {
             lastPacketsReceived = packets
             lastPacketProgressNs = now
         }
-        let linkAlive = lastPacketProgressNs != 0 && now - lastPacketProgressNs < 2_000_000_000
+        // A StreamIdle or ConnectResult from the server also shows the link is alive.
+        let replies = controlChannel.serverReplies()
+        let linkAlive = (lastPacketProgressNs != 0 && now - lastPacketProgressNs < 2_000_000_000) ||
+            replies.answered(withinNs: 2_000_000_000, nowNs: now)
 
-        // Until the first video packet arrives, resend ClientConnect on every 500 ms health tick.
+        // Until the first video packet arrives, resend ClientConnect on every 500 ms health tick
+        // until the server answers, every 3 s after it refused, and not at all once it accepted.
         // The server treats a repeat from the same address as the same client.
         if let clientConnect = pendingClientConnect {
-            if packets == 0 {
-                controlChannel.sendClientConnect(clientConnect)
-            } else {
+            if packets != 0 {
                 pendingClientConnect = nil
+            } else if replies.shouldResendClientConnect(lastSentNs: lastClientConnectSentNs, nowNs: now) {
+                controlChannel.sendClientConnect(clientConnect)
+                lastClientConnectSentNs = now
             }
         }
 
         if videoReceiver.framesDelivered == 0 {
-            // Bounded: after 10 s without any video, go back to discovery.
-            if connectedAtNs != 0, now - connectedAtNs > 10_000_000_000, !linkAlive {
+            // Bounded: after 10 s without any video or server reply, go back to discovery.
+            if connectedAtNs != 0, now - connectedAtNs > 10_000_000_000, !linkAlive,
+               !replies.answered(withinNs: 10_000_000_000, nowNs: now) {
                 handleConnectionLost(reason: "No video from the server")
             }
             return
@@ -882,6 +893,10 @@ final class AppModel {
         if lastFrameNs != 0, now - lastFrameNs > 2_000_000_000 {
             guard linkAlive else {
                 handleConnectionLost(reason: "Server stopped streaming")
+                return
+            }
+            // The app submits no frames, so no keyframe can help.
+            if replies.isWaitingForApp(nowNs: now) {
                 return
             }
             // Packets are arriving but nothing reassembles: ask for a keyframe so recovery does
@@ -950,7 +965,14 @@ final class AppModel {
         // view shows the same state as a dimmed frame with a pulsing ring.
         let lastFrameNs = videoReceiver.lastFrameDeliveryTimeNs
         let stalled = lastFrameNs != 0 && now - lastFrameNs > 500_000_000
-        statusText = stalled ? "Reconnecting…" : streamingStatusText
+        statusText = controlChannel.serverReplies().statusText(serverName: connectedServerName, nowNs: now) ??
+            (stalled ? "Reconnecting…" : streamingStatusText)
+    }
+
+    /// The server says the OpenXR app submits no frames, so a stale frame is waiting, not
+    /// reconnecting.
+    nonisolated func isServerWaitingForApp() -> Bool {
+        controlChannel.serverReplies().isWaitingForApp(nowNs: VideoReceiver.monotonicNs())
     }
 
     nonisolated func currentPixelBuffer() -> CVPixelBuffer? {

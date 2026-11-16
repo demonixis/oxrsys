@@ -89,4 +89,30 @@ final class ControlChannelTests: XCTestCase {
         wait(for: [disconnected], timeout: 2)
         channel.disconnect()
     }
+
+    func testConnectResultAndStreamIdleToClientConnectSourceAreRecorded() throws {
+        let server = try FakeServer()
+        let channel = ControlChannel()
+        channel.connect(serverIP: "127.0.0.1", port: server.port)
+        channel.sendClientConnect(DiscoveryClient.makeClientConnect(deviceName: "Test"))
+        let connect = try XCTUnwrap(server.receive())
+
+        var result = ConnectResult()
+        result.result = ConnectResultCode.busy.rawValue
+        withUnsafeMutableBytes(of: &result.ownerName) { name in
+            name.copyBytes(from: Array("Quest 3".utf8))
+        }
+        server.send(withUnsafeBytes(of: result) { Array($0) }, to: connect.sender)
+        server.send(withUnsafeBytes(of: StreamIdle()) { Array($0) }, to: connect.sender)
+
+        let deadline = Date().addingTimeInterval(2)
+        while channel.serverReplies().lastStreamIdleNs == 0, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let replies = channel.serverReplies()
+        XCTAssertEqual(replies.connectResult, .busy)
+        XCTAssertEqual(replies.ownerName, "Quest 3")
+        XCTAssertNotEqual(replies.lastStreamIdleNs, 0)
+        channel.disconnect()
+    }
 }

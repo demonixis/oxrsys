@@ -3,8 +3,8 @@
 // ControlChannel.swift — Control traffic with the server on UDP 9946.
 // Sends ClientConnect, latency reports, keyframe requests, packet NACKs and the ServerDisconnect
 // goodbye from one socket, so the server's replies to the ClientConnect source port reach it.
-// Of the server's messages only ServerDisconnect is handled; haptics and stream reconfiguration
-// are not implemented.
+// Of the server's messages ServerDisconnect, StreamIdle and ConnectResult are handled; haptics and
+// stream reconfiguration are not implemented.
 
 import Foundation
 import os
@@ -15,6 +15,7 @@ public final class ControlChannel: @unchecked Sendable {
     private struct State {
         var socket: Int32 = -1
         var serverAddr = sockaddr_in()
+        var replies = ServerReplies()
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -59,6 +60,7 @@ public final class ControlChannel: @unchecked Sendable {
         state.withLock { state in
             state.socket = fd
             state.serverAddr = serverAddr
+            state.replies = ServerReplies()
         }
 
         let thread = Thread { [self] in
@@ -103,6 +105,11 @@ public final class ControlChannel: @unchecked Sendable {
         }
     }
 
+    /// The StreamIdle and ConnectResult replies received since `connect`.
+    public func serverReplies() -> ServerReplies {
+        state.withLock { $0.replies }
+    }
+
     public func disconnect() {
         let hadSocket = state.withLock { state in
             let socket = state.socket
@@ -125,6 +132,14 @@ public final class ControlChannel: @unchecked Sendable {
                 }
             }
             guard received >= 1, sender.sin_addr.s_addr == serverAddress else { continue }
+            let nowNs = VideoReceiver.monotonicNs()
+            let message = Array(buffer.prefix(received))
+            let isReply = state.withLock { state in
+                state.socket == fd && message.withUnsafeBytes { state.replies.apply($0, nowNs: nowNs) }
+            }
+            if isReply {
+                continue
+            }
             if buffer[0] == MessageType.serverDisconnect.rawValue {
                 print("[Control] Server ended the session")
                 onServerDisconnect?()
