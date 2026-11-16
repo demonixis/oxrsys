@@ -23,16 +23,40 @@ QuestFrameReassembler::QuestFrameReassembler(DeliverFn deliver, NackFn nack)
 {
 }
 
-QuestFrameReassembler::Slot* QuestFrameReassembler::FindSlot(uint32_t frameIndex)
+QuestFrameReassembler::Slot* QuestFrameReassembler::FindSlot(uint32_t frameIndex,
+                                                              uint32_t totalPackets)
 {
     for (Slot& slot : slots_)
     {
-        if (slot.active && slot.frameIndex == frameIndex)
+        if (slot.active && slot.frameIndex == frameIndex && slot.totalPackets == totalPackets)
         {
             return &slot;
         }
     }
     return nullptr;
+}
+
+const QuestFrameReassembler::RetiredGroup* QuestFrameReassembler::FindRetired(
+    uint32_t frameIndex, uint32_t totalPackets) const
+{
+    for (auto it = retiredGroups_.rbegin(); it != retiredGroups_.rend(); ++it)
+    {
+        if (it->frameIndex == frameIndex && it->totalPackets == totalPackets)
+        {
+            return &*it;
+        }
+    }
+    return nullptr;
+}
+
+void QuestFrameReassembler::Retire(Slot& slot, bool mayReceiveRetransmits)
+{
+    slot.active = false;
+    retiredGroups_.push_back({slot.frameIndex, slot.totalPackets, mayReceiveRetransmits});
+    if (retiredGroups_.size() > RetiredGroupCapacity)
+    {
+        retiredGroups_.erase(retiredGroups_.begin());
+    }
 }
 
 QuestFrameReassembler::Slot* QuestFrameReassembler::OldestSlot()
@@ -47,7 +71,8 @@ QuestFrameReassembler::Slot* QuestFrameReassembler::OldestSlot()
         }
         // Wrap-aware: frame indices are compared as distances behind the newest frame.
         const int32_t age = static_cast<int32_t>(newestFrameIndex_ - slot.frameIndex);
-        if (oldest == nullptr || age > oldestAge)
+        if (oldest == nullptr || age > oldestAge ||
+            (age == oldestAge && slot.sequence < oldest->sequence))
         {
             oldest = &slot;
             oldestAge = age;
@@ -79,6 +104,7 @@ QuestFrameReassembler::Slot* QuestFrameReassembler::OpenSlot(
     slot->complete = false;
     slot->frameIndex = header.frameIndex;
     slot->totalPackets = header.totalPackets;
+    slot->sequence = nextSequence_++;
     slot->receivedPackets = 0;
     slot->highestPacketIndex = 0;
     slot->timestampNs = header.presentationTimeNs;
@@ -114,7 +140,8 @@ void QuestFrameReassembler::Abandon(Slot& slot)
         REASSEMBLY_LOG("Frame %u dropped (%u/%u packets received, %u NACK rounds)",
                        slot.frameIndex, slot.receivedPackets, slot.totalPackets, slot.nackRounds);
     }
-    slot.active = false;
+    // Its missing packets may still arrive late; they must not reopen it.
+    Retire(slot, true);
     awaitingKeyframe_ = true;
 }
 
@@ -127,6 +154,7 @@ void QuestFrameReassembler::DropAll()
             Abandon(slot);
         }
     }
+    retiredGroups_.clear();
     hasNewestFrame_ = false;
 }
 
@@ -140,13 +168,7 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
     payloadSize = std::min(payloadSize, protocol::MAX_PACKET_PAYLOAD);
     const bool fecPacket = (header.flags & protocol::VIDEO_FLAG_FEC) != 0;
 
-    Slot* slot = FindSlot(header.frameIndex);
-    if (slot != nullptr && slot->totalPackets != header.totalPackets)
-    {
-        // The same index with a different size belongs to a restarted stream.
-        DropAll();
-        slot = nullptr;
-    }
+    Slot* slot = FindSlot(header.frameIndex, header.totalPackets);
     if (slot == nullptr)
     {
         if (fecPacket)
@@ -156,7 +178,7 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
         if (hasNewestFrame_)
         {
             const int32_t age = static_cast<int32_t>(newestFrameIndex_ - header.frameIndex);
-            if (age >= 0 && age < LateFrameWindow)
+            if (age > 0 && age < LateFrameWindow)
             {
                 // A late or retransmitted packet of a frame that was already delivered or
                 // abandoned. It must never disturb the newer frames in flight.
@@ -166,6 +188,13 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
             {
                 DropAll();
             }
+        }
+        // A finished group's retransmits follow only its NACKs, and the frame's next NAL unit
+        // with the same key starts at its first packet. Anything else is a late duplicate.
+        const RetiredGroup* retired = FindRetired(header.frameIndex, header.totalPackets);
+        if (retired != nullptr && (retired->mayReceiveRetransmits || header.packetIndex != 0))
+        {
+            return;
         }
         slot = OpenSlot(header, nowNs);
         newestFrameIndex_ = header.frameIndex;
@@ -257,7 +286,7 @@ void QuestFrameReassembler::Deliver(Slot& slot)
     if (awaitingKeyframe_ && (slot.flags & protocol::VIDEO_FLAG_KEYFRAME) == 0)
     {
         // This frame references a lost one; decoding it would only spread corruption.
-        slot.active = false;
+        Retire(slot, slot.nackRounds > 0);
         return;
     }
     awaitingKeyframe_ = false;
@@ -290,7 +319,7 @@ void QuestFrameReassembler::Deliver(Slot& slot)
         frameData = compactedData_.data();
     }
 
-    slot.active = false;
+    Retire(slot, slot.nackRounds > 0);
     if (deliver_)
     {
         deliver_(frameData, totalSize, slot.timestampNs, slot.flags, slot.codec);

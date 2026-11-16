@@ -20,6 +20,8 @@ namespace oxr
  * of resetting a newer one, asks for retransmission while the server still caches the frame, and
  * delivers frames in frame-index order. A frame that cannot be completed in time is abandoned,
  * and because later frames reference it, nothing more is delivered until the next keyframe.
+ * Each NAL unit is its own packet group keyed by frame index and packet count; a keyframe's
+ * one-packet parameter sets share one frame index, so a finished key may start the next NAL unit.
  * Not thread-safe: one receive thread owns it.
  */
 class QuestFrameReassembler
@@ -41,6 +43,7 @@ public:
     // A packet more than this many frames older than the newest frame starts a new stream (the
     // server restarts frame numbering when it reinitializes its encoder); a closer one is late.
     static constexpr int32_t LateFrameWindow = 64;
+    static constexpr size_t RetiredGroupCapacity = 16;
 
     QuestFrameReassembler(DeliverFn deliver, NackFn nack);
 
@@ -63,6 +66,8 @@ private:
         bool complete = false;
         uint32_t frameIndex = 0;
         uint32_t totalPackets = 0;
+        // Arrival order, which matches the server's NAL order within one frame.
+        uint64_t sequence = 0;
         uint32_t receivedPackets = 0;
         uint32_t highestPacketIndex = 0;
         int64_t timestampNs = 0;
@@ -81,7 +86,17 @@ private:
         std::vector<uint16_t> fecGroupLastPacketSizes;
     };
 
-    Slot* FindSlot(uint32_t frameIndex);
+    struct RetiredGroup
+    {
+        uint32_t frameIndex = 0;
+        uint32_t totalPackets = 0;
+        // Retransmits may still arrive for a group that sent NACKs or was abandoned.
+        bool mayReceiveRetransmits = false;
+    };
+
+    Slot* FindSlot(uint32_t frameIndex, uint32_t totalPackets);
+    const RetiredGroup* FindRetired(uint32_t frameIndex, uint32_t totalPackets) const;
+    void Retire(Slot& slot, bool mayReceiveRetransmits);
     Slot* OldestSlot();
     Slot* OpenSlot(const protocol::VideoPacketHeader& header, int64_t nowNs);
     void Abandon(Slot& slot);
@@ -95,6 +110,8 @@ private:
     NackFn nack_;
     std::array<Slot, MaxSlots> slots_;
     std::vector<uint8_t> compactedData_;
+    std::vector<RetiredGroup> retiredGroups_;
+    uint64_t nextSequence_ = 0;
     bool hasNewestFrame_ = false;
     uint32_t newestFrameIndex_ = 0;
     bool awaitingKeyframe_ = false;
