@@ -93,4 +93,7 @@ public:
     // local_network_error: set while discovery sends fail in a way that indicates the macOS
     // Local Network permission is denied for this app; empty otherwise.
     static void SetLocalNetworkError(const std::string& error);
+    // peer_to_peer_link: the Wi-Fi peer-to-peer link (wifi_peer_to_peer): "off", "advertising",
+    // or "connected:<interface>", such as "connected:awdl0".
+    static void SetPeerToPeerLink(const std::string& link);
 };

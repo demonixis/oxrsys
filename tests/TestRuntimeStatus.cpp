@@ -223,6 +223,7 @@ TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
     CHECK(Contains(status, "\"last_disconnect_reason\": \"\""));
     CHECK(Contains(status, "\"last_error\": \"\""));
     CHECK(Contains(status, "\"local_network_error\": \"\""));
+    CHECK(Contains(status, "\"peer_to_peer_link\": \"off\""));
 
     // The server starts and waits for a headset.
     RuntimeStatus::SetIdle();
@@ -268,6 +269,17 @@ TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
     CHECK_FALSE(std::filesystem::exists(statusPath));
     RuntimeStatus::SetWaitingForClient(false);
     CHECK(Contains(ReadFile(statusPath), "\"waiting_for_client\": false"));
+
+    // The peer-to-peer link survives state changes until the bridge reports another state.
+    RuntimeStatus::SetPeerToPeerLink("advertising");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"advertising\""));
+    RuntimeStatus::SetPeerToPeerLink("connected:awdl0");
+    RuntimeStatus::SetStreaming("wifi", "Apple Vision Pro");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"connected:awdl0\""));
+    RuntimeStatus::SetIdle();
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"connected:awdl0\""));
+    RuntimeStatus::SetPeerToPeerLink("off");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"off\""));
 
     std::error_code ec;
     std::filesystem::remove(statusPath, ec);

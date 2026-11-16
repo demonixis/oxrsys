@@ -64,6 +64,7 @@ struct ConnectionDiagnostics
     std::string lastDisconnectReason;
     std::string lastError;
     std::string localNetworkError;
+    std::string peerToPeerLink = "off";
 };
 
 ConnectionDiagnostics& CurrentDiagnostics()
@@ -267,6 +268,7 @@ void WriteStatusLocked(const std::string& state,
     file << "  \"last_error\": \"" << JsonEscape(diagnostics.lastError) << "\",\n";
     file << "  \"local_network_error\": \"" << JsonEscape(diagnostics.localNetworkError)
          << "\",\n";
+    file << "  \"peer_to_peer_link\": \"" << JsonEscape(diagnostics.peerToPeerLink) << "\",\n";
     file << "  \"updated_at_unix_ms\": " << UnixTimeMilliseconds();
     if (state == "streaming" && HasStreamingStats())
     {
@@ -414,5 +416,16 @@ void RuntimeStatus::SetLocalNetworkError(const std::string& error)
         return;
     }
     CurrentDiagnostics().localNetworkError = error;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetPeerToPeerLink(const std::string& link)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().peerToPeerLink == link)
+    {
+        return;
+    }
+    CurrentDiagnostics().peerToPeerLink = link;
     WriteCurrentStatusLocked();
 }
