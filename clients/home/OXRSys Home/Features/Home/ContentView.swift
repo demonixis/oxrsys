@@ -26,6 +26,12 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 4)
 
+            if let guidance = model.runtimeGuidance {
+                RuntimeGuidanceRow(guidance: guidance)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 4)
+            }
+
             macAddressesRow
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
@@ -1078,6 +1084,40 @@ private struct StatusPill: View {
             .background(color.opacity(0.14))
             .foregroundStyle(color)
             .clipShape(Capsule())
+    }
+}
+
+private struct RuntimeGuidanceRow: View {
+    let guidance: HomeRuntimeGuidance
+
+    private var systemImage: String {
+        switch guidance.severity {
+        case .info:
+            return "info.circle"
+        case .warning:
+            return "exclamationmark.triangle"
+        case .error:
+            return "xmark.octagon"
+        }
+    }
+
+    private var color: Color {
+        switch guidance.severity {
+        case .info:
+            return .secondary
+        case .warning:
+            return .orange
+        case .error:
+            return .red
+        }
+    }
+
+    var body: some View {
+        Label(guidance.message, systemImage: systemImage)
+            .font(.callout)
+            .foregroundStyle(color)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

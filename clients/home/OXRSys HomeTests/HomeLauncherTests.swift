@@ -862,6 +862,87 @@ final class HomeLauncherTests: XCTestCase {
         )
     }
 
+    func testRuntimeConnectionDiagnosticsParsing() throws {
+        let status = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "idle",
+          "application_name": "Unity",
+          "process_id": 42,
+          "waiting_for_client": true,
+          "last_refused_client": "Quest 3 (192.168.1.31)",
+          "last_disconnect_reason": "video stalled",
+          "last_error": "",
+          "local_network_error": "No route to host"
+        }
+        """.utf8))
+        try expect(status?.waitingForClient == true, "Expected waiting_for_client parse")
+        try expect(status?.lastRefusedClient == "Quest 3 (192.168.1.31)", "Expected last_refused_client parse")
+        try expect(status?.lastDisconnectReason == "video stalled", "Expected last_disconnect_reason parse")
+        try expect(status?.lastError == nil, "Expected an empty last_error to be absent")
+        try expect(status?.localNetworkError == "No route to host", "Expected local_network_error parse")
+
+        let legacy = HomeRuntimeActivity.parse(Data("""
+        {"state": "idle", "application_name": "Unity", "process_id": 42}
+        """.utf8))
+        try expect(legacy?.waitingForClient == false, "Expected older runtimes not to report waiting")
+        try expect(
+            legacy?.lastRefusedClient == nil && legacy?.lastDisconnectReason == nil &&
+                legacy?.lastError == nil && legacy?.localNetworkError == nil,
+            "Expected older runtimes to omit diagnostics"
+        )
+        try expect(legacy?.guidance(hasLaunchedApp: false) == nil, "Expected no guidance for an older runtime with an app")
+    }
+
+    func testRuntimeGuidanceMessages() throws {
+        try expect(
+            HomeRuntimeActivity.idle.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .info, message: "No OpenXR app is running. Start one to stream."),
+            "Expected idle guidance to ask for an OpenXR app"
+        )
+        try expect(
+            HomeRuntimeActivity.idle.guidance(hasLaunchedApp: true) == nil,
+            "Expected no app guidance while a Home-launched app is starting"
+        )
+
+        var waiting = HomeRuntimeActivity(applicationName: "Unity", waitingForClient: true)
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .info, message: "Waiting for headset. Open OXRSys on the headset."),
+            "Expected waiting guidance"
+        )
+        waiting.lastDisconnectReason = "video stalled"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false)?.message ==
+                "Headset disconnected: video stalled. Waiting for headset. Open OXRSys on the headset.",
+            "Expected the disconnect reason with waiting guidance"
+        )
+        waiting.lastError = "Encoder failed"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .error, message: "Runtime error: Encoder failed"),
+            "Expected the runtime error to outrank waiting"
+        )
+        waiting.localNetworkError = "No route to host"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) == HomeRuntimeGuidance(
+                severity: .error,
+                message: "macOS blocked local network access for Unity. Allow it in System Settings › Privacy & Security › Local Network."
+            ),
+            "Expected the local network error to outrank other guidance"
+        )
+
+        var streaming = HomeRuntimeActivity(state: .streaming, applicationName: "Unity", lastError: "old error")
+        try expect(streaming.guidance(hasLaunchedApp: false) == nil, "Expected no guidance while streaming")
+        streaming.lastRefusedClient = "Quest Pro"
+        try expect(
+            streaming.guidance(hasLaunchedApp: false) == HomeRuntimeGuidance(
+                severity: .warning,
+                message: "Refused Quest Pro: already streaming to another headset."
+            ),
+            "Expected refused-client guidance while streaming"
+        )
+    }
+
     func testDeveloperModePreferencePersistence() throws {
         let suiteName = "oxrsys-home-preferences-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {

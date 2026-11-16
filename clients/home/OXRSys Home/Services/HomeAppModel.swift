@@ -184,6 +184,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         return "None"
     }
 
+    var runtimeGuidance: HomeRuntimeGuidance? {
+        runtimeActivity.guidance(hasLaunchedApp: activeLaunchedAppID != nil)
+    }
+
     var mainTransportSelection: HomePrimaryTransport {
         if let mainTransportOverride {
             return mainTransportOverride

@@ -446,8 +446,56 @@ struct HomeRuntimeActivity: Equatable {
     var processID: Int?
     var updatedAtUnixMilliseconds: Int64?
     var streamingStats: HomeRuntimeStreamingStats?
+    // Connection diagnostics; older runtimes omit them.
+    var waitingForClient = false
+    var lastRefusedClient: String?
+    var lastDisconnectReason: String?
+    var lastError: String?
+    var localNetworkError: String?
 
     static let idle = HomeRuntimeActivity()
+
+    /// What the user should do next to get a headset streaming, or nil when nothing is needed.
+    /// `hasLaunchedApp` covers a Home-launched app before the runtime has written its status.
+    func guidance(hasLaunchedApp: Bool) -> HomeRuntimeGuidance? {
+        if state == .streaming {
+            guard let lastRefusedClient else {
+                return nil
+            }
+            return HomeRuntimeGuidance(
+                severity: .warning,
+                message: "Refused \(lastRefusedClient): already streaming to another headset."
+            )
+        }
+        if localNetworkError != nil {
+            return HomeRuntimeGuidance(
+                severity: .error,
+                message: "macOS blocked local network access for \(applicationName ?? "the OpenXR app"). Allow it in System Settings › Privacy & Security › Local Network."
+            )
+        }
+        if let lastError {
+            return HomeRuntimeGuidance(severity: .error, message: "Runtime error: \(lastError)")
+        }
+        if waitingForClient {
+            guard let lastDisconnectReason else {
+                return HomeRuntimeGuidance(
+                    severity: .info,
+                    message: "Waiting for headset. Open OXRSys on the headset."
+                )
+            }
+            return HomeRuntimeGuidance(
+                severity: .warning,
+                message: "Headset disconnected: \(lastDisconnectReason). Waiting for headset. Open OXRSys on the headset."
+            )
+        }
+        if applicationName == nil && !hasLaunchedApp {
+            return HomeRuntimeGuidance(
+                severity: .info,
+                message: "No OpenXR app is running. Start one to stream."
+            )
+        }
+        return nil
+    }
 
     var stateDisplayName: String {
         switch (state, transport) {
@@ -505,7 +553,12 @@ struct HomeRuntimeActivity: Equatable {
             processID: processID,
             updatedAtUnixMilliseconds: int64Value(object["updated_at_unix_ms"]),
             streamingStats: state == .streaming ?
-                HomeRuntimeStreamingStats.parse(object["streaming_stats"]) : nil
+                HomeRuntimeStreamingStats.parse(object["streaming_stats"]) : nil,
+            waitingForClient: object["waiting_for_client"] as? Bool ?? false,
+            lastRefusedClient: nonEmptyStringValue(object["last_refused_client"]),
+            lastDisconnectReason: nonEmptyStringValue(object["last_disconnect_reason"]),
+            lastError: nonEmptyStringValue(object["last_error"]),
+            localNetworkError: nonEmptyStringValue(object["local_network_error"])
         )
     }
 
@@ -552,6 +605,17 @@ struct HomeRuntimeActivity: Equatable {
         }
         return errno == EPERM
     }
+}
+
+struct HomeRuntimeGuidance: Equatable {
+    enum Severity: Equatable {
+        case info
+        case warning
+        case error
+    }
+
+    var severity: Severity
+    var message: String
 }
 
 enum HomePrimaryTransport: String, CaseIterable, Identifiable {

@@ -127,9 +127,14 @@ Connection diagnostics are always present: `waiting_for_client` (the streaming s
 and waiting for a headset), `last_refused_client` (address and device name of the last headset
 refused while another was connected; cleared when that session ends), `last_disconnect_reason`
 (why the last session ended, for example `Headset stopped responding (3 s without tracking)`),
-and `last_error` (the last streaming setup failure, such as an encoder initialization failure;
+`last_error` (the last streaming setup failure, such as an encoder initialization failure;
 cleared by the next successful connect), and `local_network_error` (set while discovery broadcasts
 fail in a way that indicates the app lacks macOS Local Network permission).
+
+Home also reads the optional `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`,
+`last_error`, and `local_network_error` keys and shows one next step below the summary: start an
+OpenXR app, open OXRSys on the headset, allow Local Network access for the app, the runtime error,
+or, while streaming, that a second headset was refused. Older runtimes omit these keys.
 
 When streaming, the runtime may also include a `streaming_stats` object. It is updated at most once
 per second from the existing encode telemetry callback and is omitted when the runtime returns to
