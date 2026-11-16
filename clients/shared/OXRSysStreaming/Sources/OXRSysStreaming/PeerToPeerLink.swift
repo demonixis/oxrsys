@@ -274,10 +274,18 @@ public final class PeerToPeerLink: @unchecked Sendable {
             browser.stateUpdateHandler = { state in
                 print("[P2P] Browser \(state)")
             }
-            browser.browseResultsChangedHandler = { [weak self] results, _ in
+            browser.browseResultsChangedHandler = { [weak self] results, changes in
                 print("[P2P] Browse results: \(results.map { "\($0.endpoint)" })")
-                self?.onEvent?(.advertised(!results.isEmpty))
-                self?.connectIfIdle()
+                guard let self else { return }
+                let serviceRemoved = changes.contains { change in
+                    if case .removed = change { return true }
+                    return false
+                }
+                if serviceRemoved {
+                    dropConnectionToStoppedRuntime()
+                }
+                self.onEvent?(.advertised(!results.isEmpty))
+                connectIfIdle()
             }
             browser.start(queue: queue)
             self.browser = browser
@@ -351,6 +359,21 @@ public final class PeerToPeerLink: @unchecked Sendable {
             queue.asyncAfter(deadline: .now() + Self.retryDelay) { [weak self] in self?.connectIfIdle() }
         default:
             break
+        }
+    }
+
+    /// A removed service is a runtime that stopped its listener. A UDP connection to it stays
+    /// ready but carries nothing, so the link would never reach the next runtime: drop it so the
+    /// browser reconnects to whatever is advertised now.
+    private func dropConnectionToStoppedRuntime() {
+        guard connection != nil else { return }
+        print("[P2P] Runtime stopped advertising; dropping its connection")
+        let wasReady = relay != nil
+        closeConnection()
+        prohibitedInterfaces = []
+        directAttemptFailed = false
+        if wasReady {
+            onEvent?(.lost)
         }
     }
 
