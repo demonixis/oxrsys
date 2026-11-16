@@ -315,6 +315,8 @@ final class AppModel {
     /// Bonjour name and interface of the ready direct link; the name is nil while it is down.
     private var peerLinkServiceName: String?
     private var peerLinkInterfaceName = ""
+    /// A runtime advertises the direct link, which may not be ready yet.
+    private var peerLinkAdvertised = false
     /// The current session goes through the direct link's loopback relay.
     private var streamsOverPeerLink = false
     /// Connects to a server found over Wi-Fi unless the direct link finds the runtime first.
@@ -534,10 +536,10 @@ final class AppModel {
         }
     }
 
-    /// Prefers the direct link: a server found over it connects at once, and one found over Wi-Fi
-    /// waits a short window for the direct link to find the runtime too.
+    /// Prefers the direct link: a server found over it connects at once, and while a runtime
+    /// advertises the link, one found over Wi-Fi waits a short window for the link to find it too.
     private func serverFound(_ server: DiscoveredServer) {
-        guard Self.usesPeerLink, server.address != PeerToPeerLink.relayHost else {
+        guard peerLinkAdvertised, server.address != PeerToPeerLink.relayHost else {
             connect(to: server)
             return
         }
@@ -579,12 +581,15 @@ final class AppModel {
             if streamsOverPeerLink {
                 handleConnectionLost(reason: "The direct link was lost")
             }
+        case let .advertised(advertised):
+            peerLinkAdvertised = advertised
         }
     }
 
     private func stopPeerLink() {
         peerLink.stop()
         peerLinkServiceName = nil
+        peerLinkAdvertised = false
     }
 
     func connectDirect() {

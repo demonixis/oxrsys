@@ -236,6 +236,8 @@ public final class PeerToPeerLink: @unchecked Sendable {
         case ready(serviceName: String, interfaceName: String)
         /// A ready connection failed or was cancelled.
         case lost
+        /// Whether the browser currently lists a runtime advertising the service.
+        case advertised(Bool)
     }
 
     private static let retryDelay = DispatchTimeInterval.seconds(1)
@@ -267,6 +269,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
             }
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 print("[P2P] Browse results: \(results.map { "\($0.endpoint)" })")
+                self?.onEvent?(.advertised(!results.isEmpty))
                 self?.connectIfIdle()
             }
             browser.start(queue: queue)
