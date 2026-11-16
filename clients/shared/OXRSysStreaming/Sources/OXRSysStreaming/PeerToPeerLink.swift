@@ -241,6 +241,9 @@ public final class PeerToPeerLink: @unchecked Sendable {
     }
 
     private static let retryDelay = DispatchTimeInterval.seconds(1)
+    /// How long a connection limited to the peer-to-peer radio may take before the link settles
+    /// for the shared Wi-Fi network instead.
+    private static let directAttemptTimeout = DispatchTimeInterval.seconds(3)
     private static let counterLogInterval = DispatchTimeInterval.seconds(5)
 
     // All state below is used only on `queue`.
@@ -250,6 +253,10 @@ public final class PeerToPeerLink: @unchecked Sendable {
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var relay: PeerToPeerRelay?
+    /// Infrastructure interfaces excluded so the connection has to use the peer-to-peer radio
+    /// (awdl). Network.framework picks the shared Wi-Fi network whenever both devices are on it.
+    private var prohibitedInterfaces: [NWInterface] = []
+    private var directAttemptFailed = false
     private var counterTimer: DispatchSourceTimer?
 
     public init() {}
@@ -301,6 +308,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
         // Wi-Fi video access category: the link is dominated by real-time video, and tracking and
         // control share its latency needs. Voice is meant for small low-rate flows.
         parameters.serviceClass = .interactiveVideo
+        parameters.prohibitedInterfaces = prohibitedInterfaces
         let connection = NWConnection(to: result.endpoint, using: parameters)
         self.connection = connection
         connection.stateUpdateHandler = { [weak self] state in
@@ -315,20 +323,25 @@ public final class PeerToPeerLink: @unchecked Sendable {
         let interfaces = connection.currentPath?.availableInterfaces.map { "\($0.name) (\($0.type))" } ?? []
         print("[P2P] Connection \(state) via \(interfaces)")
 
+        let directOnly = !prohibitedInterfaces.isEmpty
         switch state {
-        case .ready:
-            let relay = PeerToPeerRelay(queue: queue) { framed in
-                connection.send(content: framed, completion: .idempotent)
-            }
-            guard relay.start() else {
-                connection.cancel()
+        case .ready where !directOnly && !directAttemptFailed:
+            let infrastructure = connection.currentPath?.availableInterfaces.filter { !Self.isPeerToPeer($0) } ?? []
+            if !infrastructure.isEmpty {
+                print("[P2P] Ready over the shared network; retrying on the peer-to-peer radio only")
+                prohibitedInterfaces = infrastructure
+                closeConnection()
+                connectIfIdle()
+                queue.asyncAfter(deadline: .now() + Self.directAttemptTimeout) { [weak self] in
+                    self?.giveUpDirectAttemptIfNotReady()
+                }
                 return
             }
-            self.relay = relay
-            receive(on: connection, relay: relay)
-            startCounterLog()
-            let interfaceName = connection.currentPath?.availableInterfaces.first?.name ?? "unknown"
-            onEvent?(.ready(serviceName: serviceName, interfaceName: interfaceName))
+            startRelay(on: connection, serviceName: serviceName)
+        case .ready:
+            startRelay(on: connection, serviceName: serviceName)
+        case .failed where directOnly && relay == nil, .cancelled where directOnly && relay == nil:
+            giveUpDirectAttemptIfNotReady()
         case .failed, .cancelled:
             let wasReady = relay != nil
             closeConnection()
@@ -339,6 +352,35 @@ public final class PeerToPeerLink: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    private static func isPeerToPeer(_ interface: NWInterface) -> Bool {
+        interface.name.hasPrefix("awdl") || interface.name.hasPrefix("llw")
+    }
+
+    /// The peer-to-peer-only attempt did not become ready: use the shared Wi-Fi network.
+    private func giveUpDirectAttemptIfNotReady() {
+        guard !prohibitedInterfaces.isEmpty, relay == nil else { return }
+        print("[P2P] Peer-to-peer radio unavailable; using the shared network")
+        prohibitedInterfaces = []
+        directAttemptFailed = true
+        closeConnection()
+        connectIfIdle()
+    }
+
+    private func startRelay(on connection: NWConnection, serviceName: String) {
+        let relay = PeerToPeerRelay(queue: queue) { framed in
+            connection.send(content: framed, completion: .idempotent)
+        }
+        guard relay.start() else {
+            connection.cancel()
+            return
+        }
+        self.relay = relay
+        receive(on: connection, relay: relay)
+        startCounterLog()
+        let interfaceName = connection.currentPath?.availableInterfaces.first?.name ?? "unknown"
+        onEvent?(.ready(serviceName: serviceName, interfaceName: interfaceName))
     }
 
     private func receive(on connection: NWConnection, relay: PeerToPeerRelay) {
