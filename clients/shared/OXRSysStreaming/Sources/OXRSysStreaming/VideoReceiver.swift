@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-// VideoReceiver.swift — Receives encoded video packets on UDP 9944,
-// reassembles fragmented NAL units, delivers complete frames.
+// VideoReceiver.swift — Receives encoded video packets on UDP 9944 and hands them to
+// FrameReassembler, which delivers complete NAL units in order.
 //
 // Hot path uses raw memory (UnsafeMutablePointer) to avoid Swift Data COW overhead
 // which was causing the recv loop to be too slow → kernel UDP buffer overflow → packet loss.
@@ -16,6 +16,11 @@ public final class VideoReceiver: @unchecked Sendable {
     /// this frame for, echoed back so the client can reproject the frame to the live head pose
     /// (rotation exactly; translation against an assumed depth plane).
     public typealias OnRenderPose = @Sendable (Int64, (Float, Float, Float), (Float, Float, Float, Float)) -> Void
+    /// A NackRequest for the server's control port (UDP 9946), asking it to resend lost packets.
+    public typealias OnNack = @Sendable (NackRequest) -> Void
+    /// A frame was lost and inter frames are being dropped until the next keyframe. Called again
+    /// for every dropped frame, so the receiver of this callback must rate-limit keyframe requests.
+    public typealias OnFrameLoss = @Sendable () -> Void
 
     public struct EncodedNalUnit: Sendable {
         public let data: Data
@@ -52,7 +57,10 @@ public final class VideoReceiver: @unchecked Sendable {
         }, onRenderPose: onRenderPose)
     }
 
-    public func startReceivingEncoded(onNalUnit: @escaping OnEncodedNalUnit, onRenderPose: OnRenderPose? = nil) {
+    public func startReceivingEncoded(onNalUnit: @escaping OnEncodedNalUnit,
+                                      onRenderPose: OnRenderPose? = nil,
+                                      onNack: OnNack? = nil,
+                                      onFrameLoss: OnFrameLoss? = nil) {
         let shouldStart = state.withLock { state in
             if state.running {
                 return false
@@ -101,7 +109,9 @@ public final class VideoReceiver: @unchecked Sendable {
                 return
             }
 
-            var tv = timeval(tv_sec: 0, tv_usec: 10_000) // 10ms timeout for responsive stop() and frame timeout
+            // Short timeout: responsive stop(), and the reassembler's NACK and abandon timers run
+            // on the idle path.
+            var tv = timeval(tv_sec: 0, tv_usec: 5_000)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
             let shouldContinue = state.withLock { state in
@@ -115,7 +125,8 @@ public final class VideoReceiver: @unchecked Sendable {
             }
             print("[VideoRecv] Listening on port \(OXRProtocol.videoPort)")
 
-            self.receiveLoop(fd: fd, onNalUnit: onNalUnit, onRenderPose: onRenderPose)
+            self.receiveLoop(fd: fd, onNalUnit: onNalUnit, onRenderPose: onRenderPose,
+                             onNack: onNack, onFrameLoss: onFrameLoss)
 
             let shouldClose = state.withLock { state in
                 state.running = false
@@ -153,7 +164,8 @@ public final class VideoReceiver: @unchecked Sendable {
 
     // MARK: - Receive loop (raw memory, zero-copy hot path)
 
-    private func receiveLoop(fd: Int32, onNalUnit: @escaping OnEncodedNalUnit, onRenderPose: OnRenderPose?) {
+    private func receiveLoop(fd: Int32, onNalUnit: @escaping OnEncodedNalUnit, onRenderPose: OnRenderPose?,
+                             onNack: OnNack?, onFrameLoss: OnFrameLoss?) {
         let headerSize = MemoryLayout<VideoPacketHeader>.size
         let maxPacketSize = headerSize + OXRProtocol.maxPacketPayload
 
@@ -161,88 +173,7 @@ public final class VideoReceiver: @unchecked Sendable {
         let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: maxPacketSize)
         defer { recvBuf.deallocate() }
 
-        // Per-packet tracking. Keep a hard cap so a malformed or oversized
-        // NAL cannot grow receiver memory without bound.
-        let maxFrameBytes = 16 * 1024 * 1024
-        let maxPacketsPerFrame = maxFrameBytes / OXRProtocol.maxPacketPayload
-        let frameBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: maxFrameBytes)
-        defer { frameBuf.deallocate() }
-
-        let packetSizes = UnsafeMutablePointer<UInt16>.allocate(capacity: maxPacketsPerFrame)
-        let packetReceived = UnsafeMutablePointer<Bool>.allocate(capacity: maxPacketsPerFrame)
-        defer { packetSizes.deallocate(); packetReceived.deallocate() }
-
-        // FEC parity tracking
-        let maxFecGroups = (maxPacketsPerFrame + FEC.groupSize - 1) / FEC.groupSize
-        let fecReceived = UnsafeMutablePointer<Bool>.allocate(capacity: maxFecGroups)
-        let fecData = UnsafeMutablePointer<UInt8>.allocate(capacity: maxFecGroups * OXRProtocol.maxPacketPayload)
-        let fecGroupLastPacketSizes = UnsafeMutablePointer<UInt16>.allocate(capacity: maxFecGroups)
-        defer {
-            fecReceived.deallocate()
-            fecData.deallocate()
-            fecGroupLastPacketSizes.deallocate()
-        }
-        var fecGroupCount: Int = 0
-        var _fecRecoveries: UInt32 = 0
-
-        var currentFrameIndex: UInt32 = UInt32.max
-        var totalExpected: UInt16 = 0
-        var receivedCount: UInt16 = 0
-        var frameTimestamp: Int64 = 0
-        var frameCodec: VideoCodec = .h265
-        var lastGroupPacketTimeNs: Int64 = 0
-        var droppedFrameIndex: UInt32?
-
-        // Closure: attempt FEC recovery for all groups, returns true if frame is now complete
-        func tryFecRecovery() -> Bool {
-            guard totalExpected > 0 else { return false }
-            var recovered = false
-            for g in 0..<fecGroupCount {
-                guard fecReceived[g] else { continue }
-                let groupStart = g * FEC.groupSize
-                let groupEnd = min(groupStart + FEC.groupSize, Int(totalExpected))
-                // Count missing in this group
-                var missingIdx = -1
-                var missingCount = 0
-                for i in groupStart..<groupEnd {
-                    if !packetReceived[i] {
-                        missingIdx = i
-                        missingCount += 1
-                    }
-                }
-                guard missingCount == 1 else { continue }
-                // XOR recovery: start with FEC parity, XOR out present packets
-                let fecSrc = fecData + g * OXRProtocol.maxPacketPayload
-                let dst = frameBuf + missingIdx * OXRProtocol.maxPacketPayload
-                memcpy(dst, fecSrc, OXRProtocol.maxPacketPayload)
-                for i in groupStart..<groupEnd where i != missingIdx {
-                    let src = frameBuf + i * OXRProtocol.maxPacketPayload
-                    for j in 0..<Int(packetSizes[i]) {
-                        dst[j] ^= src[j]
-                    }
-                }
-                packetReceived[missingIdx] = true
-                var recoveredSize = UInt16(OXRProtocol.maxPacketPayload)
-                if missingIdx == groupEnd - 1 {
-                    let groupLastPacketSize = fecGroupLastPacketSizes[g]
-                    if groupLastPacketSize > 0 && Int(groupLastPacketSize) <= OXRProtocol.maxPacketPayload {
-                        recoveredSize = groupLastPacketSize
-                    }
-                }
-                packetSizes[missingIdx] = recoveredSize
-                receivedCount &+= 1
-                recovered = true
-                _fecRecoveries &+= 1
-                if _fecRecoveries <= 10 || _fecRecoveries % 100 == 0 {
-                    print("[VideoRecv] FEC recovered packet \(missingIdx)/\(totalExpected) in frame \(currentFrameIndex) (recovery #\(_fecRecoveries))")
-                }
-            }
-            return recovered && receivedCount == totalExpected
-        }
-
-        // Closure: deliver the completed frame
-        func deliverFrame() {
-            let finalSize = computeFinalSize(packetSizes, Int(totalExpected))
+        let reassembler = FrameReassembler(onFrame: { [self] frame in
             let deliveryTimeNs = Self.monotonicNs()
             let deliveredCount = state.withLock { state in
                 state.nalUnitsDelivered &+= 1
@@ -250,33 +181,42 @@ public final class VideoReceiver: @unchecked Sendable {
                 return state.nalUnitsDelivered
             }
             if deliveredCount <= 10 || deliveredCount % 200 == 0 {
-                print("[VideoRecv] NAL #\(deliveredCount) (\(finalSize) bytes, frame \(currentFrameIndex))")
+                print("[VideoRecv] NAL #\(deliveredCount) (\(frame.data.count) bytes, frame \(frame.frameIndex))")
             }
-            deliverNalUnit(frameBuf, finalSize, frameCodec, frameTimestamp, onNalUnit)
-            totalExpected = 0
+            onNalUnit(EncodedNalUnit(
+                data: frame.data,
+                codec: frame.codec,
+                presentationTimeNs: frame.presentationTimeNs,
+                receiveTimeNs: deliveryTimeNs
+            ))
+        }, onNack: { nack in
+            onNack?(nack)
+        }, onLoss: {
+            onFrameLoss?()
+        })
+
+        func publishCounters() {
+            state.withLock { state in
+                state.groupsDropped = reassembler.framesDropped
+                state.totalFramesSeen = reassembler.groupsSeen
+            }
         }
 
         while isRunning() {
             let n = recv(fd, recvBuf, maxPacketSize, 0)
 
-            // Idle timeout: drop a partial frame only when no packet has arrived for >500ms.
-            if n <= 0 && totalExpected > 0 && receivedCount < totalExpected && lastGroupPacketTimeNs > 0 {
-                let idleMs = (Self.monotonicNs() - lastGroupPacketTimeNs) / 1_000_000
-                if idleMs > 500 {
-                    // Last chance: try FEC recovery before dropping
-                    if tryFecRecovery() {
-                        deliverFrame()
-                    } else {
-                        state.withLock { $0.groupsDropped &+= 1 }
-                        totalExpected = 0
-                        receivedCount = 0
-                    }
-                }
+            guard n > headerSize else {
+                // Timeout or runt: let the reassembler NACK quiet groups and abandon expired ones.
+                reassembler.tick(nowNs: Self.monotonicNs())
+                publishCounters()
+                continue
             }
 
-            guard n > headerSize else { continue }
-
-            state.withLock { $0.packetsReceived &+= 1 }
+            let nowNs = Self.monotonicNs()
+            state.withLock {
+                $0.packetsReceived &+= 1
+                $0.lastPacketReceivedTimeNs = nowNs
+            }
 
             // Parse header directly from raw memory (no Data, no copies)
             let header = UnsafeRawPointer(recvBuf).loadUnaligned(as: VideoPacketHeader.self)
@@ -299,154 +239,11 @@ public final class VideoReceiver: @unchecked Sendable {
                 continue
             }
 
-            if let dropped = droppedFrameIndex {
-                if header.frameIndex == dropped {
-                    continue
-                }
-                droppedFrameIndex = nil
-            }
-
-            // FEC parity packet — store separately
-            if header.flags & VideoFlags.fec != 0 {
-                if header.frameIndex == currentFrameIndex && totalExpected > 0 {
-                    let groupIdx = Int(header.packetIndex)
-                    if groupIdx < fecGroupCount && !fecReceived[groupIdx] {
-                        let fecOffset = groupIdx * OXRProtocol.maxPacketPayload
-                        memcpy(fecData + fecOffset, recvBuf + headerSize,
-                               min(payloadSize, OXRProtocol.maxPacketPayload))
-                        fecGroupLastPacketSizes[groupIdx] = header.fecGroupLastPacketPayloadSize
-                        fecReceived[groupIdx] = true
-                        // Try recovery if frame is almost complete
-                        if receivedCount + 1 >= totalExpected && tryFecRecovery() {
-                            deliverFrame()
-                        }
-                    }
-                }
-                continue
-            }
-
-            // New NAL unit group?
-            let isNewGroup = (header.frameIndex != currentFrameIndex) || (totalExpected == 0)
-
-            if isNewGroup {
-                // Handle previous incomplete group
-                if header.frameIndex != currentFrameIndex {
-                    if receivedCount > 0 && receivedCount == totalExpected && totalExpected > 0 {
-                        deliverFrame()
-                    } else if totalExpected > 0 && receivedCount < totalExpected {
-                        // Try FEC recovery first
-                        if tryFecRecovery() {
-                            deliverFrame()
-                        } else {
-                            // Fallback: deliver partial if >=97% complete (zero-fill gaps)
-                            let completionPct = (UInt32(receivedCount) * 100) / UInt32(totalExpected)
-                            if completionPct >= 97 {
-                                let count = min(Int(totalExpected), maxPacketsPerFrame)
-                                for i in 0..<count where !packetReceived[i] {
-                                    let offset = i * OXRProtocol.maxPacketPayload
-                                    if offset < maxFrameBytes {
-                                        let fillLen = min(OXRProtocol.maxPacketPayload, maxFrameBytes - offset)
-                                        memset(frameBuf + offset, 0, fillLen)
-                                        packetSizes[i] = UInt16(OXRProtocol.maxPacketPayload)
-                                    }
-                                }
-                                deliverFrame()
-                            } else {
-                                let droppedCount = state.withLock { state in
-                                    state.groupsDropped &+= 1
-                                    return state.groupsDropped
-                                }
-                                if droppedCount <= 20 || droppedCount % 100 == 0 {
-                                    print("[VideoRecv] Dropped: got \(receivedCount)/\(totalExpected) pkts for frame \(currentFrameIndex)")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                currentFrameIndex = header.frameIndex
-                state.withLock { $0.totalFramesSeen &+= 1 }
-                receivedCount = 0
-                frameTimestamp = header.presentationTimeNs
-                let expectedPackets = Int(header.totalPackets)
-                if expectedPackets == 0 || expectedPackets > maxPacketsPerFrame {
-                    let droppedCount = state.withLock { state in
-                        state.groupsDropped &+= 1
-                        return state.groupsDropped
-                    }
-                    if droppedCount <= 20 || droppedCount % 100 == 0 {
-                        print("[VideoRecv] Dropping frame \(header.frameIndex): \(expectedPackets) packets exceed receiver cap \(maxPacketsPerFrame)")
-                    }
-                    totalExpected = 0
-                    fecGroupCount = 0
-                    droppedFrameIndex = header.frameIndex
-                    continue
-                }
-                totalExpected = header.totalPackets
-                guard let codec = VideoCodec(rawValue: UInt32(header.codec)) else {
-                    print("[VideoRecv] Dropping frame \(header.frameIndex) with unknown codec \(header.codec)")
-                    totalExpected = 0
-                    fecGroupCount = 0
-                    droppedFrameIndex = header.frameIndex
-                    state.withLock { $0.groupsDropped &+= 1 }
-                    continue
-                }
-                frameCodec = codec
-                lastGroupPacketTimeNs = 0
-
-                // Zero the tracking arrays
-                let count = Int(totalExpected)
-                packetReceived.initialize(repeating: false, count: count)
-                packetSizes.initialize(repeating: 0, count: count)
-
-                // Initialize FEC tracking
-                fecGroupCount = (count + FEC.groupSize - 1) / FEC.groupSize
-                fecReceived.initialize(repeating: false, count: fecGroupCount)
-                fecGroupLastPacketSizes.initialize(repeating: 0, count: fecGroupCount)
-            }
-
-            let idx = Int(header.packetIndex)
-            guard idx < Int(totalExpected), idx < maxPacketsPerFrame else { continue }
-            guard !packetReceived[idx] else { continue }
-
-            // Copy payload directly into frame buffer — no Swift Data involved
-            let dstOffset = idx * OXRProtocol.maxPacketPayload
-            guard dstOffset + payloadSize <= maxFrameBytes else { continue }
-            memcpy(frameBuf + dstOffset, recvBuf + headerSize, payloadSize)
-            packetReceived[idx] = true
-            packetSizes[idx] = UInt16(payloadSize)
-            receivedCount &+= 1
-            let nowNs = Self.monotonicNs()
-            lastGroupPacketTimeNs = nowNs
-            state.withLock { $0.lastPacketReceivedTimeNs = nowNs }
-
-            // Frame complete — deliver
-            if receivedCount == totalExpected {
-                deliverFrame()
-            }
+            reassembler.ingest(header: header,
+                               payload: UnsafeRawBufferPointer(start: recvBuf + headerSize, count: payloadSize),
+                               nowNs: nowNs)
+            publishCounters()
         }
-    }
-
-    private func deliverNalUnit(_ buf: UnsafeMutablePointer<UInt8>, _ size: Int,
-                                 _ codec: VideoCodec, _ timestamp: Int64, _ callback: OnEncodedNalUnit) {
-        // Single copy from raw buffer → Data for delivery
-        let data = Data(bytes: buf, count: size)
-        let recvTime = Self.monotonicNs()
-        callback(EncodedNalUnit(
-            data: data,
-            codec: codec,
-            presentationTimeNs: timestamp,
-            receiveTimeNs: recvTime
-        ))
-    }
-
-    private func computeFinalSize(_ packetSizes: UnsafeMutablePointer<UInt16>, _ totalExpected: Int) -> Int {
-        guard totalExpected > 0 else { return 0 }
-        var finalSize = 0
-        for i in 0..<totalExpected {
-            finalSize += Int(packetSizes[i])
-        }
-        return finalSize
     }
 
     public static func monotonicNs() -> Int64 {

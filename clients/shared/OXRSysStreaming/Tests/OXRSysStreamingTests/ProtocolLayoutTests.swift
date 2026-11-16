@@ -123,6 +123,11 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<RequestKeyframe>.size, 12)
         XCTAssertEqual(MemoryLayout<HapticsCommand>.size, 16)
         XCTAssertEqual(MemoryLayout<NackRequest>.size, 24)
+        XCTAssertEqual(MemoryLayout<NackRequest>.offset(of: \.frameIndex), 4)
+        XCTAssertEqual(MemoryLayout<NackRequest>.offset(of: \.packetIndexStart), 8)
+        XCTAssertEqual(MemoryLayout<NackRequest>.offset(of: \.totalPackets), 10)
+        XCTAssertEqual(MemoryLayout<NackRequest>.offset(of: \.missingBitmask), 16)
+        XCTAssertEqual(NackRequest().type, 0x85)
         XCTAssertEqual(MemoryLayout<StreamConfigUpdate>.size, 68)
         XCTAssertEqual(MemoryLayout<StreamConfigAck>.size, 16)
     }

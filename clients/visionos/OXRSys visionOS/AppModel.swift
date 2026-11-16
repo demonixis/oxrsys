@@ -77,6 +77,18 @@ private nonisolated final class KeyframeRecoveryState: @unchecked Sendable {
         consecutiveDecodeErrors = 0
         return true
     }
+
+    /// For a known loss (no error threshold): true at most once per cooldown.
+    func shouldRequestKeyframeNow(now: UInt64, cooldownNs: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard now - lastKeyframeRequestTime > cooldownNs else {
+            return false
+        }
+        lastKeyframeRequestTime = now
+        return true
+    }
 }
 
 /// Whether the renderer should be drawing streamed frames. The render loop reads this every
@@ -271,6 +283,9 @@ final class AppModel {
     private let streamPresentationState = StreamPresentationState()
     private let keyframeErrorThreshold = 3
     private let keyframeRequestCooldownNs: UInt64 = 1_000_000_000
+    /// After a lost frame the receiver drops everything until a keyframe, so ask again soon if
+    /// the request or the keyframe itself is lost.
+    private let lossKeyframeRequestCooldownNs: UInt64 = 250_000_000
     private var usesDirectServerAddress = false
 
     init() {
@@ -527,6 +542,7 @@ final class AppModel {
 
         let keyframeErrorThreshold = keyframeErrorThreshold
         let keyframeRequestCooldownNs = keyframeRequestCooldownNs
+        let lossKeyframeRequestCooldownNs = lossKeyframeRequestCooldownNs
         decoder.setPrefer10Bit(true)
         decoder.configure { [weak self] pixelBuffer, presentationTime in
             guard let self else { return }
@@ -578,6 +594,16 @@ final class AppModel {
                 orientation: simd_quatf(ix: orientation.0, iy: orientation.1, iz: orientation.2, r: orientation.3)
             )
             self?.renderPoseReprojector.note(presentationTimeNs: presentationTimeNs, pose: pose)
+        }, onNack: { [weak self] nack in
+            self?.controlChannel.sendNack(nack)
+        }, onFrameLoss: { [weak self] in
+            guard let self else { return }
+            if self.keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: UInt64(VideoReceiver.monotonicNs()),
+                cooldownNs: lossKeyframeRequestCooldownNs
+            ) {
+                self.controlChannel.requestKeyframe(reason: KeyframeReason.frameLoss.rawValue)
+            }
         })
 
         Thread.sleep(forTimeInterval: 0.05)

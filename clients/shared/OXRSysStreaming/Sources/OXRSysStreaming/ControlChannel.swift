@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // ControlChannel.swift — Outbound control on UDP 9946.
-// Sends latency reports and keyframe requests to the server.
+// Sends latency reports, keyframe requests and packet NACKs to the server.
 // Haptic command reception and playback are not implemented.
 
 import Foundation
@@ -50,6 +50,11 @@ public final class ControlChannel: @unchecked Sendable {
         req.reasonFlags = reason
         req.detail = detail
         sendRaw(&req, size: MemoryLayout<RequestKeyframe>.size)
+    }
+
+    public func sendNack(_ nack: NackRequest) {
+        var request = nack
+        sendRaw(&request, size: MemoryLayout<NackRequest>.size)
     }
 
     public func disconnect() {
