@@ -118,6 +118,31 @@ TEST_CASE("NACK cache: a packet resent within 3 ms is not resent again", "[nack-
     CHECK(out.size() == 2);
 }
 
+TEST_CASE("NACK cache: a resend that failed to send is answered again at once", "[nack-cache]")
+{
+    NackRetransmitCache cache;
+    CacheRun(cache, 5, 8);
+
+    std::vector<NackRetransmitCache::Packet> out;
+    REQUIRE(cache.CollectRetransmits(Nack(5, 8, 0b11), 1'000 * kMs, out));
+    REQUIRE(out.size() == 2);
+
+    // Packet 1's send failed; packet 0 went out.
+    cache.ForgetResend(5, 8, 1);
+    out.clear();
+    REQUIRE(cache.CollectRetransmits(Nack(5, 8, 0b11), 1'001 * kMs, out));
+    REQUIRE(out.size() == 1);
+    CHECK(out[0].data[0] == 5 + 1);
+
+    // A failure reported for a run that is not cached changes nothing.
+    cache.ForgetResend(6, 8, 0);
+    cache.ForgetResend(5, 7, 0);
+    cache.ForgetResend(5, 8, 100);
+    out.clear();
+    REQUIRE(cache.CollectRetransmits(Nack(5, 8, 0b1), 1'001 * kMs, out));
+    CHECK(out.empty());
+}
+
 TEST_CASE("NACK cache: reusing a slot forgets the previous run's resend times", "[nack-cache]")
 {
     NackRetransmitCache cache;

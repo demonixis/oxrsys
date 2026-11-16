@@ -3846,16 +3846,36 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
     destAddr.sin_port = htons(oxr::protocol::VIDEO_PORT);
     inet_pton(AF_INET, clientIp.c_str(), &destAddr.sin_addr);
 
+    // Spread the resends like an inter frame's packets instead of adding a line-rate burst on
+    // top of the video stream: a burst is what lost these packets in the first place. This waits
+    // on the control thread only, for at most one pacing window per request.
+    const ConfigValues config = Config::Get().GetValues();
+    oxrsys::streaming::PacketPacer pacer(
+        SteadyClockNowNs(),
+        oxrsys::streaming::PacingWindowNs({config.sendPacingMs, config.sendPacingKeyframeMs}, false,
+                                          targetRefreshRateHz_.load()),
+        static_cast<uint32_t>(retransmitPackets.size()));
+
     uint32_t retransmitted = 0;
     for (const oxrsys::NackRetransmitCache::Packet& packet : retransmitPackets)
     {
-        oxrsys::runtime_socket::SendTo(videoSocket,
-                                       packet.data.data(),
-                                       packet.size,
-                                       kBestEffortSendFlags,
-                                       (sockaddr*)&destAddr,
-                                       sizeof(destAddr));
-        retransmitted++;
+        pacer.WaitForNextPacket([this] { return !running_.load(); });
+        if (oxrsys::runtime_socket::SendTo(videoSocket,
+                                           packet.data.data(),
+                                           packet.size,
+                                           kBestEffortSendFlags,
+                                           (sockaddr*)&destAddr,
+                                           sizeof(destAddr)) >= 0)
+        {
+            retransmitted++;
+            continue;
+        }
+        videoUdpSendFailures_.fetch_add(1);
+        oxr::protocol::VideoPacketHeader header = {};
+        std::memcpy(&header, packet.data.data(), sizeof(header));
+        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.ForgetResend(header.frameIndex, header.totalPackets,
+                                                     header.packetIndex);
     }
 
     if (retransmitted > 0)

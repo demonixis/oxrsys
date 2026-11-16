@@ -79,23 +79,12 @@ public:
         }
     }
 
-    // Appends the requested packets to out, skipping any resent within kResendDedupeWindowNs.
-    // Returns false when the requested run is not in the cache.
+    // Appends the requested packets to out, skipping any resent within kResendDedupeWindowNs,
+    // and marks them resent. Returns false when the requested run is not in the cache.
     bool CollectRetransmits(const oxr::protocol::NackRequest& request, int64_t nowNs,
                             std::vector<Packet>& out)
     {
-        Slot* found = nullptr;
-        // Newest first: a frame index can only repeat across a reconnect, which clears the cache.
-        for (size_t age = 1; age <= kSlotCount; age++)
-        {
-            Slot& slot = slots_[(writeIndex_ - age) % kSlotCount];
-            if (slot.complete && slot.frameIndex == request.frameIndex &&
-                slot.packetCount == request.totalPackets)
-            {
-                found = &slot;
-                break;
-            }
-        }
+        Slot* found = FindRun(request.frameIndex, request.totalPackets);
         if (found == nullptr)
         {
             return false;
@@ -124,6 +113,16 @@ public:
         return true;
     }
 
+    // A resend that could not be sent is not a resend: the next NACK for it is answered again.
+    void ForgetResend(uint32_t frameIndex, uint16_t totalPackets, uint16_t packetIndex)
+    {
+        Slot* slot = FindRun(frameIndex, totalPackets);
+        if (slot != nullptr && packetIndex < slot->packets.size())
+        {
+            slot->packets[packetIndex].lastResentNs = 0;
+        }
+    }
+
     // Forgets every run and releases its memory.
     void Clear()
     {
@@ -145,6 +144,20 @@ private:
         bool complete = false;
         std::vector<CachedPacket> packets;
     };
+
+    Slot* FindRun(uint32_t frameIndex, uint16_t packetCount)
+    {
+        // Newest first: a frame index can only repeat across a reconnect, which clears the cache.
+        for (size_t age = 1; age <= kSlotCount; age++)
+        {
+            Slot& slot = slots_[(writeIndex_ - age) % kSlotCount];
+            if (slot.complete && slot.frameIndex == frameIndex && slot.packetCount == packetCount)
+            {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
 
     std::array<Slot, kSlotCount> slots_;
     size_t writeIndex_ = 0;
