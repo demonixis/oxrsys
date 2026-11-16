@@ -58,6 +58,7 @@ actor ImmersiveRenderer {
     private var committedFrameIndex: UInt64 = UInt64(ImmersiveRendererConstants.maxBuffersInFlight)
     private var lastMeasuredPresentationNs: Int64 = 0
     private var stalePolicy = StaleFramePolicy()
+    private var refreshEstimator = DisplayRefreshEstimator()
     private var didLogProjection = false
 
     /// Per-eye reprojection data for the fragment shader: the rotation from the current-eye frame
@@ -178,6 +179,14 @@ actor ImmersiveRenderer {
         // completes its normal encode/present lifecycle instead of being stranded in the pool.
         let presentationTime = drawables[0].frameTiming.presentationTime.timeInterval
         let deviceAnchor = worldTracking.queryDeviceAnchor(atTimestamp: presentationTime)
+
+        // Keep head tracking sampled at the display's actual refresh rate.
+        if let interval = refreshEstimator.update(presentationNs: Int64(presentationTime * 1_000_000_000)) {
+            let appModel = appModel
+            Task { @MainActor in
+                appModel.noteDisplayRefreshInterval(nanoseconds: interval)
+            }
+        }
 
         frame.startSubmission()
         for drawable in drawables {

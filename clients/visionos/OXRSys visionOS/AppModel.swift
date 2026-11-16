@@ -985,6 +985,11 @@ final class AppModel {
         )
     }
 
+    /// Called when the renderer measures a new display refresh interval.
+    func noteDisplayRefreshInterval(nanoseconds: Int64) {
+        trackingManager.setSampleInterval(nanoseconds: Int(nanoseconds))
+    }
+
     /// The render pose recorded for exactly this frame regardless of its age, for the
     /// rotation-only warp that keeps a stale frame world-locked.
     nonisolated func exactRenderPose(forPresentationTimeNs presentationTimeNs: Int64) -> RenderPose? {

@@ -78,6 +78,9 @@ final class VisionTrackingManager: @unchecked Sendable {
     private var sessionGeneration: UInt64 = 0
     private var runTask: Task<Void, Never>?
     private var sampleTimer: DispatchSourceTimer?
+    /// Tracking sample period: the display's measured refresh interval once the renderer has
+    /// reported it, 90 Hz until then. Read and written on `queue`.
+    private var sampleIntervalNs = 11_111_111
     private var running = false
     private var accessoryTrackingProvider: Any?
     private var accessoryAnchorLogCounter = 0
@@ -178,12 +181,22 @@ final class VisionTrackingManager: @unchecked Sendable {
             }
 
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-            timer.schedule(deadline: .now(), repeating: .nanoseconds(11_111_111), leeway: .microseconds(500))
+            timer.schedule(deadline: .now(), repeating: .nanoseconds(sampleIntervalNs), leeway: .microseconds(500))
             timer.setEventHandler { [weak self] in
                 self?.sampleTracking()
             }
             sampleTimer = timer
             timer.resume()
+        }
+    }
+
+    /// Sample tracking once per display refresh: visionOS changes the rate on its own.
+    func setSampleInterval(nanoseconds: Int) {
+        queue.async { [self] in
+            guard nanoseconds != sampleIntervalNs else { return }
+            sampleIntervalNs = nanoseconds
+            sampleTimer?.schedule(deadline: .now(), repeating: .nanoseconds(nanoseconds), leeway: .microseconds(500))
+            print("[VisionTracking] Sampling every \(Double(nanoseconds) / 1_000_000) ms")
         }
     }
 
