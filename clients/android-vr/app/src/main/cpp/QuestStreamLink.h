@@ -14,6 +14,9 @@ constexpr int64_t InitialVideoTimeoutNs = 5'000'000'000;
 constexpr int64_t StreamSilenceTimeoutNs = 2'000'000'000;
 // No decoded frame for this long while connected asks for a keyframe.
 constexpr int64_t DecodeStallNs = 200'000'000;
+// UDP ClientConnect is repeated at this interval until the first video packet arrives; the
+// initial video timeout bounds the retries.
+constexpr int64_t ClientConnectResendNs = 500'000'000;
 
 enum class VideoHealth
 {
@@ -56,6 +59,12 @@ inline VideoHealth EvaluateVideoHealth(const VideoActivity& activity, int64_t no
     const int64_t lastSign = std::max(activity.lastDecodedNs, activity.lastPacketNs);
     return nowNs - lastSign >= StreamSilenceTimeoutNs ? VideoHealth::StreamLost
                                                       : VideoHealth::Stalled;
+}
+
+inline bool ShouldResendClientConnect(uint32_t videoPacketsReceived, int64_t lastSentNs,
+                                      int64_t nowNs)
+{
+    return videoPacketsReceived == 0 && nowNs - lastSentNs >= ClientConnectResendNs;
 }
 
 } // namespace oxr::quest_link

@@ -398,6 +398,7 @@ private:
     // Video packet arrival, tracked apart from decoded frames to tell a lossy link from a lost one.
     uint32_t lastObservedPacketsReceived_ = 0;
     int64_t lastPacketProgressNs_ = 0;
+    int64_t lastClientConnectSentNs_ = 0;
 
     struct LatencySamples
     {

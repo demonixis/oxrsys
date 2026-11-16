@@ -2927,6 +2927,7 @@ void XrApp::SendClientConnect(const char* serverIp)
     {
         send(controlSocket_, &connect, sizeof(connect), MSG_DONTWAIT);
     }
+    lastClientConnectSentNs_ = SteadyClockNowNs();
 
     LOGI("Sent ClientConnect via %s to %s:%d (device='%s' refresh=%uHz maxBitrate=%u capabilities=0x%x passthrough=%d)",
          usbAdb ? "USB ADB" : "WiFi", serverIp, protocol::CONTROL_PORT,
@@ -3797,6 +3798,12 @@ void XrApp::RunFrame()
         {
             lastObservedPacketsReceived_ = packets;
             lastPacketProgressNs_ = nowNs;
+        }
+        // A single UDP ClientConnect can be lost; repeat it until the server starts streaming.
+        if (transportMode_ != TransportMode::UsbAdbTcp &&
+            quest_link::ShouldResendClientConnect(packets, lastClientConnectSentNs_, nowNs))
+        {
+            SendClientConnect(serverIp_);
         }
 
         quest_link::VideoActivity activity;
