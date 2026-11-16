@@ -199,6 +199,9 @@ add_executable(oxrsys_runtime_tests
     tests/TestQuestPassthroughAlphaPolicy.cpp
     tests/TestQuestShellInteraction.cpp
     tests/TestQuestFoveation.cpp
+    tests/TestQuestFrameReassembler.cpp
+    tests/TestQuestStreamLink.cpp
+    clients/android-vr/app/src/main/cpp/QuestFrameReassembler.cpp
     clients/android-vr/app/src/main/cpp/QuestPassthroughAlphaPolicy.cpp
     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
     runtime/src/InputManager.cpp
