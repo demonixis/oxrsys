@@ -33,12 +33,12 @@ public final class FrameReassembler {
     /// A group with a missing tail packet is NACKed once no packet has arrived for this long.
     static let nackIdleNs: Int64 = 5_000_000
     /// Minimum spacing between NACKs for the same group, and the number of NACK rounds per group.
-    static let nackRetryNs: Int64 = 15_000_000
-    static let maxNacksPerGroup = 4
+    static let nackRetryNs: Int64 = 25_000_000
+    static let maxNacksPerGroup = 3
     /// An incomplete group is abandoned this long after its first packet arrived.
     static let abandonAfterNs: Int64 = 80_000_000
     /// ...or when the stream has moved this many frames past it.
-    static let maxFrameLag: Int32 = 6
+    static let maxFrameLag: Int32 = 3
     /// A keyframe packet this many frames behind the newest one means the server restarted its
     /// numbering (it resets to 0, with forced keyframes, whenever it rebuilds the encoder).
     static let streamRestartDistance: Int32 = 32
