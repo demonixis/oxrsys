@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import CompositorServices
+import GameController
 import SwiftUI
 
 struct ImmersiveSpaceContent: CompositorContent {
@@ -34,6 +35,9 @@ struct Vision_PlayerApp: App {
         WindowGroup(id: appModel.controlWindowID) {
             ContentView()
                 .environment(appModel)
+                // Without this opt-in visionOS turns controller buttons into pinch gestures,
+                // and GameController reads every button and axis at rest.
+                .handlesGameControllerEvents(matching: .gamepad)
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
