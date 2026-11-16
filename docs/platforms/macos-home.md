@@ -121,6 +121,13 @@ second and shows:
 The status file includes the runtime process id. If that process is no longer alive, the Home app
 treats the status as idle so stale streaming state does not survive a crashed app.
 
+Connection diagnostics are always present: `waiting_for_client` (the streaming server is running
+and waiting for a headset), `last_refused_client` (address and device name of the last headset
+refused while another was connected; cleared when that session ends), `last_disconnect_reason`
+(why the last session ended, for example `Headset stopped responding (3 s without tracking)`),
+and `last_error` (the last streaming setup failure, such as an encoder initialization failure;
+cleared by the next successful connect).
+
 When streaming, the runtime may also include a `streaming_stats` object. It is updated at most once
 per second from the existing encode telemetry callback and is omitted when the runtime returns to
 idle. The fields are:

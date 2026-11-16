@@ -57,6 +57,20 @@ bool& HasStreamingStats()
     return *hasStats;
 }
 
+struct ConnectionDiagnostics
+{
+    bool waitingForClient = false;
+    std::string lastRefusedClient;
+    std::string lastDisconnectReason;
+    std::string lastError;
+};
+
+ConnectionDiagnostics& CurrentDiagnostics()
+{
+    static auto* diagnostics = new ConnectionDiagnostics();
+    return *diagnostics;
+}
+
 std::string JsonEscape(const std::string& value)
 {
     std::ostringstream output;
@@ -243,6 +257,13 @@ void WriteStatusLocked(const std::string& state,
     file << "  \"application_name\": \"" << JsonEscape(ApplicationName()) << "\",\n";
     file << "  \"process_id\": "
          << static_cast<long long>(oxrsys::runtime_platform::ProcessId()) << ",\n";
+    const ConnectionDiagnostics& diagnostics = CurrentDiagnostics();
+    file << "  \"waiting_for_client\": " << (diagnostics.waitingForClient ? "true" : "false")
+         << ",\n";
+    file << "  \"last_refused_client\": \"" << JsonEscape(diagnostics.lastRefusedClient) << "\",\n";
+    file << "  \"last_disconnect_reason\": \"" << JsonEscape(diagnostics.lastDisconnectReason)
+         << "\",\n";
+    file << "  \"last_error\": \"" << JsonEscape(diagnostics.lastError) << "\",\n";
     file << "  \"updated_at_unix_ms\": " << UnixTimeMilliseconds();
     if (state == "streaming" && HasStreamingStats())
     {
@@ -269,11 +290,17 @@ void WriteStatusLocked(const std::string& state,
     }
 }
 
+void WriteCurrentStatusLocked()
+{
+    WriteStatusLocked(CurrentState(), CurrentTransport(), CurrentClientName());
+}
+
 } // namespace
 
 void RuntimeStatus::SetApplicationName(const std::string& applicationName)
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().waitingForClient = false;
     ApplicationName() = applicationName;
     CurrentState() = "idle";
     CurrentTransport().clear();
@@ -285,6 +312,7 @@ void RuntimeStatus::SetApplicationName(const std::string& applicationName)
 void RuntimeStatus::ClearApplicationName()
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().waitingForClient = false;
     ApplicationName().clear();
     CurrentState() = "idle";
     CurrentTransport().clear();
@@ -306,6 +334,7 @@ void RuntimeStatus::SetIdle()
 void RuntimeStatus::SetStreaming(const std::string& transport, const std::string& clientName)
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().waitingForClient = false;
     CurrentState() = "streaming";
     CurrentTransport() = transport;
     CurrentClientName() = clientName;
@@ -328,4 +357,48 @@ void RuntimeStatus::SetStreamingStats(const StreamingStats& stats)
     }
     HasStreamingStats() = true;
     WriteStatusLocked("streaming", CurrentTransport(), CurrentClientName());
+}
+
+void RuntimeStatus::SetWaitingForClient(bool waiting)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().waitingForClient == waiting)
+    {
+        return;
+    }
+    CurrentDiagnostics().waitingForClient = waiting;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetLastRefusedClient(const std::string& client)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().lastRefusedClient == client)
+    {
+        return;
+    }
+    CurrentDiagnostics().lastRefusedClient = client;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetLastDisconnectReason(const std::string& reason)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().lastDisconnectReason == reason)
+    {
+        return;
+    }
+    CurrentDiagnostics().lastDisconnectReason = reason;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetLastError(const std::string& error)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().lastError == error)
+    {
+        return;
+    }
+    CurrentDiagnostics().lastError = error;
+    WriteCurrentStatusLocked();
 }

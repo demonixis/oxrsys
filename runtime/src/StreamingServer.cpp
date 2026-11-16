@@ -762,12 +762,15 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     running_.store(true);
     state_.store(State::Broadcasting);
     RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(true);
 
     if (usbAdbEnabled_ && !StartUsbTcpListeners())
     {
         if (!wifiEnabled_)
         {
             spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
+            RuntimeStatus::SetWaitingForClient(false);
+            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
             running_.store(false);
             frameQueue_.Stop();
             oxrsys::runtime_socket::Close(broadcastSocket_);
@@ -818,6 +821,8 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     videoSendCv_.notify_all();
     ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(false);
+    RuntimeStatus::SetLastRefusedClient("");
     SendUsbDisconnectBestEffort();
     StopUsbTcpSockets();
 
@@ -1068,7 +1073,7 @@ void StreamingServer::ControlThread()
             if (oxrsys::ShouldHonorWifiDisconnect(state_.load() == State::Connected, usbClient,
                                                   connectedIp, ipStr))
             {
-                HandleClientDisconnect();
+                HandleClientDisconnect("Headset disconnected");
             }
         }
         else
@@ -1208,7 +1213,7 @@ void StreamingServer::TcpControlThread()
                 // Only the USB ADB session owner may end the session; a WiFi owner stays.
                 if (clientUsesUsbAdb_.load())
                 {
-                    HandleClientDisconnect();
+                    HandleClientDisconnect("Headset disconnected");
                 }
                 break;
             }
@@ -1232,7 +1237,7 @@ void StreamingServer::TcpControlThread()
         }
         if (clientUsesUsbAdb_.load())
         {
-            HandleClientDisconnect();
+            HandleClientDisconnect("USB connection closed");
         }
         spdlog::info("StreamingServer: USB ADB control client disconnected");
     }
@@ -1766,6 +1771,11 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                              "connected; disconnect it first",
                              ipStr, connectedName, connectedIp);
             }
+            const std::string refusedName(
+                clientConnect.deviceName,
+                BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
+            RuntimeStatus::SetLastRefusedClient(
+                refusedName.empty() ? ipStr : std::string(ipStr) + " (" + refusedName + ")");
             return;
         }
     }
@@ -1837,6 +1847,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     }
 
     bool encoderReady = false;
+    std::string connectError;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         bool encoderReplacementDeferred = false;
@@ -1863,6 +1874,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
             // Leave encoderReady false. The common failure path below resumes
             // discovery; a later connection retries the bounded drain.
             spdlog::warn("StreamingServer: WiFi encoder replacement deferred");
+            connectError = "The previous video encoder is still shutting down";
         }
         if (encoderReplacementDeferred)
         {
@@ -1885,6 +1897,8 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                               backendCapabilities.unsupportedReason.empty()
                                   ? "no matching client/backend codec"
                                   : backendCapabilities.unsupportedReason);
+                connectError = "No video codec is supported by both '" + clientName +
+                               "' and " + backendCapabilities.backendName;
                 encoder_.reset();
             }
             else
@@ -1987,6 +2001,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible WiFi codec");
+                    connectError = "The video encoder failed to initialize for every compatible codec";
                     encoder_.reset();
                 }
             }
@@ -1994,10 +2009,12 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         else
         {
             spdlog::warn("StreamingServer: No graphics device set, cannot encode video");
+            connectError = "No graphics device is available to encode video";
             encoder_.reset();
         }
     }
 
+    RuntimeStatus::SetLastError(connectError);
     if (encoderReady)
     {
         HoldIdleSleepAssertion();
@@ -2007,6 +2024,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
+        RuntimeStatus::SetWaitingForClient(true);
         state_.store(State::Broadcasting);
         if (wifiEnabled_ && running_.load())
         {
@@ -2046,6 +2064,11 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                              "connected; disconnect it first",
                              connectedName, connectedIp);
             }
+            const std::string refusedName(
+                clientConnect.deviceName,
+                BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
+            RuntimeStatus::SetLastRefusedClient(
+                refusedName.empty() ? "USB ADB" : "USB ADB (" + refusedName + ")");
             return;
         }
     }
@@ -2115,6 +2138,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
     }
 
     bool encoderReady = false;
+    std::string connectError;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         bool encoderReplacementDeferred = false;
@@ -2139,6 +2163,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         else if (encoderReplacementDeferred)
         {
             spdlog::warn("StreamingServer: USB encoder replacement deferred");
+            connectError = "The previous video encoder is still shutting down";
         }
         if (encoderReplacementDeferred)
         {
@@ -2161,6 +2186,8 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                               backendCapabilities.unsupportedReason.empty()
                                   ? "no matching client/backend codec"
                                   : backendCapabilities.unsupportedReason);
+                connectError = "No video codec is supported by both '" + clientName +
+                               "' and " + backendCapabilities.backendName;
                 encoder_.reset();
             }
             else
@@ -2260,6 +2287,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible USB ADB codec");
+                    connectError = "The video encoder failed to initialize for every compatible codec";
                     encoder_.reset();
                 }
             }
@@ -2267,10 +2295,12 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         else
         {
             spdlog::warn("StreamingServer: No graphics device set, cannot encode video");
+            connectError = "No graphics device is available to encode video";
             encoder_.reset();
         }
     }
 
+    RuntimeStatus::SetLastError(connectError);
     if (encoderReady)
     {
         HoldIdleSleepAssertion();
@@ -2280,6 +2310,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
+        RuntimeStatus::SetWaitingForClient(true);
         clientUsesUsbAdb_.store(false);
         state_.store(State::Broadcasting);
         if (wifiEnabled_ && running_.load())
@@ -2387,7 +2418,7 @@ void StreamingServer::ReleaseIdleSleepAssertion()
     sleepAssertionId_ = 0;
 }
 
-void StreamingServer::HandleClientDisconnect()
+void StreamingServer::HandleClientDisconnect(const std::string& reason)
 {
     std::lock_guard<std::mutex> disconnectLock(disconnectMutex_);
     if (!running_.load())
@@ -2505,7 +2536,10 @@ void StreamingServer::HandleClientDisconnect()
 
     ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
-    spdlog::info("StreamingServer: Client disconnected, resuming broadcast");
+    RuntimeStatus::SetLastDisconnectReason(reason);
+    RuntimeStatus::SetLastRefusedClient("");
+    RuntimeStatus::SetWaitingForClient(true);
+    spdlog::info("StreamingServer: Client disconnected ({}), resuming broadcast", reason);
 }
 
 void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& report)
@@ -2696,7 +2730,7 @@ void StreamingServer::TickPendingStreamConfigTimeout(int64_t nowNs)
 
     if (disconnectAfterTimeout)
     {
-        HandleClientDisconnect();
+        HandleClientDisconnect("Stream reconfiguration timed out");
         return;
     }
 
@@ -2710,7 +2744,7 @@ void StreamingServer::TickPendingStreamConfigTimeout(int64_t nowNs)
             }
             spdlog::warn("StreamingServer: failed to retry stream config update seq={}",
                          retryUpdate.sequence);
-            HandleClientDisconnect();
+            HandleClientDisconnect("Stream reconfiguration could not be sent");
         }
         else
         {
@@ -2825,7 +2859,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
         }
         spdlog::warn("StreamingServer: stream config seq={} no longer matches current layout after config reload; reconnecting client",
                      update.sequence);
-        HandleClientDisconnect();
+        HandleClientDisconnect("Stream configuration changed; reconnecting");
         return;
     }
 
@@ -2886,7 +2920,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
         spdlog::warn(
             "StreamingServer: stream config seq={} deferred because the previous encoder is still draining",
             update.sequence);
-        HandleClientDisconnect();
+        HandleClientDisconnect("Encoder reconfiguration did not finish; reconnecting");
         return;
     }
 
@@ -3018,7 +3052,7 @@ void StreamingServer::CheckClientLiveness(int64_t nowNs)
         spdlog::warn("StreamingServer: no client tracking for {} ms; treating client as "
                      "disconnected and resuming broadcast",
                      silentNs / 1'000'000);
-        HandleClientDisconnect();
+        HandleClientDisconnect("Headset stopped responding (3 s without tracking)");
     }
 }
 

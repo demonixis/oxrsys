@@ -80,4 +80,14 @@ public:
     static void SetIdle();
     static void SetStreaming(const std::string& transport, const std::string& clientName);
     static void SetStreamingStats(const StreamingStats& stats);
+
+    // Connection diagnostics for Home. Each setter writes the file only when its value changes.
+    // waiting_for_client: the streaming server is running and waiting for a headset.
+    static void SetWaitingForClient(bool waiting);
+    // last_refused_client: the address (and device name) of the last refused ClientConnect.
+    static void SetLastRefusedClient(const std::string& client);
+    // last_disconnect_reason: why the last headset session ended, in short readable words.
+    static void SetLastDisconnectReason(const std::string& reason);
+    // last_error: the last streaming setup failure, such as an encoder initialization failure.
+    static void SetLastError(const std::string& error);
 };

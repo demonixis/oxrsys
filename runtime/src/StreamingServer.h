@@ -174,7 +174,8 @@ private:
     // running encoder and forces one IDR. Returns false when the normal connect must run.
     bool KeepStreamForRepeatedConnect(const oxr::protocol::ClientConnect& clientConnect,
                                       bool usbAdb, uint16_t clientPort);
-    void HandleClientDisconnect();
+    // reason is the short readable cause reported as last_disconnect_reason.
+    void HandleClientDisconnect(const std::string& reason);
     // Watchdog: if a connected client stops sending tracking (e.g. killed abruptly on the
     // WiFi/UDP path, which sends no disconnect), resume broadcasting so a new client can find us.
     // Runs from the control thread, never from the frame path.
