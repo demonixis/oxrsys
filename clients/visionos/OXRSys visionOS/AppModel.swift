@@ -223,7 +223,9 @@ final class AppModel {
     var wantsImmersiveSpace = false
     var autoEnterImmersiveOnConnect = true
     var showHandsInImmersive = true
-    var keepControlWindowVisibleInImmersive = false
+    /// The open window keeps the app in the foreground when the user leaves the immersive view,
+    /// so the stream pauses and resumes instead of disconnecting, and keeps the controller opt-in.
+    var keepControlWindowVisibleInImmersive = true
     /// Immersion style for the streamed view. `false` (default) uses `.mixed`, which composites
     /// the opaque video over passthrough — visionOS imposes no room-scale walking limit in mixed
     /// immersion, so you can walk your whole space. `true` uses `.full`, which looks the same but

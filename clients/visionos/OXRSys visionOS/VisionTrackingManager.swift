@@ -82,6 +82,9 @@ final class VisionTrackingManager: @unchecked Sendable {
     /// reported it, 90 Hz until then. Read and written on `queue`.
     private var sampleIntervalNs = 11_111_111
     private var running = false
+    /// The last head pose sent, repeated while ARKit has no device anchor (the immersive view is
+    /// paused) so the server keeps the session instead of timing the headset out.
+    private var lastSnapshot: VisionTrackingSnapshot?
     private var accessoryTrackingProvider: Any?
     private var accessoryAnchorLogCounter = 0
     // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
@@ -224,6 +227,7 @@ final class VisionTrackingManager: @unchecked Sendable {
     /// Stop the running session and cancel work. Must be called on `queue`.
     private func tearDownLocked() {
         running = false
+        lastSnapshot = nil
         sessionGeneration &+= 1
         sampleTimer?.cancel()
         sampleTimer = nil
@@ -387,6 +391,13 @@ final class VisionTrackingManager: @unchecked Sendable {
         let timestamp = CACurrentMediaTime()
         guard let deviceAnchor = worldTracking.queryDeviceAnchor(atTimestamp: timestamp) else {
             headVelocityEstimator.reset()
+            if let last = lastSnapshot {
+                // Head pose only: no velocities, and no controllers or hands, whose missing
+                // active flags keep the runtime's last valid poses.
+                var held = VisionTrackingSnapshot(position: last.position, orientation: last.orientation)
+                held.timestampNs = Int64(timestamp * 1_000_000_000)
+                onTrackingUpdate?(held)
+            }
             return
         }
 
@@ -498,6 +509,7 @@ final class VisionTrackingManager: @unchecked Sendable {
             }
         }
 
+        lastSnapshot = snapshot
         onTrackingUpdate?(snapshot)
     }
 

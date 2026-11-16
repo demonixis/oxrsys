@@ -131,6 +131,11 @@ actor ImmersiveRenderer {
                     appModel.immersiveSpaceState = .inTransition
                 }
                 layerRenderer.waitUntilRunning()
+                await MainActor.run {
+                    appModel.immersiveSpaceState = .open
+                    // References may have been dropped while the view was hidden.
+                    appModel.requestKeyframe()
+                }
                 continue
             }
 
