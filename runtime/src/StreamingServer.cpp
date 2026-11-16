@@ -28,6 +28,7 @@
 #include <thread>
 #include <utility>
 
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -815,6 +816,7 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         std::lock_guard<std::mutex> videoSendLock(videoSendMutex_);
     }
     videoSendCv_.notify_all();
+    ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
     SendUsbDisconnectBestEffort();
     StopUsbTcpSockets();
@@ -1996,8 +1998,13 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         }
     }
 
-    if (!encoderReady)
+    if (encoderReady)
     {
+        HoldIdleSleepAssertion();
+    }
+    else
+    {
+        ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
         state_.store(State::Broadcasting);
@@ -2264,8 +2271,13 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         }
     }
 
-    if (!encoderReady)
+    if (encoderReady)
     {
+        HoldIdleSleepAssertion();
+    }
+    else
+    {
+        ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
         clientUsesUsbAdb_.store(false);
@@ -2341,6 +2353,38 @@ bool StreamingServer::KeepStreamForRepeatedConnect(
                      clientName);
     }
     return true;
+}
+
+void StreamingServer::HoldIdleSleepAssertion()
+{
+    std::lock_guard<std::mutex> lock(sleepAssertionMutex_);
+    if (sleepAssertionId_ != 0)
+    {
+        return;
+    }
+    IOPMAssertionID assertionId = kIOPMNullAssertionID;
+    const IOReturn result = IOPMAssertionCreateWithName(
+        kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+        CFSTR("OXRSys streaming to headset"), &assertionId);
+    if (result != kIOReturnSuccess)
+    {
+        spdlog::warn("StreamingServer: could not hold the idle sleep assertion (0x{:x}); "
+                     "the Mac may sleep while streaming",
+                     static_cast<uint32_t>(result));
+        return;
+    }
+    sleepAssertionId_ = assertionId;
+}
+
+void StreamingServer::ReleaseIdleSleepAssertion()
+{
+    std::lock_guard<std::mutex> lock(sleepAssertionMutex_);
+    if (sleepAssertionId_ == 0)
+    {
+        return;
+    }
+    IOPMAssertionRelease(sleepAssertionId_);
+    sleepAssertionId_ = 0;
 }
 
 void StreamingServer::HandleClientDisconnect()
@@ -2459,6 +2503,7 @@ void StreamingServer::HandleClientDisconnect()
         }
     }
 
+    ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
     spdlog::info("StreamingServer: Client disconnected, resuming broadcast");
 }

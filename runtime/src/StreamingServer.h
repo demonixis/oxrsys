@@ -209,6 +209,10 @@ private:
     void ClearVideoSendQueue();
     void SendEncodedVideoFrame(const EncodedVideoFrame& frame);
     void SendRenderPosePacket(const EncodedVideoFrame& frame);
+    // Keeps the Mac from idle-sleeping while a headset is connected. Called from the control
+    // threads and Stop, never from the frame path.
+    void HoldIdleSleepAssertion();
+    void ReleaseIdleSleepAssertion();
     bool StartUsbTcpListeners();
     void SendUsbDisconnectBestEffort();
     void StopUsbTcpSockets();
@@ -331,6 +335,8 @@ private:
     std::deque<EncodedVideoFrame> videoSendQueue_;
     static constexpr size_t MaxVideoSendQueueFrames = 2;
     std::mutex encoderMutex_;
+    std::mutex sleepAssertionMutex_;
+    uint32_t sleepAssertionId_ = 0; // IOPMAssertionID; 0 while none is held
 
     void SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
                      uint32_t frameIndex, const uint8_t* data, size_t size,
