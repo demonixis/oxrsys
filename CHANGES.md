@@ -115,6 +115,12 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   - visionOS keeps a stale frame world-locked with a rotation-only warp, dims it with a reconnecting
     indicator, ends the session in the background and resumes on return, and samples head tracking
     at the measured display refresh.
+  - Clients that advertise `CLIENT_CAPABILITY_CONTROL_REPLIES` get a `StreamIdle` heartbeat about
+    every 250 ms while the application submits no frames, so loading screens no longer end the
+    session, and a `ConnectResult` for every `ClientConnect` (accepted, busy with the current
+    headset's name, or encoder failed). Quest/Pico and visionOS show "Waiting for the app", "<Mac> is
+    streaming to <headset>", or the encoder error, and retry a refused connect every 3 s. Older
+    clients and runtimes are unaffected.
 
 ### Changed
 
