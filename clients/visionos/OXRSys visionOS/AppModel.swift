@@ -274,6 +274,7 @@ final class AppModel {
     private var pendingClientConnect: ClientConnect?
     /// Address of the current connection, remembered once its first frame decodes.
     private var connectedServerAddress = ""
+    private var streamingStatusText = ""
     private var rememberedConnectedServer = false
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
@@ -658,7 +659,8 @@ final class AppModel {
         connectionState = .streaming
         connectedAtNs = VideoReceiver.monotonicNs()
         wantsImmersiveSpace = autoEnterImmersiveOnConnect
-        statusText = "Streaming from \(server.name) via \(serverAddress)"
+        streamingStatusText = "Streaming from \(server.name) via \(serverAddress)"
+        statusText = streamingStatusText
     }
 
     /// Re-enter the immersive view from the menu while already connected (server already found).
@@ -943,6 +945,12 @@ final class AppModel {
             lastStatsTimeNs = now
             lastDeliveredFrames = videoReceiver.framesDelivered
         }
+
+        // While video has stopped but the session is kept (burst loss), say so. The immersive
+        // view shows the same state as a dimmed frame with a pulsing ring.
+        let lastFrameNs = videoReceiver.lastFrameDeliveryTimeNs
+        let stalled = lastFrameNs != 0 && now - lastFrameNs > 500_000_000
+        statusText = stalled ? "Reconnecting…" : streamingStatusText
     }
 
     nonisolated func currentPixelBuffer() -> CVPixelBuffer? {
@@ -975,6 +983,12 @@ final class AppModel {
             nowNs: nowNs,
             isRecovering: decoder.isRecovering
         )
+    }
+
+    /// The render pose recorded for exactly this frame regardless of its age, for the
+    /// rotation-only warp that keeps a stale frame world-locked.
+    nonisolated func exactRenderPose(forPresentationTimeNs presentationTimeNs: Int64) -> RenderPose? {
+        renderPoseReprojector.exactPose(forPresentationTimeNs: presentationTimeNs)
     }
 
     /// Called from the render loop with the device's real per-eye FOV (radians, OpenXR

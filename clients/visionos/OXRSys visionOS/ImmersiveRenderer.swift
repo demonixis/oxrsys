@@ -57,6 +57,7 @@ actor ImmersiveRenderer {
 
     private var committedFrameIndex: UInt64 = UInt64(ImmersiveRendererConstants.maxBuffersInFlight)
     private var lastMeasuredPresentationNs: Int64 = 0
+    private var stalePolicy = StaleFramePolicy()
     private var didLogProjection = false
 
     /// Per-eye reprojection data for the fragment shader: the rotation from the current-eye frame
@@ -73,13 +74,13 @@ actor ImmersiveRenderer {
         var range: SIMD4<Float>
     }
 
-    /// Post-processing parameters (sharpening). Layout matches Metal `PostFXParams`; the shader
-    /// derives the sharpening tap size from the video texture itself.
+    /// Post-processing parameters (sharpening, stale-frame presentation). Layout matches Metal
+    /// `PostFXParams`; the shader derives the sharpening tap size from the video texture itself.
     struct PostFXParams {
         var sharpen: Float = 0 // 0 = off
-        var pad0: Float = 0
-        var pad1: Float = 0
-        var pad2: Float = 0
+        var brightness: Float = 1
+        var staleFrame: Float = 0 // 1 = rotation-only stale frame
+        var stallPulse: Float = 0 // 0 = no reconnecting indicator
     }
 
     init(layerRenderer: LayerRenderer, appModel: AppModel, worldTracking: WorldTrackingProvider) {
@@ -218,14 +219,33 @@ actor ImmersiveRenderer {
         let currentPose = deviceAnchor.map {
             (position: headPosition(from: $0), orientation: headOrientation(from: $0))
         }
+        let nowNs = Int64(presentationTime * 1_000_000_000)
         let renderPose = appModel.renderPose(
             forPresentationTimeNs: frame.presentationTimeNs,
             decodeTimeNs: frame.decodeTimeNs,
-            nowNs: Int64(presentationTime * 1_000_000_000)
+            nowNs: nowNs
         )
-        var reprojData = reprojectionData(drawable: drawable,
-                                          currentPose: currentPose,
-                                          renderPose: renderPose)
+        // A frame that has stayed on screen too long (a Wi-Fi burst, a stalled decoder) is kept
+        // world-locked by a rotation-only warp against its own render pose, then dimmed.
+        let exactPose = appModel.exactRenderPose(forPresentationTimeNs: frame.presentationTimeNs)
+        let frameAgeNs: Int64? = frame.pixelBuffer != nil && frame.decodeTimeNs > 0
+            ? max(nowNs - frame.decodeTimeNs, 0)
+            : nil
+        let presentation = stalePolicy.decide(frameAgeNs: frameAgeNs,
+                                              hasFullPose: renderPose != nil,
+                                              hasExactPose: exactPose != nil)
+        var reprojData: [ReprojData]
+        switch presentation.warp {
+        case .full:
+            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                          renderPose: renderPose, rotationOnly: false)
+        case .rotationOnly:
+            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                          renderPose: exactPose, rotationOnly: true)
+        case .none:
+            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                          renderPose: nil, rotationOnly: false)
+        }
 
         let renderPassDescriptor = MTLRenderPassDescriptor()
         renderPassDescriptor.colorAttachments[0].texture = drawable.colorTextures[0]
@@ -302,8 +322,15 @@ actor ImmersiveRenderer {
                                  length: MemoryLayout<FoveationShaderParams>.stride,
                                  index: 2)
 
-        // Post-process (contrast-adaptive sharpening); sharpen == 0 is a passthrough.
+        // Post-process (contrast-adaptive sharpening); sharpen == 0 is a passthrough. A stale
+        // frame is dimmed, and a stalled stream shows a ring pulsing once a second.
         var postfx = PostFXParams(sharpen: appModel.sharpenStrength())
+        postfx.brightness = presentation.brightness
+        postfx.staleFrame = presentation.warp == .rotationOnly ? 1 : 0
+        if presentation.showsStallIndicator {
+            let phase = Float(nowNs % 1_000_000_000) / 1_000_000_000
+            postfx.stallPulse = 0.35 + 0.35 * (1 + sin(phase * 2 * .pi)) / 2
+        }
         encoder.setFragmentBytes(&postfx,
                                  length: MemoryLayout<PostFXParams>.stride,
                                  index: 3)
@@ -331,10 +358,12 @@ actor ImmersiveRenderer {
     /// Builds per-eye reprojection data: the rotation mapping a current-eye ray into the render
     /// pose's eye frame, that eye's frustum tangents, and the eye-position delta for the planar
     /// translation warp. Identity rotation + zero translation (no render pose yet, or no head
-    /// motion since the frame was rendered) is an exact passthrough.
+    /// motion since the frame was rendered) is an exact passthrough. `rotationOnly` keeps the
+    /// rotation and drops all translation, for stale frames.
     private func reprojectionData(drawable: LayerRenderer.Drawable,
                                   currentPose: (position: SIMD3<Float>, orientation: simd_quatf)?,
-                                  renderPose: RenderPose?) -> [ReprojData] {
+                                  renderPose: RenderPose?,
+                                  rotationOnly: Bool) -> [ReprojData] {
         let viewCount = max(drawable.views.count, 1)
         var data: [ReprojData] = (0..<viewCount).map { index in
             let tangents = index < drawable.views.count
@@ -344,7 +373,7 @@ actor ImmersiveRenderer {
         }
 
         guard let currentPose, let renderPose,
-              renderPose.canReproject(from: RenderPose(
+              rotationOnly || renderPose.canReproject(from: RenderPose(
                 position: currentPose.position, orientation: currentPose.orientation
               )) else {
             return data
@@ -354,6 +383,12 @@ actor ImmersiveRenderer {
         // the server-rendered frame each live output ray maps to.
         let rotQuat = simd_normalize(renderPose.orientation.inverse * currentPose.orientation)
         let rot = simd_float3x3(rotQuat)
+        if rotationOnly {
+            for index in data.indices {
+                data[index].rot = rot
+            }
+            return data
+        }
 
         // Head translation since the frame was rendered, expressed in the render-eye frame. For a
         // point assumed at the reprojection plane distance d along the current ray, the render-eye
