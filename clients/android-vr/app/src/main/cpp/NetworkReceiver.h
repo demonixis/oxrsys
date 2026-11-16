@@ -44,7 +44,9 @@ public:
     NetworkReceiver(const NetworkReceiver&) = delete;
     NetworkReceiver& operator=(const NetworkReceiver&) = delete;
 
-    bool StartDiscovery(OnServerFoundCallback callback);
+    // rememberedServerIp, when not empty, is also asked directly so a network that does not
+    // deliver the broadcast beacon (AP isolation, VPN on the Mac) still finds the server.
+    bool StartDiscovery(OnServerFoundCallback callback, const std::string& rememberedServerIp);
     void StopDiscovery();
     bool StartReceiving(const char* serverIp, uint16_t videoPort, OnNalUnitCallback callback,
                         OnConnectionLostCallback connectionLostCallback);
@@ -84,7 +86,7 @@ public:
     }
 
 private:
-    void DiscoveryThread(OnServerFoundCallback callback);
+    void DiscoveryThread(OnServerFoundCallback callback, std::string rememberedServerIp);
     void ReceiveThread(OnNalUnitCallback callback);
     void ReceiveTcpThread(OnNalUnitCallback callback);
     void DeliverReassembledFrame(const uint8_t* data, size_t size, int64_t timestampNs,

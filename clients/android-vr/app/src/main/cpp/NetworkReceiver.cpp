@@ -93,7 +93,8 @@ NetworkReceiver::~NetworkReceiver()
     Stop();
 }
 
-bool NetworkReceiver::StartDiscovery(OnServerFoundCallback callback)
+bool NetworkReceiver::StartDiscovery(OnServerFoundCallback callback,
+                                     const std::string& rememberedServerIp)
 {
     discoverySocket_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (discoverySocket_ < 0)
@@ -121,16 +122,24 @@ bool NetworkReceiver::StartDiscovery(OnServerFoundCallback callback)
     }
 
     discovering_.store(true);
-    discoveryThread_ = std::thread(&NetworkReceiver::DiscoveryThread, this, std::move(callback));
+    discoveryThread_ = std::thread(&NetworkReceiver::DiscoveryThread, this, std::move(callback),
+                                   rememberedServerIp);
     LOGI("Discovery started on port %d", protocol::DISCOVERY_PORT);
     return true;
 }
 
-void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback)
+void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
+                                      std::string rememberedServerIp)
 {
     uint8_t buffer[sizeof(protocol::ServerAnnounce)];
     int usbSocket = -1;
     net_handle_t usbSocketNetwork = NETWORK_UNSPECIFIED;
+    sockaddr_in rememberedServerAddr = {};
+    rememberedServerAddr.sin_family = AF_INET;
+    rememberedServerAddr.sin_port = htons(protocol::CONTROL_PORT);
+    const bool hasRememberedServer = !rememberedServerIp.empty() &&
+        inet_pton(AF_INET, rememberedServerIp.c_str(), &rememberedServerAddr.sin_addr) == 1;
+    int64_t lastRememberedRequestNs = 0;
 
     while (discovering_.load())
     {
@@ -172,6 +181,19 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback)
         if (broadcastSocket < 0)
         {
             break;
+        }
+
+        // Also ask the last server that streamed over Wi-Fi directly, about once a second. The
+        // request goes out from the discovery port, so the ServerAnnounce reply lands here too.
+        const int64_t nowNs = SteadyClockNowNs();
+        if (usbSocket < 0 && hasRememberedServer &&
+            nowNs - lastRememberedRequestNs >= 1'000'000'000)
+        {
+            const uint8_t request = static_cast<uint8_t>(protocol::MessageType::DiscoveryRequest);
+            sendto(broadcastSocket, &request, sizeof(request), MSG_DONTWAIT,
+                   reinterpret_cast<const sockaddr*>(&rememberedServerAddr),
+                   sizeof(rememberedServerAddr));
+            lastRememberedRequestNs = nowNs;
         }
         fd_set readable;
         FD_ZERO(&readable);

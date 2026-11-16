@@ -1105,6 +1105,13 @@ bool XrApp::Initialize(struct android_app* app)
         return false;
     }
 
+    if (app->activity->internalDataPath != nullptr)
+    {
+        rememberedServerPath_ =
+            std::string(app->activity->internalDataPath) + "/last_wifi_server";
+        LoadRememberedWifiServer();
+    }
+
     // Don't create swapchains yet — wait for SESSION_READY
     running_ = true;
     LOGI("XrApp initialized successfully");
@@ -2253,10 +2260,47 @@ void XrApp::StartNetworking()
     networkReceiver_->StartDiscovery(
         [this](const protocol::ServerAnnounce& server, const char* serverIp) {
             OnServerFound(server, serverIp);
-        });
+        },
+        rememberedServerIp_);
 
     LOGI("Network discovery started, listening for server broadcasts on port %d",
          protocol::DISCOVERY_PORT);
+}
+
+void XrApp::LoadRememberedWifiServer()
+{
+    FILE* file = fopen(rememberedServerPath_.c_str(), "r");
+    if (file == nullptr)
+    {
+        return;
+    }
+    char address[INET_ADDRSTRLEN] = {};
+    const bool read = fgets(address, sizeof(address), file) != nullptr;
+    fclose(file);
+    in_addr parsed = {};
+    if (read && inet_pton(AF_INET, address, &parsed) == 1)
+    {
+        rememberedServerIp_ = address;
+        LOGI("Remembered Wi-Fi server: %s", address);
+    }
+}
+
+void XrApp::RememberWifiServer(const char* serverIp)
+{
+    if (rememberedServerPath_.empty() || rememberedServerIp_ == serverIp)
+    {
+        return;
+    }
+    rememberedServerIp_ = serverIp;
+    FILE* file = fopen(rememberedServerPath_.c_str(), "w");
+    if (file == nullptr)
+    {
+        LOGW("Failed to remember Wi-Fi server %s", serverIp);
+        return;
+    }
+    fputs(serverIp, file);
+    fclose(file);
+    LOGI("Remembered Wi-Fi server %s for direct discovery", serverIp);
 }
 
 void XrApp::StopNetworking()
@@ -4257,6 +4301,10 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
                         }
                         hasVideoTexture_ = true;
                         lastVideoFrameTime_ = std::chrono::steady_clock::now();
+                        if (transportMode_ == TransportMode::WifiUdp)
+                        {
+                            RememberWifiServer(serverIp_);
+                        }
                         presentedVideoFrame_.valid = true;
                         presentedVideoFrame_.texture = videoTexture_;
                         presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;

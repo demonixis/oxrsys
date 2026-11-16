@@ -88,6 +88,8 @@ private:
 
     void StartNetworking();
     void StopNetworking();
+    void LoadRememberedWifiServer();
+    void RememberWifiServer(const char* serverIp);
     void ResetConnection(const char* reason);
     void OnConnectionLost(const char* reason);
     bool IsConnected() const { return connectionState_.load() == ConnectionState::Connected; }
@@ -279,6 +281,9 @@ private:
     std::chrono::steady_clock::time_point lastUsbAdbRetryTime_;
     uint32_t usbAdbRetryAttempts_ = 0;
     char serverIp_[64] = {};
+    // Last server that streamed over Wi-Fi, persisted in the app's internal storage.
+    std::string rememberedServerPath_;
+    std::string rememberedServerIp_;
     uint16_t serverVideoPort_ = 0;
     uint16_t serverTrackingPort_ = 0;
     uint16_t serverSpatialPort_ = 0;
