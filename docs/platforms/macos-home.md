@@ -165,7 +165,10 @@ authorized devices are visible, Home asks the user to pick one before configurin
 If setup fails, Home keeps the previous persisted transport and leaves the USB action available for
 retry. On startup, Home performs this automatic reverse setup only when the persisted transport is
 already `usb_adb`; the default `auto` transport only refreshes readiness until the user selects USB
-or presses `Configure USB Reverse`.
+or presses `Configure USB Reverse`. After a cable replug, headset reboot, or ADB server restart
+removes the mappings, the readiness poll restores them for the selected authorized device without
+alerts, retrying with a backoff from 2 to 30 seconds. With `usb_adb` this always happens; with
+`auto` it happens only for a device whose mappings Home already saw in the current session.
 
 Selecting USB Net sets up the USB network link for the selected or single authorized device: it
 switches the headset to its CDC-NCM USB mode over ADB, waits up to two minutes for the macOS accessory
@@ -174,7 +177,10 @@ sets the headset to `192.168.42.2/24` without a gateway, and checks that the hea
 over `usb0` and that the Mac's primary route did not change. The ping runs on the headset over ADB, so
 Home itself sends no local network traffic and needs no macOS Local Network permission. Home writes
 `streaming.transport = "usb_ncm"` only after that succeeds, and repeats the setup on startup when
-that transport is persisted. Readiness is refreshed from the IORegistry and the interface address. `Restore USB Mode` in the ADB section switches the headset back to its default USB mode.
+that transport is persisted. While it is persisted, the readiness poll also repeats the setup when
+the selected authorized headset comes back in its default USB mode after a replug or reboot,
+retrying with a backoff from 10 to 120 seconds; `Restore USB Mode` pauses this until USB Net is
+selected or configured again. Readiness is refreshed from the IORegistry and the interface address. `Restore USB Mode` in the ADB section switches the headset back to its default USB mode.
 See [Quest](quest.md#usb-network-transport) for the client side.
 
 The Settings ADB section stores an ADB mode and optional custom `adb` executable path in SwiftUI Home

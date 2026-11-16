@@ -737,6 +737,105 @@ final class HomeLauncherTests: XCTestCase {
         )
     }
 
+    func testRetryBackoffDoublesToCapAndResets() throws {
+        var backoff = HomeRetryBackoff(initialDelay: 2, maxDelay: 30)
+        let start = Date(timeIntervalSince1970: 1_000)
+        try expect(backoff.canAttempt(at: start), "Expected a fresh backoff to allow an attempt")
+
+        let delays = (0..<6).map { _ in backoff.recordFailure(at: start) }
+        try expect(delays == [2, 4, 8, 16, 30, 30], "Expected doubling delays capped at 30 s, got \(delays)")
+        try expect(!backoff.canAttempt(at: start.addingTimeInterval(29)), "Expected the capped delay to block retries")
+        try expect(backoff.canAttempt(at: start.addingTimeInterval(30)), "Expected a retry once the delay elapsed")
+
+        backoff.reset()
+        try expect(backoff.canAttempt(at: start), "Expected reset to allow an immediate attempt")
+        try expect(backoff.recordFailure(at: start) == 2, "Expected reset to restart from the initial delay")
+    }
+
+    func testUsbReverseAutoRestoreDecision() throws {
+        let quest = QuestUsbDevice(serial: "Q1", state: "device", details: "")
+        let unauthorized = QuestUsbDevice(serial: "Q2", state: "unauthorized", details: "")
+        let partialPorts: Set<Int> = [9944]
+        let allPorts = Set(QuestUsbBridge.reversePorts)
+
+        func decide(
+            transport: StreamingTransportSetting = .usbAdb,
+            selection: HomePrimaryTransport = .usbAdb,
+            armed: String? = nil,
+            selected: String? = "Q1",
+            devices: [QuestUsbDevice] = [quest, unauthorized],
+            ports: Set<Int> = partialPorts,
+            readFailed: Bool = false
+        ) -> Bool {
+            HomeUsbAutoSetup.shouldRestoreReverse(
+                persistedTransport: transport,
+                selectedTransport: selection,
+                armedSerial: armed,
+                selectedSerial: selected,
+                devices: devices,
+                reversePorts: ports,
+                reverseReadFailed: readFailed
+            )
+        }
+
+        try expect(decide(), "Expected usb_adb to restore missing ports for the selected device")
+        try expect(decide(ports: []), "Expected usb_adb to restore after an ADB server restart cleared every port")
+        try expect(!decide(ports: allPorts), "Expected no restore when every port is mapped")
+        try expect(!decide(readFailed: true), "Expected no restore when mappings could not be read")
+        try expect(!decide(selected: nil), "Expected no restore without a selected device")
+        try expect(!decide(selected: "Q2"), "Expected no restore for an unauthorized device")
+        try expect(!decide(devices: [unauthorized]), "Expected no restore once the selected device is gone")
+        try expect(!decide(selection: .wifi), "Expected no restore while WiFi is selected")
+        try expect(!decide(transport: .wifi), "Expected no restore for a persisted WiFi transport")
+        try expect(!decide(transport: .usbNcm), "Expected no restore for a persisted USB network transport")
+        try expect(!decide(transport: .auto), "Expected auto not to start USB reverse on its own")
+        try expect(!decide(transport: .auto, armed: "Q2"), "Expected auto not to restore for another device")
+        try expect(decide(transport: .auto, armed: "Q1"), "Expected auto to restore mappings it saw on this device")
+    }
+
+    func testUsbNetworkAutoRestoreDecision() throws {
+        let quest = QuestUsbDevice(serial: "Q1", state: "device", details: "")
+        let defaultMode = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "USB network is not set up.",
+            isHeadsetInDefaultUsbMode: true
+        )
+
+        func decide(
+            transport: StreamingTransportSetting = .usbNcm,
+            selection: HomePrimaryTransport = .usbNetwork,
+            status: QuestUsbNetworkStatus = defaultMode,
+            selected: String? = "Q1",
+            devices: [QuestUsbDevice] = [quest]
+        ) -> Bool {
+            HomeUsbAutoSetup.shouldRestoreUsbNetwork(
+                persistedTransport: transport,
+                selectedTransport: selection,
+                status: status,
+                selectedSerial: selected,
+                devices: devices
+            )
+        }
+
+        try expect(decide(), "Expected a replugged headset in default USB mode to be restored")
+        try expect(!decide(transport: .usbAdb), "Expected no restore unless usb_ncm is persisted")
+        try expect(!decide(selection: .usbAdb), "Expected no restore while another transport is selected")
+        try expect(!decide(selected: nil), "Expected no restore without a selected device")
+        try expect(!decide(devices: []), "Expected no restore before ADB sees the headset")
+        try expect(
+            !decide(devices: [QuestUsbDevice(serial: "Q1", state: "unauthorized", details: "")]),
+            "Expected no restore for an unauthorized headset"
+        )
+        try expect(!decide(status: .unknown), "Expected no restore when no headset is in default USB mode")
+        var accessoryBlocked = defaultMode
+        accessoryBlocked.isHeadsetInDefaultUsbMode = false
+        try expect(!decide(status: accessoryBlocked), "Expected no restore while macOS is blocking the accessory")
+        var ready = defaultMode
+        ready.isReady = true
+        try expect(!decide(status: ready), "Expected no restore when the USB network is ready")
+    }
+
     func testDeveloperModePreferencePersistence() throws {
         let suiteName = "oxrsys-home-preferences-\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
