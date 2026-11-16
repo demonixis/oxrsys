@@ -787,13 +787,13 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         usbAdbEnabled_ = false;
     }
 
-    // Started before discovery, which holds back its Wi-Fi answers until the link is advertised.
-    peerToPeerAdvertised_.store(false);
+    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
+    peerToPeerLinkReady_.store(false);
     wifiDiscoveryHoldUntilNs_.store(0);
     if (config.wifiPeerToPeer && config.streamingTransport == "wifi")
     {
         peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
-        if (peerToPeerBridge_->Start([this] { peerToPeerAdvertised_.store(true); }))
+        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
         {
             wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
         }
@@ -923,7 +923,7 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 
 bool StreamingServer::WifiDiscoveryHeld() const
 {
-    return oxrsys::peer_to_peer::WifiDiscoveryHeld(peerToPeerAdvertised_.load(), SteadyClockNowNs(),
+    return oxrsys::peer_to_peer::WifiDiscoveryHeld(peerToPeerLinkReady_.load(), SteadyClockNowNs(),
                                                    wifiDiscoveryHoldUntilNs_.load());
 }
 

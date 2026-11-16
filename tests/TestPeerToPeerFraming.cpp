@@ -74,7 +74,7 @@ TEST_CASE("Peer-to-peer framing rejects empty datagrams and unknown tags", "[pee
     CHECK(datagramSize == 0);
 }
 
-TEST_CASE("Wi-Fi discovery waits for the peer-to-peer link only until it is advertised", "[peer-to-peer]")
+TEST_CASE("Wi-Fi discovery waits for the peer-to-peer link only until it is ready", "[peer-to-peer]")
 {
     using oxrsys::peer_to_peer::WifiDiscoveryHeld;
     const int64_t holdUntilNs = 2'000'000'000;

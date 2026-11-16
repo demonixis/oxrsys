@@ -28,8 +28,8 @@ public:
     PeerToPeerBridge& operator=(const PeerToPeerBridge&) = delete;
 
     // Starts the listener and its Bonjour advertisement. False if the listener cannot be created.
-    // onAdvertised runs on the bridge queue once the Bonjour service is advertised.
-    bool Start(std::function<void()> onAdvertised);
+    // onLinkReady runs on the bridge queue each time a headset's link becomes ready.
+    bool Start(std::function<void()> onLinkReady);
     // Cancels the listener and the connection and closes the loopback sockets. Idempotent.
     void Stop();
 

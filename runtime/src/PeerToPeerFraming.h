@@ -50,14 +50,15 @@ inline bool Unframe(const uint8_t* frame, size_t frameSize, Channel& channel,
     return true;
 }
 
-// How long the server holds back its Wi-Fi discovery answers after starting, unless the link's
-// Bonjour service is advertised sooner. A headset that hears a Wi-Fi server before it can see the
-// link connects over Wi-Fi and stays there for the session.
-constexpr int64_t kWifiDiscoveryHoldNs = 2'000'000'000;
+// How long the server holds back its Wi-Fi discovery answers after starting, unless a headset's
+// link becomes ready sooner. A headset that hears a Wi-Fi server before its link is up connects
+// over Wi-Fi and stays there for the session; one still linked to a previous runtime needs a
+// moment to see the new service and reconnect.
+constexpr int64_t kWifiDiscoveryHoldNs = 3'000'000'000;
 
-inline bool WifiDiscoveryHeld(bool linkAdvertised, int64_t nowNs, int64_t holdUntilNs)
+inline bool WifiDiscoveryHeld(bool linkReady, int64_t nowNs, int64_t holdUntilNs)
 {
-    return !linkAdvertised && nowNs < holdUntilNs;
+    return !linkReady && nowNs < holdUntilNs;
 }
 
 } // namespace oxrsys::peer_to_peer

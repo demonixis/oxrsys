@@ -107,6 +107,7 @@ struct PeerToPeerBridge::State
 {
     dispatch_queue_t queue = nullptr;
     nw_listener_t listener = nullptr;
+    std::function<void()> onLinkReady;
     dispatch_source_t counterTimer = nullptr;
 
     // The relayed connection and its loopback sockets.
@@ -308,6 +309,7 @@ void HandleConnectionState(const BridgeState& state, nw_connection_t connection,
             spdlog::info("PeerToPeerBridge: connection ready on {}", interfaceName);
             RuntimeStatus::SetPeerToPeerLink("connected:" + interfaceName);
             ReceiveFromHeadset(state, connection);
+            state->onLinkReady();
             return;
         }
         case nw_connection_state_waiting:
@@ -444,13 +446,14 @@ PeerToPeerBridge::~PeerToPeerBridge()
     Stop();
 }
 
-bool PeerToPeerBridge::Start(std::function<void()> onAdvertised)
+bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
 {
     if (state_->queue != nullptr)
     {
         return true;
     }
 
+    state_->onLinkReady = std::move(onLinkReady);
     nw_parameters_t parameters = nw_parameters_create_secure_udp(
         NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_parameters_set_include_peer_to_peer(parameters, true);
@@ -500,10 +503,6 @@ bool PeerToPeerBridge::Start(std::function<void()> onAdvertised)
                 spdlog::info("PeerToPeerBridge: {} Bonjour service '{}' type {}",
                              added ? "advertising" : "stopped advertising",
                              name != nullptr ? name : "", kServiceType);
-                if (added)
-                {
-                    onAdvertised();
-                }
             });
         nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
             HandleNewConnection(state, connection);
