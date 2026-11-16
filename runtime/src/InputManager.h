@@ -161,6 +161,7 @@ private:
     XrVector2f leftThumbstick_ = {0.0f, 0.0f};
     XrVector2f rightThumbstick_ = {0.0f, 0.0f};
     uint32_t buttonState_ = 0;
+    uint32_t loggedInputSignature_ = 0;
     // From the client's packet (Protocol.h ControllerProfile): which controller its own runtime bound, and
     // the touch bits that go with it. Zero from a client that does not say.
     uint32_t controllerProfile_ = 0;
