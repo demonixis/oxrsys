@@ -60,6 +60,8 @@ constexpr int64_t kClientLivenessTimeoutNs =
         std::chrono::seconds(3)).count();
 // The control thread wakes at least this often to run the liveness check.
 constexpr long kControlReceiveTimeoutUs = 500 * 1000;
+// A USB reader waiting on a silent stream checks this often for a newer connection.
+constexpr long kUsbReadPollTimeoutUs = 250 * 1000;
 
 int64_t SteadyClockNowNs()
 {
@@ -346,7 +348,10 @@ bool SendAll(SocketHandle socket, const void* data, size_t size)
     return true;
 }
 
-bool ReadAll(SocketHandle socket, void* data, size_t size)
+// The USB reader sockets carry a receive timeout (kUsbReadPollTimeoutUs). Each time a read times
+// out, a connection waiting on the listener supersedes this one: a half-open ADB stream from a
+// headset that vanished must not keep its reader thread from accepting the next client.
+bool ReadAll(SocketHandle socket, void* data, size_t size, SocketHandle supersedingListener)
 {
     auto* bytes = static_cast<uint8_t*>(data);
     size_t receivedTotal = 0;
@@ -358,6 +363,10 @@ bool ReadAll(SocketHandle socket, void* data, size_t size)
         {
             if (oxrsys::runtime_socket::IsInterruptedOrWouldBlock())
             {
+                if (oxrsys::runtime_socket::SelectOneReadable(supersedingListener, 0, 0) > 0)
+                {
+                    return false;
+                }
                 continue;
             }
             return false;
@@ -372,9 +381,9 @@ bool ReadAll(SocketHandle socket, void* data, size_t size)
 }
 
 bool ReadTcpRecord(SocketHandle socket, oxr::protocol::TcpRecordHeader& header,
-                   std::vector<uint8_t>& payload)
+                   std::vector<uint8_t>& payload, SocketHandle supersedingListener)
 {
-    if (!ReadAll(socket, &header, sizeof(header)))
+    if (!ReadAll(socket, &header, sizeof(header), supersedingListener))
     {
         return false;
     }
@@ -391,7 +400,7 @@ bool ReadTcpRecord(SocketHandle socket, oxr::protocol::TcpRecordHeader& header,
     {
         return true;
     }
-    return ReadAll(socket, payload.data(), payload.size());
+    return ReadAll(socket, payload.data(), payload.size(), supersedingListener);
 }
 
 void ConfigureTcpSocket(SocketHandle socket)
@@ -1170,11 +1179,12 @@ void StreamingServer::TcpControlThread()
         }
 
         spdlog::info("StreamingServer: USB ADB control client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpControlListenSocket_))
             {
                 break;
             }
@@ -1280,11 +1290,12 @@ void StreamingServer::TcpTrackingThread()
         }
 
         spdlog::info("StreamingServer: USB ADB tracking client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpTrackingListenSocket_))
             {
                 break;
             }
@@ -1339,11 +1350,12 @@ void StreamingServer::TcpSpatialThread()
         }
 
         spdlog::info("StreamingServer: USB ADB spatial client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpSpatialListenSocket_))
             {
                 break;
             }
