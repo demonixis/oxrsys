@@ -808,6 +808,7 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 {
     std::lock_guard<std::mutex> stopLock(stopMutex_);
 
+    const bool wasConnected = state_.load() == State::Connected;
     InvalidateCallbackAccess();
     running_.store(false);
     state_.store(State::Stopped);
@@ -825,6 +826,10 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     RuntimeStatus::SetWaitingForClient(false);
     RuntimeStatus::SetLastRefusedClient("");
     SendUsbDisconnectBestEffort();
+    if (wasConnected)
+    {
+        SendWifiDisconnectBestEffort();
+    }
     StopUsbTcpSockets();
 
     {
@@ -1173,6 +1178,32 @@ void StreamingServer::SendUsbDisconnectBestEffort()
     if (oxrsys::runtime_socket::IsValid(tcpControlClientSocket_))
     {
         SendTcpRecord(tcpControlClientSocket_, oxr::protocol::TcpRecordType::Disconnect, nullptr, 0);
+    }
+}
+
+void StreamingServer::SendWifiDisconnectBestEffort()
+{
+    sockaddr_in clientAddr = {};
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        if (clientUsesUsbAdb_.load() || clientIp_.empty() || clientPort_ == 0 ||
+            inet_pton(AF_INET, clientIp_.c_str(), &clientAddr.sin_addr) != 1)
+        {
+            return;
+        }
+        clientAddr.sin_family = AF_INET;
+        clientAddr.sin_port = htons(clientPort_);
+    }
+
+    // The Wi-Fi client sends ClientConnect from its control socket, so a one-byte ServerDisconnect
+    // to that source lets it return to discovery at once instead of waiting for its video timeout.
+    // Three non-blocking copies cover a single lost datagram without delaying the stop.
+    const uint8_t message = static_cast<uint8_t>(oxr::protocol::MessageType::ServerDisconnect);
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        oxrsys::runtime_socket::SendTo(controlSocket_, &message, sizeof(message), kBestEffortSendFlags,
+                                       reinterpret_cast<const sockaddr*>(&clientAddr),
+                                       sizeof(clientAddr));
     }
 }
 

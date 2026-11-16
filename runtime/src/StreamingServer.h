@@ -216,6 +216,7 @@ private:
     void ReleaseIdleSleepAssertion();
     bool StartUsbTcpListeners();
     void SendUsbDisconnectBestEffort();
+    void SendWifiDisconnectBestEffort();
     void StopUsbTcpSockets();
 
     std::atomic<State> state_{State::Stopped};
