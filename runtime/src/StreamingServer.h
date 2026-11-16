@@ -185,6 +185,10 @@ private:
     void HandleClientConnect(const oxr::protocol::ClientConnect& clientConnect,
                              const sockaddr_in& clientAddr);
     void HandleUsbClientConnect(const oxr::protocol::ClientConnect& clientConnect);
+    // A repeated ClientConnect from the connected client with unchanged parameters keeps the
+    // running encoder and forces one IDR. Returns false when the normal connect must run.
+    bool KeepStreamForRepeatedConnect(const oxr::protocol::ClientConnect& clientConnect,
+                                      bool usbAdb, uint16_t clientPort);
     void HandleClientDisconnect();
     // Watchdog: if a connected client stops sending tracking (e.g. killed abruptly on the
     // WiFi/UDP path, which sends no disconnect), resume broadcasting so a new client can find us.
@@ -297,6 +301,8 @@ private:
     std::string clientIp_;
     uint16_t clientPort_ = 0;
     std::string clientName_;
+    oxr::protocol::ClientConnect connectedClientConnect_ = {}; // what the encoder was built for
+    bool repeatedConnectLogged_ = false;
     mutable std::mutex clientMutex_;
 
     // Threads

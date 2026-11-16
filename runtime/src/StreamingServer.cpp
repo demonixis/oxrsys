@@ -1767,6 +1767,10 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
             return;
         }
     }
+    if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/false, ntohs(clientAddr.sin_port)))
+    {
+        return;
+    }
 
     // A new client brings a new clock; drop the previous client's tracking history so its
     // last timestamp cannot shadow every packet of this one (see TrackingReceiver::ResetHistory).
@@ -1955,6 +1959,11 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
                         ResetKeyframeRequests();
+                        {
+                            std::lock_guard<std::mutex> clientLock(clientMutex_);
+                            connectedClientConnect_ = clientConnect;
+                            repeatedConnectLogged_ = false;
+                        }
                         frameIndex_ = 0;
                         encoderReady = true;
                         const bool usbNetworkClient =
@@ -2031,6 +2040,10 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
             }
             return;
         }
+    }
+    if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/true, oxr::protocol::CONTROL_PORT))
+    {
+        return;
     }
 
     // Same as HandleClientConnect: a new client brings a new clock. USB tracking arrives over
@@ -2217,6 +2230,11 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
                         ResetKeyframeRequests();
+                        {
+                            std::lock_guard<std::mutex> clientLock(clientMutex_);
+                            connectedClientConnect_ = clientConnect;
+                            repeatedConnectLogged_ = false;
+                        }
                         frameIndex_ = 0;
                         encoderReady = true;
                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
@@ -2261,6 +2279,67 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
             }
         }
     }
+}
+
+bool StreamingServer::KeepStreamForRepeatedConnect(
+    const oxr::protocol::ClientConnect& clientConnect, bool usbAdb, uint16_t clientPort)
+{
+    // A pending live reconfigure changes what the client must decode; let the full connect
+    // path rebuild instead.
+    if (state_.load() != State::Connected || pendingStreamConfigSequence_.load() != 0)
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(encoderMutex_);
+        if (encoder_ == nullptr || !encoder_->IsInitialized())
+        {
+            return false;
+        }
+    }
+
+    bool newSourcePort = false;
+    bool log = false;
+    std::string clientName;
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        if (clientUsesUsbAdb_.load() != usbAdb ||
+            !oxrsys::IsSameClientConnect(connectedClientConnect_, clientConnect))
+        {
+            return false;
+        }
+        // The admission check already matched the address. A new source port is a restarted
+        // client process: control replies go to its new socket.
+        newSourcePort = clientPort_ != clientPort;
+        clientPort_ = clientPort;
+        log = !repeatedConnectLogged_;
+        repeatedConnectLogged_ = true;
+        clientName = clientName_;
+    }
+
+    // A restarted client brings a new clock (see HandleClientConnect). A resend from the same
+    // socket keeps its tracking history.
+    if (newSourcePort && trackingReceiver_)
+    {
+        trackingReceiver_->ResetHistory();
+    }
+    ResetClientLiveness();
+    bool force = false;
+    {
+        std::lock_guard<std::mutex> lock(keyframeMutex_);
+        force = keyframeCoalescer_.OnRequest(SteadyClockNowNs());
+    }
+    if (force)
+    {
+        keyframeForcePending_.store(true);
+    }
+    if (log)
+    {
+        spdlog::info("StreamingServer: '{}' repeated ClientConnect with unchanged parameters; "
+                     "keeping the encoder and forcing a keyframe",
+                     clientName);
+    }
+    return true;
 }
 
 void StreamingServer::HandleClientDisconnect()

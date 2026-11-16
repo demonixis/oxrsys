@@ -3,7 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <string>
+
+#include <Protocol.h>
 
 // Pure admission decision for a WiFi ClientConnect, factored out of StreamingServer
 // so the second-client case is unit-testable without a live session.
@@ -84,6 +87,24 @@ inline bool ShouldHonorWifiDisconnect(bool clientConnected,
 {
     return clientConnected && !clientUsesUsbAdb && !connectedIp.empty() &&
            connectedIp == sourceIp;
+}
+
+// Clients resend ClientConnect until video arrives. A ClientConnect from the connected client
+// that asks for exactly what it negotiated before keeps the running encoder (the server only
+// forces an IDR); any difference in what the encoder or session was built from rebuilds it.
+inline bool IsSameClientConnect(const oxr::protocol::ClientConnect& connected,
+                                const oxr::protocol::ClientConnect& candidate)
+{
+    return connected.versionMajor == candidate.versionMajor &&
+           connected.versionMinor == candidate.versionMinor &&
+           connected.preferredCodec == candidate.preferredCodec &&
+           connected.maxBitrateMbps == candidate.maxBitrateMbps &&
+           connected.refreshRateHz == candidate.refreshRateHz &&
+           std::strncmp(connected.deviceName, candidate.deviceName,
+                        sizeof(connected.deviceName)) == 0 &&
+           connected.clientCapabilities == candidate.clientCapabilities &&
+           connected.audioSampleRateHz == candidate.audioSampleRateHz &&
+           connected.supportedCodecs == candidate.supportedCodecs;
 }
 
 } // namespace oxrsys
