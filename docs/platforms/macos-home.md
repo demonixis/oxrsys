@@ -126,7 +126,8 @@ and waiting for a headset), `last_refused_client` (address and device name of th
 refused while another was connected; cleared when that session ends), `last_disconnect_reason`
 (why the last session ended, for example `Headset stopped responding (3 s without tracking)`),
 and `last_error` (the last streaming setup failure, such as an encoder initialization failure;
-cleared by the next successful connect).
+cleared by the next successful connect), and `local_network_error` (set while discovery broadcasts
+fail in a way that indicates the app lacks macOS Local Network permission).
 
 When streaming, the runtime may also include a `streaming_stats` object. It is updated at most once
 per second from the existing encode telemetry callback and is omitted when the runtime returns to

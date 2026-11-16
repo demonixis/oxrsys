@@ -90,4 +90,7 @@ public:
     static void SetLastDisconnectReason(const std::string& reason);
     // last_error: the last streaming setup failure, such as an encoder initialization failure.
     static void SetLastError(const std::string& error);
+    // local_network_error: set while discovery sends fail in a way that indicates the macOS
+    // Local Network permission is denied for this app; empty otherwise.
+    static void SetLocalNetworkError(const std::string& error);
 };

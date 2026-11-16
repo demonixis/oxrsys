@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -895,9 +896,10 @@ void StreamingServer::BroadcastThread()
 {
     oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
 
-    // Beacon to the subnet broadcast and to loopback: macOS does not loop a
-    // 255.255.255.255 broadcast back to local listeners, so a same-machine
-    // client (e.g. the simulator) needs the explicit loopback copy.
+    // Beacon to the limited broadcast, to loopback, and to every interface's subnet broadcast.
+    // macOS does not loop a 255.255.255.255 broadcast back to local listeners, so a same-machine
+    // client (e.g. the simulator) needs the explicit loopback copy, and it sends that broadcast out
+    // of one interface only, so a headset on another interface needs the subnet-directed copy.
     auto makeTarget = [](uint32_t addr) {
         sockaddr_in sa = {};
         sa.sin_family = AF_INET;
@@ -905,22 +907,64 @@ void StreamingServer::BroadcastThread()
         sa.sin_addr.s_addr = addr;
         return sa;
     };
-    const sockaddr_in targets[] = {
-        makeTarget(INADDR_BROADCAST),
-        makeTarget(htonl(INADDR_LOOPBACK)),
-    };
+    const sockaddr_in loopbackTarget = makeTarget(htonl(INADDR_LOOPBACK));
+    std::vector<sockaddr_in> lanTargets;
+    // The interface list is read again every few beacons, so a network that comes up later
+    // is found without restarting the server.
+    constexpr uint32_t kInterfaceRefreshBeacons = 5;
+    uint32_t beaconCount = 0;
 
     while (running_.load() && state_.load() == State::Broadcasting)
     {
-        for (const sockaddr_in& target : targets)
+        if (beaconCount++ % kInterfaceRefreshBeacons == 0)
         {
-            oxrsys::runtime_socket::SendTo(broadcastSocket_,
-                                           &announce,
-                                           sizeof(announce),
-                                           0,
-                                           (const sockaddr*)&target,
-                                           sizeof(target));
+            lanTargets.assign(1, makeTarget(INADDR_BROADCAST));
+            ifaddrs* interfaces = nullptr;
+            if (getifaddrs(&interfaces) == 0)
+            {
+                for (uint32_t address :
+                     oxrsys::streaming_transport::SubnetBroadcastAddresses(interfaces))
+                {
+                    lanTargets.push_back(makeTarget(address));
+                }
+                freeifaddrs(interfaces);
+            }
         }
+
+        oxrsys::runtime_socket::SendTo(broadcastSocket_, &announce, sizeof(announce), 0,
+                                       (const sockaddr*)&loopbackTarget, sizeof(loopbackTarget));
+        bool lanSendSucceeded = false;
+        int deniedError = 0;
+        for (const sockaddr_in& target : lanTargets)
+        {
+            if (oxrsys::runtime_socket::SendTo(broadcastSocket_,
+                                               &announce,
+                                               sizeof(announce),
+                                               0,
+                                               (const sockaddr*)&target,
+                                               sizeof(target)) >= 0)
+            {
+                lanSendSucceeded = true;
+            }
+            else if (oxrsys::streaming_transport::SuggestsLocalNetworkDenied(errno))
+            {
+                deniedError = errno;
+            }
+        }
+        std::string localNetworkError;
+        if (!lanSendSucceeded && deniedError != 0)
+        {
+            localNetworkError = std::string("Discovery broadcasts to the local network fail (") +
+                                std::strerror(deniedError) +
+                                "). Allow Local Network access for this app in System Settings > "
+                                "Privacy & Security > Local Network.";
+            if (!localNetworkErrorLogged_)
+            {
+                spdlog::warn("StreamingServer: {}", localNetworkError);
+            }
+        }
+        localNetworkErrorLogged_ = !localNetworkError.empty();
+        RuntimeStatus::SetLocalNetworkError(localNetworkError);
 
         for (int i = 0; i < 10 && running_.load() && state_.load() == State::Broadcasting; i++)
         {

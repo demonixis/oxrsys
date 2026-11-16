@@ -86,6 +86,75 @@ TEST_CASE("USB network clients are recognized by the link subnet", "[streaming][
     CHECK_FALSE(IsUsbNetworkClientAddress("not-an-ip"));
 }
 
+namespace
+{
+
+struct FakeInterface
+{
+    ifaddrs entry = {};
+    sockaddr_in address = {};
+    sockaddr_in broadcast = {};
+};
+
+void MakeInterface(FakeInterface& fake, const char* name, unsigned int flags,
+                   const char* address, const char* broadcast, FakeInterface* next)
+{
+    fake.entry.ifa_name = const_cast<char*>(name);
+    fake.entry.ifa_flags = flags;
+    fake.address.sin_family = AF_INET;
+    inet_pton(AF_INET, address, &fake.address.sin_addr);
+    fake.entry.ifa_addr = reinterpret_cast<sockaddr*>(&fake.address);
+    if (broadcast != nullptr)
+    {
+        fake.broadcast.sin_family = AF_INET;
+        inet_pton(AF_INET, broadcast, &fake.broadcast.sin_addr);
+        fake.entry.ifa_broadaddr = reinterpret_cast<sockaddr*>(&fake.broadcast);
+    }
+    fake.entry.ifa_next = next != nullptr ? &next->entry : nullptr;
+}
+
+uint32_t Ipv4(const char* address)
+{
+    in_addr value = {};
+    inet_pton(AF_INET, address, &value);
+    return value.s_addr;
+}
+
+} // namespace
+
+TEST_CASE("Discovery beacons every up broadcast-capable IPv4 interface", "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::SubnetBroadcastAddresses;
+
+    FakeInterface loopback, wifi, ncm, down, pointToPoint, duplicate, limited;
+    MakeInterface(limited, "en9", IFF_UP | IFF_BROADCAST, "10.0.0.2", "255.255.255.255", nullptr);
+    MakeInterface(duplicate, "en5", IFF_UP | IFF_BROADCAST, "192.168.1.30", "192.168.1.255",
+                  &limited);
+    MakeInterface(pointToPoint, "utun3", IFF_UP | IFF_POINTOPOINT, "10.8.0.2", nullptr,
+                  &duplicate);
+    MakeInterface(down, "en7", IFF_BROADCAST, "172.16.0.5", "172.16.0.255", &pointToPoint);
+    MakeInterface(ncm, "en8", IFF_UP | IFF_BROADCAST, "192.168.42.1", "192.168.42.255", &down);
+    MakeInterface(wifi, "en0", IFF_UP | IFF_BROADCAST, "192.168.1.20", "192.168.1.255", &ncm);
+    MakeInterface(loopback, "lo0", IFF_UP | IFF_LOOPBACK, "127.0.0.1", nullptr, &wifi);
+
+    const std::vector<uint32_t> addresses = SubnetBroadcastAddresses(&loopback.entry);
+    REQUIRE(addresses.size() == 2);
+    CHECK(addresses[0] == Ipv4("192.168.1.255"));
+    CHECK(addresses[1] == Ipv4("192.168.42.255"));
+    CHECK(SubnetBroadcastAddresses(nullptr).empty());
+}
+
+TEST_CASE("Only host-unreachable and permission errors suggest Local Network denial",
+          "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::SuggestsLocalNetworkDenied;
+    CHECK(SuggestsLocalNetworkDenied(EHOSTUNREACH));
+    CHECK(SuggestsLocalNetworkDenied(EPERM));
+    CHECK_FALSE(SuggestsLocalNetworkDenied(ENETUNREACH));
+    CHECK_FALSE(SuggestsLocalNetworkDenied(ENOBUFS));
+    CHECK_FALSE(SuggestsLocalNetworkDenied(0));
+}
+
 TEST_CASE("Stream foveation snapshot keeps the preset its encoded size was built for", "[streaming][foveation]")
 {
     using namespace oxr::protocol;

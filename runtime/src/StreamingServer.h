@@ -219,6 +219,7 @@ private:
     void StopUsbTcpSockets();
 
     std::atomic<State> state_{State::Stopped};
+    bool localNetworkErrorLogged_ = false; // broadcast thread only
 
     // Server config
     uint32_t renderWidth_ = 0;

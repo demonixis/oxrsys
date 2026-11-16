@@ -222,6 +222,7 @@ TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
     CHECK(Contains(status, "\"last_refused_client\": \"\""));
     CHECK(Contains(status, "\"last_disconnect_reason\": \"\""));
     CHECK(Contains(status, "\"last_error\": \"\""));
+    CHECK(Contains(status, "\"local_network_error\": \"\""));
 
     // The server starts and waits for a headset.
     RuntimeStatus::SetIdle();
@@ -249,6 +250,12 @@ TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
     CHECK(Contains(status, "\"last_refused_client\": \"\""));
     CHECK(Contains(status,
                    "\"last_disconnect_reason\": \"Headset stopped responding (3 s without tracking)\""));
+
+    RuntimeStatus::SetLocalNetworkError("Discovery broadcasts to the local network fail");
+    CHECK(Contains(ReadFile(statusPath),
+                   "\"local_network_error\": \"Discovery broadcasts to the local network fail\""));
+    RuntimeStatus::SetLocalNetworkError("");
+    CHECK(Contains(ReadFile(statusPath), "\"local_network_error\": \"\""));
 
     // Values are JSON-escaped.
     RuntimeStatus::SetLastError("codec \"h265\" failed");

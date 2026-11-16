@@ -63,6 +63,7 @@ struct ConnectionDiagnostics
     std::string lastRefusedClient;
     std::string lastDisconnectReason;
     std::string lastError;
+    std::string localNetworkError;
 };
 
 ConnectionDiagnostics& CurrentDiagnostics()
@@ -264,6 +265,8 @@ void WriteStatusLocked(const std::string& state,
     file << "  \"last_disconnect_reason\": \"" << JsonEscape(diagnostics.lastDisconnectReason)
          << "\",\n";
     file << "  \"last_error\": \"" << JsonEscape(diagnostics.lastError) << "\",\n";
+    file << "  \"local_network_error\": \"" << JsonEscape(diagnostics.localNetworkError)
+         << "\",\n";
     file << "  \"updated_at_unix_ms\": " << UnixTimeMilliseconds();
     if (state == "streaming" && HasStreamingStats())
     {
@@ -400,5 +403,16 @@ void RuntimeStatus::SetLastError(const std::string& error)
         return;
     }
     CurrentDiagnostics().lastError = error;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetLocalNetworkError(const std::string& error)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().localNetworkError == error)
+    {
+        return;
+    }
+    CurrentDiagnostics().localNetworkError = error;
     WriteCurrentStatusLocked();
 }
