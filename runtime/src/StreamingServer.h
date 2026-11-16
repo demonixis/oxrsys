@@ -34,6 +34,7 @@
 
 class VideoEncoder;
 class TrackingReceiver;
+class PeerToPeerBridge;
 
 /**
  * Streaming server that broadcasts its presence and streams VR content
@@ -375,6 +376,8 @@ private:
     // Sub-components
     std::shared_ptr<VideoEncoder> encoder_;
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
+    // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
+    std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;
     GraphicsContext graphicsContext_ = {};
 
     // Frame sending state

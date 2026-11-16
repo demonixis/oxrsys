@@ -51,6 +51,10 @@ struct ConfigValues
     std::string encoderHelperMode = "auto";
     std::string encoderHelperPath; // empty = sibling of the runtime dylib
     std::string streamingTransport = "auto"; // "auto", "wifi", "usb_adb", "usb_ncm"
+    // wifi_peer_to_peer: with transport "wifi", also advertise a Bonjour _oxrsys-p2p._udp service
+    // that accepts a direct Wi-Fi peer-to-peer (AWDL) link and relays it to the Wi-Fi server over
+    // loopback (see PeerToPeerBridge.h).
+    bool wifiPeerToPeer = false;
     std::string foveatedEncodingPreset = "off"; // "off", "light", "medium", "medium_plus", "high"
     std::string clientFoveationPreset = "auto"; // "auto", "off", "light", "medium", "high"
     bool clientUpscaling = false;    // Enable Quest shader upscaling

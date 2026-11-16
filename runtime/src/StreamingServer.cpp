@@ -2,6 +2,7 @@
 
 #include "StreamingServer.h"
 #include "Config.h"
+#include "PeerToPeerBridge.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
 #include "RuntimeStatus.h"
@@ -797,6 +798,16 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     videoSendThread_ = std::thread(&StreamingServer::VideoSendThread, this);
     encodeThread_ = std::thread(&StreamingServer::EncodeThread, this);
 
+    if (config.wifiPeerToPeer && config.streamingTransport == "wifi")
+    {
+        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
+        if (!peerToPeerBridge_->Start())
+        {
+            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
+            peerToPeerBridge_.reset();
+        }
+    }
+
     std::string ip = GetLocalIpAddress();
     spdlog::info("StreamingServer: Started transport={} wifi={} usb_adb={} on {} ({}x{} @ {}Hz)",
                   config.streamingTransport, wifiEnabled_, usbAdbEnabled_,
@@ -873,6 +884,11 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     JoinWorkerThread(tcpVideoThread_, "USB video");
     JoinWorkerThread(tcpTrackingThread_, "USB tracking");
     JoinWorkerThread(tcpSpatialThread_, "USB spatial");
+    if (peerToPeerBridge_ != nullptr)
+    {
+        peerToPeerBridge_->Stop();
+        peerToPeerBridge_.reset();
+    }
     oxrsys::runtime_socket::Close(videoSocket_);
     frameQueue_.Clear();
     ClearVideoSendQueue();

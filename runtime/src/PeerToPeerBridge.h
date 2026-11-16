@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MPL-2.0
+
+#pragma once
+
+#include <memory>
+
+// Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi".
+//
+// A Network.framework UDP listener that includes peer-to-peer interfaces advertises the Bonjour
+// service _oxrsys-p2p._udp under the Mac's computer name. One headset connection is relayed at a
+// time; a new connection replaces the previous one. Each datagram on the link carries a channel tag
+// (PeerToPeerFraming.h), and the bridge relays it over loopback so the unchanged StreamingServer
+// sees an ordinary Wi-Fi client at 127.0.0.1:
+//   - control: from a socket bound to 127.0.0.1:0 to 127.0.0.1:9946; every reply the server sends
+//     to that socket goes back to the headset tagged control
+//   - tracking: from a socket bound to 127.0.0.1:0 to 127.0.0.1:9945
+//   - video: everything the server sends to 127.0.0.1:9944 goes to the headset tagged video
+// Sends to the headset are dropped while the connection is not ready or too many sends are in
+// flight; the server's own send path is never blocked.
+class PeerToPeerBridge
+{
+public:
+    PeerToPeerBridge();
+    ~PeerToPeerBridge();
+
+    PeerToPeerBridge(const PeerToPeerBridge&) = delete;
+    PeerToPeerBridge& operator=(const PeerToPeerBridge&) = delete;
+
+    // Starts the listener and its Bonjour advertisement. False if the listener cannot be created.
+    bool Start();
+    // Cancels the listener and the connection and closes the loopback sockets. Idempotent.
+    void Stop();
+
+    struct State;
+
+private:
+    std::shared_ptr<State> state_;
+};

@@ -515,6 +515,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
                 values.streamingTransport = value;
             }
         }
+        else if (key == "wifi_peer_to_peer")
+        {
+            values.wifiPeerToPeer = ParseBool(value);
+        }
         else if (key == "foveated_encoding_preset")
         {
             value = ParseString(value);
