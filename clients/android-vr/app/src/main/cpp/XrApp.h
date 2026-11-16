@@ -395,6 +395,9 @@ private:
     std::chrono::steady_clock::time_point lastLatencyReportTime_;
     std::chrono::steady_clock::time_point lastKeyframeRequestTime_;
     uint32_t lastObservedDroppedFrames_ = 0;
+    // Video packet arrival, tracked apart from decoded frames to tell a lossy link from a lost one.
+    uint32_t lastObservedPacketsReceived_ = 0;
+    int64_t lastPacketProgressNs_ = 0;
 
     struct LatencySamples
     {

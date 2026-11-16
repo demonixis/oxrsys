@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "XrApp.h"
+#include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
 #include <android/hardware_buffer.h>
@@ -413,6 +414,11 @@ static int64_t SteadyClockNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int64_t SteadyClockNs(std::chrono::steady_clock::time_point time)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
 }
 
 static bool SendAll(int socket, const void* data, size_t size)
@@ -2206,6 +2212,8 @@ void XrApp::StartNetworking()
     lastLatencyReportTime_ = {};
     lastKeyframeRequestTime_ = {};
     lastObservedDroppedFrames_ = 0;
+    lastObservedPacketsReceived_ = 0;
+    lastPacketProgressNs_ = 0;
     latencySamples_ = {};
     lastFrameReceiveTimeNs_ = 0;
     lastFrameSubmitTimeNs_ = 0;
@@ -2342,6 +2350,8 @@ void XrApp::ResetConnection(const char* reason)
     lastLatencyReportTime_ = {};
     lastKeyframeRequestTime_ = {};
     lastObservedDroppedFrames_ = 0;
+    lastObservedPacketsReceived_ = 0;
+    lastPacketProgressNs_ = 0;
     {
         std::lock_guard<std::mutex> pendingLock(pendingStreamConfigMutex_);
         pendingStreamConfigUpdate_ = {};
@@ -3778,13 +3788,47 @@ void XrApp::RunFrame()
     }
 
     if (connectionState_.load() == ConnectionState::Connected &&
-        !hasVideoTexture_ &&
-        connectionTime_ != std::chrono::steady_clock::time_point{})
+        connectionTime_ != std::chrono::steady_clock::time_point{} &&
+        networkReceiver_)
     {
-        auto noInitialVideoFor = std::chrono::steady_clock::now() - connectionTime_;
-        if (std::chrono::duration_cast<std::chrono::seconds>(noInitialVideoFor).count() >= 5)
+        const int64_t nowNs = SteadyClockNowNs();
+        const uint32_t packets = networkReceiver_->GetPacketsReceived();
+        if (packets != lastObservedPacketsReceived_)
         {
+            lastObservedPacketsReceived_ = packets;
+            lastPacketProgressNs_ = nowNs;
+        }
+
+        quest_link::VideoActivity activity;
+        activity.connectedNs = SteadyClockNs(connectionTime_);
+        activity.lastPacketNs = lastPacketProgressNs_;
+        activity.lastDecodedNs = hasVideoTexture_ ? SteadyClockNs(lastVideoFrameTime_) : 0;
+        switch (quest_link::EvaluateVideoHealth(activity, nowNs))
+        {
+        case quest_link::VideoHealth::NoInitialVideo:
             OnConnectionLost("no initial video frames for 5 seconds");
+            break;
+        case quest_link::VideoHealth::StreamLost:
+            // Stream lost (app closed, Mac disconnected, etc.)
+            hasVideoTexture_ = false;
+            hasCurrentRenderPose_ = false;
+            presentedVideoFrame_ = {};
+            OnConnectionLost("no video packets for 2 seconds");
+            break;
+        case quest_link::VideoHealth::Stalled:
+            // Packets still arrive but nothing decodes: the link is lossy, not gone.
+            if (std::chrono::steady_clock::now() - lastKeyframeRequestTime_ >=
+                kKeyframeRequestCooldown)
+            {
+                const int64_t sinceNs =
+                    nowNs - (activity.lastDecodedNs != 0 ? activity.lastDecodedNs
+                                                         : activity.connectedNs);
+                RequestKeyframe(protocol::KEYFRAME_REASON_DECODE_STALL,
+                                static_cast<uint32_t>(sinceNs / 1000000));
+            }
+            break;
+        case quest_link::VideoHealth::Healthy:
+            break;
         }
     }
 
@@ -4045,16 +4089,6 @@ void XrApp::RunFrame()
             RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS, losses);
             lastObservedDroppedFrames_ = droppedFrames;
         }
-
-        auto sinceVideo = now - lastVideoFrameTime_;
-        if (IsConnected() && hasVideoTexture_ &&
-            sinceVideo >= std::chrono::milliseconds(200) &&
-            now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
-        {
-            RequestKeyframe(protocol::KEYFRAME_REASON_DECODE_STALL,
-                            static_cast<uint32_t>(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(sinceVideo).count()));
-        }
     }
 
     SendLatencyReport();
@@ -4261,42 +4295,27 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
             }
 
         }
-        else if (hasVideoTexture_)
+        else if (hasVideoTexture_ && presentedVideoFrame_.valid)
         {
-            // Check if the stream has been lost (no new frames for 2 seconds)
-            auto elapsed = std::chrono::steady_clock::now() - lastVideoFrameTime_;
-            if (std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() >= 2)
+            // No new frame: keep showing the last one. RunFrame() decides when the stream is lost.
+            hasVideo = true;
+            reusingPresentedFrame = true;
+            presentedVideoFrame_.consecutiveReuses++;
+            staleFrameReusesSinceLastReport_++;
+
+            const bool canUseReprojectedPose =
+                clientReprojectionMode_ != protocol::ClientReprojectionMode::Off &&
+                presentedVideoFrame_.hasRenderPose;
+            if (canUseReprojectedPose)
             {
-                // Stream lost (Godot closed, Mac disconnected, etc.)
-                hasVideoTexture_ = false;
-                hasCurrentRenderPose_ = false;
-                presentedVideoFrame_ = {};
-                OnConnectionLost("no video frames for 2 seconds");
+                currentRenderPose_ = presentedVideoFrame_.renderPose;
+                hasCurrentRenderPose_ = true;
+                reprojectedFramesSinceLastReport_++;
             }
             else
             {
-                if (presentedVideoFrame_.valid)
-                {
-                    hasVideo = true;
-                    reusingPresentedFrame = true;
-                    presentedVideoFrame_.consecutiveReuses++;
-                    staleFrameReusesSinceLastReport_++;
-
-                    const bool canUseReprojectedPose =
-                        clientReprojectionMode_ != protocol::ClientReprojectionMode::Off &&
-                        presentedVideoFrame_.hasRenderPose;
-                    if (canUseReprojectedPose)
-                    {
-                        currentRenderPose_ = presentedVideoFrame_.renderPose;
-                        hasCurrentRenderPose_ = true;
-                        reprojectedFramesSinceLastReport_++;
-                    }
-                    else
-                    {
-                        currentRenderPose_ = {};
-                        hasCurrentRenderPose_ = false;
-                    }
-                }
+                currentRenderPose_ = {};
+                hasCurrentRenderPose_ = false;
             }
         }
     }
