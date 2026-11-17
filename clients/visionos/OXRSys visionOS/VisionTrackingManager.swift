@@ -254,6 +254,7 @@ final class VisionTrackingManager: @unchecked Sendable {
                 return
             }
             print("[VisionTracking] Started")
+            await AccessoryControllerTracking.shared.restart()
         } catch {
             print("[VisionTracking] Failed to start: \(error)")
         }

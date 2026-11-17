@@ -41,6 +41,23 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(ClientConnect().maxBitrateMbps, OXRProtocol.clientMaxBitrateUseServerConfig)
     }
 
+    func testHapticsCommandDecodesFromTheServerDatagram() {
+        var command = HapticsCommand()
+        command.hand = 1
+        command.amplitude = 0.75
+        command.durationMs = 40
+        command.frequency = 160
+        let decoded = withUnsafeBytes(of: command) { HapticsCommand.decode($0) }
+        XCTAssertEqual(decoded?.hand, 1)
+        XCTAssertEqual(decoded?.amplitude, 0.75)
+        XCTAssertEqual(decoded?.durationMs, 40)
+        XCTAssertEqual(decoded?.frequency, 160)
+
+        // Other control messages and short datagrams are not haptics.
+        XCTAssertNil([MessageType.serverDisconnect.rawValue].withUnsafeBytes { HapticsCommand.decode($0) })
+        XCTAssertNil([ControlType.haptics.rawValue, 0, 0].withUnsafeBytes { HapticsCommand.decode($0) })
+    }
+
     func testDirectDiscoveryHostValidation() {
         XCTAssertEqual(DiscoveryClient.normalizedDirectHost(" 192.168.1.20 "), "192.168.1.20")
         XCTAssertEqual(DiscoveryClient.normalizedDirectHost("studio-mac.local"), "studio-mac.local")

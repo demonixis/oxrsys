@@ -566,6 +566,13 @@ public struct HapticsCommand: Sendable {
     public var frequency: Float = 0
 
     public init() {}
+
+    /// The command in a datagram from the server, or nil for any other message.
+    public static func decode(_ bytes: UnsafeRawBufferPointer) -> HapticsCommand? {
+        guard bytes.count >= MemoryLayout<HapticsCommand>.size,
+              bytes[0] == ControlType.haptics.rawValue else { return nil }
+        return bytes.loadUnaligned(as: HapticsCommand.self)
+    }
 }
 
 public struct StreamConfigUpdate: Sendable {

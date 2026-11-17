@@ -752,6 +752,8 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 self?.handleConnectionLost(reason: "The server ended the session")
             }
+        }, onHaptics: { command in
+            AccessoryControllerTracking.shared.vibrate(command)
         })
         let clientConnect = DiscoveryClient.makeClientConnect(
             deviceName: "OXRSys visionOS",

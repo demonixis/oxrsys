@@ -3,14 +3,15 @@
 // ControlChannel.swift — Control traffic with the server on UDP 9946.
 // Sends ClientConnect, latency reports, keyframe requests, packet NACKs and the ServerDisconnect
 // goodbye from one socket, so the server's replies to the ClientConnect source port reach it.
-// Of the server's messages ServerDisconnect, StreamIdle and ConnectResult are handled; haptics and
-// stream reconfiguration are not implemented.
+// Of the server's messages ServerDisconnect, StreamIdle, ConnectResult and haptics are handled;
+// stream reconfiguration is not implemented.
 
 import Foundation
 import os
 
 public final class ControlChannel: @unchecked Sendable {
     public typealias OnServerDisconnect = @Sendable () -> Void
+    public typealias OnHaptics = @Sendable (HapticsCommand) -> Void
 
     private struct State {
         var socket: Int32 = -1
@@ -23,10 +24,11 @@ public final class ControlChannel: @unchecked Sendable {
     public init() {}
 
     /// Opens the control socket. `onServerDisconnect` runs on a background thread when the server
-    /// at `serverIP` sends ServerDisconnect.
+    /// at `serverIP` sends ServerDisconnect, and `onHaptics` for each haptics command it sends.
     public func connect(serverIP: String,
                         port: UInt16 = OXRProtocol.controlPort,
-                        onServerDisconnect: OnServerDisconnect? = nil) {
+                        onServerDisconnect: OnServerDisconnect? = nil,
+                        onHaptics: OnHaptics? = nil) {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return }
 
@@ -64,7 +66,8 @@ public final class ControlChannel: @unchecked Sendable {
         }
 
         let thread = Thread { [self] in
-            receiveLoop(fd: fd, serverAddress: serverAddr.sin_addr.s_addr, onServerDisconnect: onServerDisconnect)
+            receiveLoop(fd: fd, serverAddress: serverAddr.sin_addr.s_addr,
+                        onServerDisconnect: onServerDisconnect, onHaptics: onHaptics)
             close(fd)
         }
         thread.qualityOfService = .userInitiated
@@ -121,7 +124,8 @@ public final class ControlChannel: @unchecked Sendable {
         }
     }
 
-    private func receiveLoop(fd: Int32, serverAddress: in_addr_t, onServerDisconnect: OnServerDisconnect?) {
+    private func receiveLoop(fd: Int32, serverAddress: in_addr_t, onServerDisconnect: OnServerDisconnect?,
+                             onHaptics: OnHaptics?) {
         var buffer = [UInt8](repeating: 0, count: 256)
         while state.withLock({ $0.socket == fd }) {
             var sender = sockaddr_in()
@@ -138,6 +142,10 @@ public final class ControlChannel: @unchecked Sendable {
                 state.socket == fd && message.withUnsafeBytes { state.replies.apply($0, nowNs: nowNs) }
             }
             if isReply {
+                continue
+            }
+            if let haptics = message.withUnsafeBytes({ HapticsCommand.decode($0) }) {
+                onHaptics?(haptics)
                 continue
             }
             if buffer[0] == MessageType.serverDisconnect.rawValue {

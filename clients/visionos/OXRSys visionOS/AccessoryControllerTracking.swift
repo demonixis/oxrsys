@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import ARKit
+import CoreHaptics
 import GameController
+import OXRSysStreaming
 
 /// Spatial controllers (PlayStation VR2 Sense): ARKit accessory tracking for where each one is,
 /// GameController for its input, joined by hand.
 ///
-/// Runs its own ARKitSession for the app's lifetime, as OpenVRLink does, so stream reconnects and
-/// immersive-space changes never restart it. It is rebuilt only when a controller connects or
-/// disconnects; head and hand tracking run in VisionTrackingManager's session.
+/// Runs its own ARKitSession, as OpenVRLink does. It is rebuilt when a controller connects or
+/// disconnects, and whenever VisionTrackingManager starts a new head-tracking session: poses from
+/// a session started before the current immersive space opened are relative to an older origin,
+/// which put the controllers meters away from the head after a stream reconnect.
 final class AccessoryControllerTracking: @unchecked Sendable {
     static let shared = AccessoryControllerTracking()
 
@@ -25,6 +28,8 @@ final class AccessoryControllerTracking: @unchecked Sendable {
     private var anchors: [AccessoryAnchor?] = [nil, nil]
     private var controllers: [GCController?] = [nil, nil]
     private var updates: Task<Void, Never>?
+    // One haptics engine per hand, made on its first pulse and dropped when the system stops it.
+    private var engines: [CHHapticEngine?] = [nil, nil]
     private var started = false
 
     private init() {}
@@ -39,6 +44,47 @@ final class AccessoryControllerTracking: @unchecked Sendable {
             }
         }
         trackConnectedControllers()
+    }
+
+    /// Runs accessory tracking again so its poses share the origin of a head-tracking session that
+    /// has just started.
+    @MainActor
+    func restart() {
+        guard started else { return }
+        trackConnectedControllers()
+    }
+
+    /// Plays a server haptics command on that hand's controller. Core Haptics has sharpness where
+    /// OpenXR has a frequency: 0 at 50 Hz and below, 1 at 300 Hz and above, as OpenVRLink maps it.
+    /// A zero duration is OpenXR's shortest pulse.
+    func vibrate(_ command: HapticsCommand) {
+        let hand = Int(command.hand)
+        guard hand < 2, command.amplitude > 0 else { return }
+        lock.withLock {
+            if engines[hand] == nil, let engine = controllers[hand]?.haptics?.createEngine(withLocality: .default) {
+                engine.stoppedHandler = { [weak self] _ in self?.forgetEngine(hand) }
+                engine.resetHandler = { [weak self] in self?.forgetEngine(hand) }
+                guard (try? engine.start()) != nil else { return }
+                engines[hand] = engine
+            }
+            guard let engine = engines[hand] else { return }
+            let sharpness = max(0, min(1, (command.frequency - 50) / 250))
+            let seconds = command.durationMs > 0 ? TimeInterval(command.durationMs) / 1000 : 0.02
+            let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+                CHHapticEventParameter(parameterID: .hapticIntensity, value: min(1, command.amplitude)),
+                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+            ], relativeTime: 0, duration: seconds)
+            guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
+                  let player = try? engine.makePlayer(with: pattern),
+                  (try? player.start(atTime: CHHapticTimeImmediate)) != nil else {
+                engines[hand] = nil
+                return
+            }
+        }
+    }
+
+    private func forgetEngine(_ hand: Int) {
+        lock.withLock { engines[hand] = nil }
     }
 
     /// The provider, the newest anchor and the GameController for one hand, or nil when no
@@ -82,7 +128,8 @@ final class AccessoryControllerTracking: @unchecked Sendable {
             lock.withLock {
                 self.provider = accessories.isEmpty ? nil : provider
                 self.controllers = controllers
-                anchors = [nil, nil]
+                self.anchors = [nil, nil]
+                self.engines = [nil, nil]
             }
             print("[ControllerTracking] Tracking \(accessories.count) controllers: \(accessories.map(\.name))")
             guard !accessories.isEmpty else {
@@ -98,7 +145,7 @@ final class AccessoryControllerTracking: @unchecked Sendable {
             for await update in provider.anchorUpdates {
                 guard let hand = Self.hand(of: update.anchor.accessory) else { continue }
                 lock.withLock {
-                    anchors[hand] = update.event == .removed ? nil : update.anchor
+                    self.anchors[hand] = update.event == .removed ? nil : update.anchor
                 }
             }
         }
