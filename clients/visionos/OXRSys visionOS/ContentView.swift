@@ -102,7 +102,11 @@ struct ContentView: View {
         Toggle("Keep window in immersive", isOn: $appModel.keepControlWindowVisibleInImmersive)
             .disabled(appModel.connectionState == .streaming)
 
-        Toggle("Full immersion (no room-scale walking)", isOn: $appModel.useFullImmersion)
+        Picker("Immersion", selection: $appModel.immersionMode) {
+            Text("Mixed").tag(AppModel.ImmersionMode.mixed)
+            Text("Full").tag(AppModel.ImmersionMode.full)
+        }
+        .pickerStyle(.segmented)
 
         DisclosureGroup("Developer") {
             VStack(alignment: .leading, spacing: 10) {

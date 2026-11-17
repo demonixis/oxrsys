@@ -63,11 +63,11 @@ struct Vision_PlayerApp: App {
         }
         // .mixed by default: the renderer draws the video opaque, so it still looks fully
         // immersive, but mixed immersion lets you walk the whole room (no safe-bubble
-        // breakthrough that .full forces). Toggling useFullImmersion transitions live.
+        // breakthrough that .full forces). Changing the mode transitions live.
         .immersionStyle(
             selection: Binding<any ImmersionStyle>(
-                get: { appModel.useFullImmersion ? .full : .mixed },
-                set: { appModel.useFullImmersion = $0 is FullImmersionStyle }
+                get: { appModel.immersionMode == .full ? .full : .mixed },
+                set: { appModel.immersionMode = $0 is FullImmersionStyle ? .full : .mixed }
             ),
             in: .mixed, .full)
         .upperLimbVisibility(appModel.showHandsInImmersive ? .visible : .hidden)

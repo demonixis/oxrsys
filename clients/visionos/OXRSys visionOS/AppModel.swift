@@ -231,16 +231,35 @@ final class AppModel {
     /// exiting the immersive view (Digital Crown) lands on the menu instead of auto re-entering,
     /// and the menu can offer an explicit "Enter" button while still connected.
     var wantsImmersiveSpace = false
-    var autoEnterImmersiveOnConnect = true
-    var showHandsInImmersive = true
+    // The menu's settings are kept between launches.
+    var autoEnterImmersiveOnConnect = AppModel.storedBool("visionOSAutoEnterImmersive", default: true) {
+        didSet { UserDefaults.standard.set(autoEnterImmersiveOnConnect, forKey: "visionOSAutoEnterImmersive") }
+    }
+    var showHandsInImmersive = AppModel.storedBool("visionOSShowHands", default: true) {
+        didSet { UserDefaults.standard.set(showHandsInImmersive, forKey: "visionOSShowHands") }
+    }
     /// The open window keeps the app in the foreground when the user leaves the immersive view,
-    /// so the stream pauses and resumes instead of disconnecting, and keeps the controller opt-in.
-    var keepControlWindowVisibleInImmersive = true
-    /// Immersion style for the streamed view. `false` (default) uses `.mixed`, which composites
-    /// the opaque video over passthrough — visionOS imposes no room-scale walking limit in mixed
-    /// immersion, so you can walk your whole space. `true` uses `.full`, which looks the same but
-    /// is treated as a seated experience and breaks through to passthrough when you move around.
-    var useFullImmersion = false
+    /// so the stream pauses and resumes instead of disconnecting.
+    var keepControlWindowVisibleInImmersive = AppModel.storedBool("visionOSKeepWindowInImmersive", default: true) {
+        didSet { UserDefaults.standard.set(keepControlWindowVisibleInImmersive, forKey: "visionOSKeepWindowInImmersive") }
+    }
+
+    /// Immersion style for the streamed view.
+    enum ImmersionMode: String, CaseIterable {
+        /// Opaque video over passthrough; visionOS imposes no room-scale walking limit.
+        case mixed
+        /// Seated: breaks through to passthrough when you move around.
+        case full
+    }
+    var immersionMode = ImmersionMode(
+        rawValue: UserDefaults.standard.string(forKey: "visionOSImmersionMode") ?? ""
+    ) ?? .mixed {
+        didSet { UserDefaults.standard.set(immersionMode.rawValue, forKey: "visionOSImmersionMode") }
+    }
+
+    private static func storedBool(_ key: String, default value: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? value
+    }
     var shouldRestoreControlWindowOnImmersiveClose = false
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
@@ -283,8 +302,9 @@ final class AppModel {
     /// Emulate VR controllers from hand tracking (pinch/curl gestures) and, when an Xbox-style
     /// gamepad is connected, from hand pose + gamepad buttons — so controller-only PCVR games are
     /// playable without physical spatial controllers. Off by default.
-    var emulateControllers = false {
+    var emulateControllers = AppModel.storedBool("visionOSEmulateControllers", default: false) {
         didSet {
+            UserDefaults.standard.set(emulateControllers, forKey: "visionOSEmulateControllers")
             trackingManager.setGestureEmulationEnabled(emulateControllers)
             trackingManager.setControllerCompatibilityEnabled(emulateControllers)
         }
@@ -351,6 +371,9 @@ final class AppModel {
     private var pendingWiFiConnect: Task<Void, Never>?
 
     init() {
+        // didSet does not run for the stored initial value.
+        trackingManager.setGestureEmulationEnabled(emulateControllers)
+        trackingManager.setControllerCompatibilityEnabled(emulateControllers)
         trackingManager.onTrackingUpdate = { [weak self] snapshot in
             guard let self else { return }
 
