@@ -33,19 +33,16 @@ struct Vision_PlayerApp: App {
 
     init() {
         // Keep controller input arriving while the window is not the focused scene, as when the
-        // user looks at the immersive stream. The window's opt-in below is still required.
+        // user looks at the immersive stream.
         GCController.shouldMonitorBackgroundEvents = true
+        // Controller tracking runs for the app's lifetime, independent of streams.
+        AccessoryControllerTracking.shared.start()
     }
 
     var body: some SwiftUI.Scene {
         WindowGroup(id: appModel.controlWindowID) {
             ContentView()
                 .environment(appModel)
-                // Without this opt-in visionOS turns controller buttons into pinch gestures,
-                // and GameController reads every button and axis at rest. Delivering the events
-                // to the window as well (receivesEventsInView) left the first session after
-                // launch without any controller input on device.
-                .handlesGameControllerEvents(matching: .gamepad)
         }
         // The window shrinks to its status line while immersed.
         .windowResizability(.contentSize)

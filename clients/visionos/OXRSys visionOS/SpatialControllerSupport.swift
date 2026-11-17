@@ -27,10 +27,10 @@ enum SpatialControllerSupport {
         var thumbstick: SIMD2<Float> = .zero
     }
 
-    /// PSVR2 Sense element names, read from the controller's `GCInput` state. Both Sense
-    /// controllers publish the SAME unprefixed names — the hand is the device, not the element — so
-    /// the mapping is keyed on the hand rather than on "Left …"/"Right …" strings. A name the
-    /// hardware does not publish is indistinguishable from an unpressed button (`nil` → released).
+    /// PSVR2 Sense element names. Both Sense controllers publish the SAME unprefixed names — the hand
+    /// is the device, not the element — so the mapping is keyed on the hand rather than on
+    /// "Left …"/"Right …" strings. A name the hardware does not publish is indistinguishable from an
+    /// unpressed button (`nil` → released).
     private enum Sense {
         static let buttonA = "Button A"
         static let buttonB = "Button B"
@@ -42,10 +42,9 @@ enum SpatialControllerSupport {
 
     /// The controller's current input mapped to `target` for the given hand.
     ///
-    /// Read from the live `GCController.input` state, as Apple recommends for the Sense. Neither the
-    /// physical input profile nor the `nextInputState()` queue held up on device: after the
-    /// tracking session restarted, the queue returned one state and then nothing while buttons
-    /// were pressed.
+    /// Read both the live input snapshot (`input.capture()`) and the physical input profile, as
+    /// OpenVRLink does; on the Sense they do not always agree, so each control is taken from
+    /// whichever reports it.
     /// Per-hand because Touch splits its face buttons across the pair: the Sense names both face
     /// buttons A/B on either controller, while Touch calls the left pair X/Y and the right pair A/B.
     /// The packet ORs the two hands together, and the Touch interaction profile only binds `menu` on
@@ -55,36 +54,30 @@ enum SpatialControllerSupport {
                       target: Target = .metaTouch) -> Input {
         claimFromSystemGestures(controller)
         logElementNamesOnce(controller)
-        let state = controller.input
-        let buttons = state.buttons
-        let axes = state.axes
-        let dpads = state.dpads
+        let live = controller.input.capture()
+        let profile = controller.physicalInputProfile
 
-        func pressed(_ name: String) -> Bool { buttons[name]?.pressedInput.isPressed ?? false }
-        func value(_ name: String) -> Float { buttons[name]?.pressedInput.value ?? 0 }
-        func axis(_ name: String) -> Float { axes[name]?.absoluteInput?.value ?? 0 }
-
-        // The Sense publishes its stick three ways at once (a dpad, two axes, and four direction
-        // buttons), and not every one carries the live value: the dpad can read a flat zero while
-        // the stick is deflected. Take the first source that is actually deflected.
-        func thumbstick() -> SIMD2<Float> {
-            func deflected(_ v: SIMD2<Float>) -> Bool { simd_length_squared(v) > 0.02 * 0.02 }
-            for name in [Sense.thumbstick, isLeftHand ? "Left Thumbstick" : "Right Thumbstick"] {
-                if let dpad = dpads[name] {
-                    let v = SIMD2(dpad.xAxis.value, dpad.yAxis.value)
-                    if deflected(v) { return v }
-                }
-            }
-            let axisValue = SIMD2(axis("Thumbstick X Axis"), axis("Thumbstick Y Axis"))
-            if deflected(axisValue) { return axisValue }
-            return SIMD2(value("Thumbstick Right") - value("Thumbstick Left"),
-                         value("Thumbstick Up") - value("Thumbstick Down"))
+        func pressed(_ name: String) -> Bool {
+            (live.buttons[name]?.pressedInput.isPressed ?? false) || (profile.buttons[name]?.isPressed ?? false)
         }
+        /// The one of two readings that is further from rest.
+        func stronger(_ a: Float, _ b: Float) -> Float { abs(a) >= abs(b) ? a : b }
+
+        let liveTrigger = live.buttons[Sense.trigger]?.pressedInput.value ?? 0
+        let profileTrigger = profile.buttons[Sense.trigger]?.value ?? 0
+        let liveStick = SIMD2(live.dpads[Sense.thumbstick]?.xAxis.value ?? 0,
+                              live.dpads[Sense.thumbstick]?.yAxis.value ?? 0)
+        // The profile has the stick as a pad on some systems and as four direction buttons on others.
+        func profileButton(_ name: String) -> Float { profile.buttons[name]?.value ?? 0 }
+        let pad = profile.dpads[Sense.thumbstick]
+        let profileStick = SIMD2(
+            pad?.xAxis.value ?? (profileButton("Thumbstick Right") - profileButton("Thumbstick Left")),
+            pad?.yAxis.value ?? (profileButton("Thumbstick Up") - profileButton("Thumbstick Down")))
 
         var input = Input()
-        input.trigger = value(Sense.trigger)
-        input.grip = max(value(Sense.grip), pressed(Sense.grip) ? 1 : 0)
-        input.thumbstick = thumbstick()
+        input.trigger = stronger(liveTrigger, profileTrigger)
+        input.grip = pressed(Sense.grip) ? 1 : 0
+        input.thumbstick = SIMD2(stronger(liveStick.x, profileStick.x), stronger(liveStick.y, profileStick.y))
 
         switch target {
         case .metaTouch:
