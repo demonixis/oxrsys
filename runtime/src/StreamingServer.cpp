@@ -2524,8 +2524,10 @@ void StreamingServer::HoldIdleSleepAssertion()
         return;
     }
     IOPMAssertionID assertionId = kIOPMNullAssertionID;
+    // Display sleep too, not only system sleep: a sleeping display locks the Mac, which takes
+    // focus from the streamed app and blanks Mac Virtual Display during a long session.
     const IOReturn result = IOPMAssertionCreateWithName(
-        kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+        kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
         CFSTR("OXRSys streaming to headset"), &assertionId);
     if (result != kIOReturnSuccess)
     {
