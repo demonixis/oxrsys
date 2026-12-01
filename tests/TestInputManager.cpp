@@ -1033,3 +1033,97 @@ TEST_CASE("TrackingReceiver — a new client's clock is not ordered behind the l
         CHECK(latest.timestampNs == nextClient.timestampNs);
     }
 }
+
+TEST_CASE("InputManager — tracked hand orientation follows OpenXR XR_EXT_hand_tracking axes", "[input][hand]")
+{
+    InputManager im;
+    TrackingReceiver receiver;
+    im.SetTrackingReceiver(&receiver);
+
+    auto setJoint = [](float (&joints)[oxr::protocol::HAND_JOINT_COUNT][4], uint32_t idx,
+                       float x, float y, float z, float r = 0.01f) {
+        joints[idx][0] = x;
+        joints[idx][1] = y;
+        joints[idx][2] = z;
+        joints[idx][3] = r;
+    };
+
+    SECTION("Flat palm-down left and right hands produce identity orientation (-Z distal, +Y dorsal)")
+    {
+        oxr::protocol::TrackingPacket packet = {};
+        packet.timestampNs = 1'000'000'000;
+        packet.headOrientation[3] = 1.0f;
+        packet.trackingFlags = oxr::protocol::TRACKING_FLAG_LEFT_HAND_ACTIVE |
+                               oxr::protocol::TRACKING_FLAG_RIGHT_HAND_ACTIVE;
+
+        // Left hand flat palm down, fingers along -Z: index on +X, little on -X.
+        setJoint(packet.leftHandJoints, XR_HAND_JOINT_PALM_EXT, -0.2f, 1.2f, -0.4f, 0.025f);
+        setJoint(packet.leftHandJoints, XR_HAND_JOINT_WRIST_EXT, -0.2f, 1.2f, -0.32f, 0.02f);
+        setJoint(packet.leftHandJoints, XR_HAND_JOINT_INDEX_PROXIMAL_EXT, -0.17f, 1.2f, -0.45f, 0.01f);
+        setJoint(packet.leftHandJoints, XR_HAND_JOINT_LITTLE_PROXIMAL_EXT, -0.23f, 1.2f, -0.45f, 0.01f);
+
+        // Right hand flat palm down, fingers along -Z: index on -X, little on +X.
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_PALM_EXT, 0.2f, 1.2f, -0.4f, 0.025f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_WRIST_EXT, 0.2f, 1.2f, -0.32f, 0.02f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_INDEX_PROXIMAL_EXT, 0.17f, 1.2f, -0.45f, 0.01f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_LITTLE_PROXIMAL_EXT, 0.23f, 1.2f, -0.45f, 0.01f);
+
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        im.Update(0.0f);
+
+        for (InputManager::Hand hand : {InputManager::Hand::Left, InputManager::Hand::Right})
+        {
+            XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
+            im.GetHandJointLocations(hand, joints, XR_HAND_JOINT_COUNT_EXT);
+            const auto& q = joints[XR_HAND_JOINT_PALM_EXT].pose.orientation;
+            const glm::quat rot(q.w, q.x, q.y, q.z);
+            const glm::vec3 distal = rot * glm::vec3(0.0f, 0.0f, -1.0f);
+            const glm::vec3 dorsal = rot * glm::vec3(0.0f, 1.0f, 0.0f);
+            const glm::vec3 right = rot * glm::vec3(1.0f, 0.0f, 0.0f);
+            CHECK_THAT(distal.x, WithinAbs(0.0f, 1e-4f));
+            CHECK_THAT(distal.y, WithinAbs(0.0f, 1e-4f));
+            CHECK_THAT(distal.z, WithinAbs(-1.0f, 1e-4f));
+            CHECK_THAT(dorsal.x, WithinAbs(0.0f, 1e-4f));
+            CHECK_THAT(dorsal.y, WithinAbs(1.0f, 1e-4f));
+            CHECK_THAT(dorsal.z, WithinAbs(0.0f, 1e-4f));
+            CHECK_THAT(right.x, WithinAbs(1.0f, 1e-4f));
+            CHECK_THAT(right.y, WithinAbs(0.0f, 1e-4f));
+            CHECK_THAT(right.z, WithinAbs(0.0f, 1e-4f));
+        }
+    }
+
+    SECTION("Vertical right hand pointing forward has -Z along fingers and -Y out palm (-X)")
+    {
+        oxr::protocol::TrackingPacket packet = {};
+        packet.timestampNs = 2'000'000'000;
+        packet.headOrientation[3] = 1.0f;
+        packet.trackingFlags = oxr::protocol::TRACKING_FLAG_RIGHT_HAND_ACTIVE;
+
+        // Right hand held like a handshake (palm facing left/-X, back of hand facing right/+X,
+        // thumb/index up/+Y, little finger down/-Y, fingers pointing forward/-Z).
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_PALM_EXT, 0.2f, 1.2f, -0.4f, 0.025f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_WRIST_EXT, 0.2f, 1.2f, -0.32f, 0.02f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_INDEX_PROXIMAL_EXT, 0.2f, 1.23f, -0.45f, 0.01f);
+        setJoint(packet.rightHandJoints, XR_HAND_JOINT_LITTLE_PROXIMAL_EXT, 0.2f, 1.17f, -0.45f, 0.01f);
+
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        im.Update(0.0f);
+
+        XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
+        im.GetHandJointLocations(InputManager::Hand::Right, joints, XR_HAND_JOINT_COUNT_EXT);
+        const auto& q = joints[XR_HAND_JOINT_PALM_EXT].pose.orientation;
+        const glm::quat rot(q.w, q.x, q.y, q.z);
+        const glm::vec3 distal = rot * glm::vec3(0.0f, 0.0f, -1.0f);
+        const glm::vec3 dorsal = rot * glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 palmar = rot * glm::vec3(0.0f, -1.0f, 0.0f);
+        CHECK_THAT(distal.x, WithinAbs(0.0f, 1e-4f));
+        CHECK_THAT(distal.y, WithinAbs(0.0f, 1e-4f));
+        CHECK_THAT(distal.z, WithinAbs(-1.0f, 1e-4f));
+        CHECK_THAT(dorsal.x, WithinAbs(1.0f, 1e-4f));
+        CHECK_THAT(dorsal.y, WithinAbs(0.0f, 1e-4f));
+        CHECK_THAT(dorsal.z, WithinAbs(0.0f, 1e-4f));
+        CHECK_THAT(palmar.x, WithinAbs(-1.0f, 1e-4f));
+        CHECK_THAT(palmar.y, WithinAbs(0.0f, 1e-4f));
+        CHECK_THAT(palmar.z, WithinAbs(0.0f, 1e-4f));
+    }
+}

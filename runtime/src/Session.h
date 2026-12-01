@@ -120,6 +120,7 @@ private:
     };
 
     void TransitionState(XrSessionState newState);
+    void EmitLocalReferenceSpaceChangeIfNeeded(XrTime changeTime);
     void AdvanceSessionStateAfterFrameSubmission();
     void DelayFrameTransitionForTest() const;
     bool IsFrameLoopRunningState() const;
@@ -154,6 +155,8 @@ private:
     std::mutex stageBoundsMutex_;
     XrExtent2Df stageBounds_ = {};
     bool stageBoundsAvailable_ = false;
+    std::mutex localReferenceEventMutex_;
+    uint64_t lastLocalReferenceGeneration_ = 0;
 
     std::unique_ptr<InputManager> inputManager_;
     std::unique_ptr<StreamingServer> streamingServer_;

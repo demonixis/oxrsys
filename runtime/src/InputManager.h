@@ -59,6 +59,7 @@ public:
 
     // Re-anchor the LOCAL reference to the current head pose (recenter).
     void RecenterLocalReference();
+    uint64_t GetLocalReferenceGeneration() const { return localReferenceGeneration_; }
 
     // Controller poses (world space)
     XrPosef GetControllerPose(Hand hand) const;
@@ -142,6 +143,7 @@ private:
     // (and on recenter). Position is the HMD position at capture; orientation is
     // the yaw-only (gravity-aligned) component of the head orientation at capture.
     bool localReferenceCaptured_ = false;
+    uint64_t localReferenceGeneration_ = 0;
     glm::vec3 localReferencePosition_ = {0.0f, 0.0f, 0.0f};
     glm::quat localReferenceYaw_ = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
 

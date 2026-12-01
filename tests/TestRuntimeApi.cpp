@@ -582,10 +582,12 @@ uint32_t CountStageChanges(const RuntimeSessionContext& context)
         {
             const auto* change = reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
             CHECK(change->session == context.session);
-            CHECK(change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE);
             CHECK(change->changeTime > 0);
             CHECK(change->poseValid == XR_FALSE);
-            ++count;
+            if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE)
+            {
+                ++count;
+            }
         }
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
@@ -3347,6 +3349,85 @@ TEST_CASE("Instance creation accepts higher patch versions within supported Open
     CHECK(tryVersion(XR_MAKE_VERSION(1, 2, 0)) == XR_ERROR_API_VERSION_UNSUPPORTED);
     CHECK(tryVersion(XR_MAKE_VERSION(2, 0, 0)) == XR_ERROR_API_VERSION_UNSUPPORTED);
     CHECK(tryVersion(0) == XR_ERROR_API_VERSION_UNSUPPORTED);
+}
+
+TEST_CASE("Capturing the initial LOCAL reference origin emits reference space change pending",
+          "[runtime][spaces][loopback]")
+{
+    RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+
+    XrReferenceSpaceCreateInfo viewInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    viewInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    viewInfo.poseInReferenceSpace.orientation.w = 1.0f;
+    XrSpace viewSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &viewInfo, &viewSpace));
+
+    // Drain initial session state events before tracking connects.
+    XrEventDataBuffer event = {XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(context.instance, &event) == XR_SUCCESS)
+    {
+        CHECK(event.type != XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING);
+        event = {XR_TYPE_EVENT_DATA_BUFFER};
+    }
+
+    // Pump one frame before a client connects so the app observes pre-connect LOCAL pose.
+    const XrTime preConnectTime = PumpTrackingFrame(context.session);
+    XrSpaceLocation headLoc = {XR_TYPE_SPACE_LOCATION};
+    XR_CHECK(xrLocateSpace(viewSpace, context.localSpace, preConnectTime, &headLoc));
+    CHECK_THAT(headLoc.pose.position.y, WithinAbs(1.6f, 1e-3f));
+
+    LoopbackTrackingPeer peer(false);
+    oxr::protocol::TrackingPacket packet = {};
+    packet.headPosition[0] = 0.25f;
+    packet.headPosition[1] = 1.20f;
+    packet.headPosition[2] = -0.50f;
+    packet.headOrientation[3] = 1.0f;
+
+    bool sawLocalChange = false;
+    bool sawLocalFloorChange = false;
+    XrTime localChangeTime = 0;
+    XrTime sampleTime = preConnectTime;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline && !sawLocalChange)
+    {
+        peer.SendTracking(packet, sizeof(packet));
+        sampleTime = PumpTrackingFrame(context.session);
+        event = {XR_TYPE_EVENT_DATA_BUFFER};
+        while (xrPollEvent(context.instance, &event) == XR_SUCCESS)
+        {
+            if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING)
+            {
+                const auto* change =
+                    reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                CHECK(change->session == context.session);
+                CHECK(change->changeTime > 0);
+                CHECK(change->poseValid == XR_FALSE);
+                CHECK_THAT(change->poseInPreviousSpace.orientation.w, WithinAbs(1.0f, 1e-5f));
+                if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
+                {
+                    sawLocalChange = true;
+                    localChangeTime = change->changeTime;
+                }
+                else if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR)
+                {
+                    sawLocalFloorChange = true;
+                }
+            }
+            event = {XR_TYPE_EVENT_DATA_BUFFER};
+        }
+    }
+
+    REQUIRE(sawLocalChange);
+    CHECK(sawLocalFloorChange);
+    CHECK(localChangeTime <= sampleTime);
+
+    // After LOCAL capture, the head is anchored at the LOCAL origin (0, 0, 0).
+    XR_CHECK(xrLocateSpace(viewSpace, context.localSpace, sampleTime, &headLoc));
+    CHECK_THAT(headLoc.pose.position.x, WithinAbs(0.0f, 1e-3f));
+    CHECK_THAT(headLoc.pose.position.y, WithinAbs(0.0f, 1e-3f));
+    CHECK_THAT(headLoc.pose.position.z, WithinAbs(0.0f, 1e-3f));
+
+    XR_CHECK(xrDestroySpace(viewSpace));
 }
 
 TEST_CASE("Frame API supports pipelined waits and discarded begin semantics", "[runtime][frame]")

@@ -621,6 +621,7 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     GetStageBounds(&bounds);
 
     auto displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now - startTime_).count();
+    EmitLocalReferenceSpaceChangeIfNeeded(static_cast<XrTime>(displayTime));
 
     frameState->type = XR_TYPE_FRAME_STATE;
     frameState->predictedDisplayTime = static_cast<XrTime>(displayTime);
@@ -1390,6 +1391,36 @@ XrResult Session::GetStageBounds(XrExtent2Df* bounds)
         stageBoundsAvailable_ = available;
     }
     return available ? XR_SUCCESS : XR_SPACE_BOUNDS_UNAVAILABLE;
+}
+
+void Session::EmitLocalReferenceSpaceChangeIfNeeded(XrTime changeTime)
+{
+    std::lock_guard<std::mutex> lock(localReferenceEventMutex_);
+    const uint64_t generation = inputManager_->GetLocalReferenceGeneration();
+    if (generation == lastLocalReferenceGeneration_)
+    {
+        return;
+    }
+    lastLocalReferenceGeneration_ = generation;
+
+    const XrTime effectiveChangeTime = std::max<XrTime>(1, changeTime);
+    auto pushChange = [&](XrReferenceSpaceType spaceType) {
+        XrEventDataBuffer event = {};
+        auto* change = reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+        change->type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
+        change->session = reinterpret_cast<XrSession>(handle_);
+        change->referenceSpaceType = spaceType;
+        change->changeTime = effectiveChangeTime;
+        change->poseValid = XR_FALSE;
+        change->poseInPreviousSpace.orientation.w = 1.0f;
+        instance_->PushEvent(event);
+    };
+
+    pushChange(XR_REFERENCE_SPACE_TYPE_LOCAL);
+    if (instance_->SupportsLocalFloor())
+    {
+        pushChange(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+    }
 }
 
 XrResult Session::CreateReferenceSpace(const XrReferenceSpaceCreateInfo* createInfo, XrSpace* space)
