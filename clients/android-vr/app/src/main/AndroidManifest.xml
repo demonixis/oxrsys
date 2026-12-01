@@ -47,7 +47,7 @@
 
         <meta-data
             android:name="com.oculus.supportedDevices"
-            android:value="all" />
+            android:value="quest2|questpro|quest3|quest3s" />
 
         <activity
             android:name="com.oculus.NativeActivity"
@@ -59,6 +59,7 @@
             android:exported="true">
             <!-- Tell NativeActivity which .so to load -->
             <meta-data android:name="android.app.lib_name" android:value="oxrsys_android" />
+            <meta-data android:name="com.oculus.vr.focusaware" android:value="true" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
