@@ -101,7 +101,7 @@ FetchContent_MakeAvailable(Catch2)
 FetchContent_Declare(
     OpenXR
     GIT_REPOSITORY https://github.com/KhronosGroup/OpenXR-SDK.git
-    GIT_TAG release-1.1.57
+    GIT_TAG release-1.1.65
     GIT_SHALLOW ON
 )
 FetchContent_MakeAvailable(OpenXR)
