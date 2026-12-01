@@ -20,6 +20,14 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   `Failed to bind control socket on port 9946` and never streamed. Subnautica through OpenComposite
   hit this when OpenComposite restarted its session to register controls. The runtime's sockets and
   the encoder helper's control socket and stderr pipe are now close-on-exec from creation.
+- Fixed `xrCreateInstance` rejecting OpenXR 1.0/1.1 applications whose patch version exceeded the
+  runtime's SDK headers, and updated the bundled OpenXR SDK and loader to `release-1.1.65`.
+- Fixed `xrLocateHandJointsEXT` returning joints in `STAGE` instead of transforming them into the
+  requested `baseSpace`, and aligned synthesized hand joint orientations with the OpenXR
+  `XR_EXT_hand_tracking` coordinate convention (`+Z` proximal, `+Y` dorsal).
+- Fixed `LOCAL` (and `LOCAL_FLOOR`) reference-space recentering not emitting
+  `XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING` when the initial headset tracking pose arrives
+  or resets on disconnect.
 
 ## 1.3.0 - TBD
 
