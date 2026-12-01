@@ -265,3 +265,10 @@ XrSpaceLocation Space::LocateWorldPose(const XrPosef& pose) const
     LocateRelativePose(thisPose, basePose, &location);
     return location;
 }
+
+bool Space::TryGetWorldPose(XrPosef& pose) const
+{
+    const LocatedWorldPose located = GetWorldPose(this, session_->GetInputManager());
+    pose = located.pose;
+    return located.active;
+}

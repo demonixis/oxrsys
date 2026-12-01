@@ -2,8 +2,11 @@
 
 #include "HandTracker.h"
 #include "Session.h"
+#include "Space.h"
 #include "Runtime.h"
 #include "InputManager.h"
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace
 {
@@ -67,12 +70,18 @@ HandTracker::~HandTracker()
     Runtime::Get().RemoveHandle(handle_);
 }
 
-XrResult HandTracker::LocateHandJoints(XrSpace /*baseSpace*/, XrTime /*time*/,
+XrResult HandTracker::LocateHandJoints(XrSpace baseSpace, XrTime /*time*/,
                                         XrHandJointLocationsEXT* locations)
 {
     if (locations == nullptr)
     {
         return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    auto* base = Runtime::Get().FromHandle<Space>(reinterpret_cast<uint64_t>(baseSpace));
+    if (base == nullptr || base->GetSession() != session_)
+    {
+        return XR_ERROR_HANDLE_INVALID;
     }
 
     XrHandJointVelocitiesEXT* velocities = FindJointVelocities(locations);
@@ -100,8 +109,40 @@ XrResult HandTracker::LocateHandJoints(XrSpace /*baseSpace*/, XrTime /*time*/,
         return XR_SUCCESS;
     }
 
+    XrPosef basePose = {};
+    if (!base->TryGetWorldPose(basePose))
+    {
+        locations->isActive = XR_TRUE;
+        ClearJointLocations(locations);
+        ClearJointVelocities(velocities);
+        return XR_SUCCESS;
+    }
+
     locations->isActive = XR_TRUE;
     inputManager.GetHandJointLocations(hand, locations->jointLocations, locations->jointCount);
+
+    const glm::quat baseRotInv = glm::inverse(glm::quat(
+        basePose.orientation.w, basePose.orientation.x, basePose.orientation.y, basePose.orientation.z));
+    const glm::vec3 basePos(basePose.position.x, basePose.position.y, basePose.position.z);
+
+    for (uint32_t i = 0; i < locations->jointCount; ++i)
+    {
+        auto& joint = locations->jointLocations[i];
+        if ((joint.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0)
+        {
+            const glm::vec3 worldPos(joint.pose.position.x, joint.pose.position.y, joint.pose.position.z);
+            const glm::vec3 relPos = baseRotInv * (worldPos - basePos);
+            joint.pose.position = {relPos.x, relPos.y, relPos.z};
+        }
+        if ((joint.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0)
+        {
+            const glm::quat worldRot(joint.pose.orientation.w, joint.pose.orientation.x,
+                                     joint.pose.orientation.y, joint.pose.orientation.z);
+            const glm::quat relRot = glm::normalize(baseRotInv * worldRot);
+            joint.pose.orientation = {relRot.x, relRot.y, relRot.z, relRot.w};
+        }
+    }
+
     ClearJointVelocities(velocities);
 
     return XR_SUCCESS;

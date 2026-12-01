@@ -3181,7 +3181,172 @@ TEST_CASE("Hand tracking validates joint buffer sizes and clears inactive flags"
     locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
     CHECK(locateHandJoints(handTracker, &locateInfo, &locations) == XR_ERROR_VALIDATION_FAILURE);
 
+    locations.next = nullptr;
+    locateInfo.baseSpace = XR_NULL_HANDLE;
+    CHECK(locateHandJoints(handTracker, &locateInfo, &locations) == XR_ERROR_HANDLE_INVALID);
+
     XR_CHECK(destroyHandTracker(handTracker));
+}
+
+TEST_CASE("Hand tracking transforms located joints into baseSpace", "[runtime][hand][loopback]")
+{
+    RuntimeSessionContext context({
+        XR_KHR_METAL_ENABLE_EXTENSION_NAME,
+        XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+    });
+
+    auto createHandTracker = reinterpret_cast<PFN_xrCreateHandTrackerEXT>(
+        GetProc(context.instance, "xrCreateHandTrackerEXT"));
+    auto destroyHandTracker = reinterpret_cast<PFN_xrDestroyHandTrackerEXT>(
+        GetProc(context.instance, "xrDestroyHandTrackerEXT"));
+    auto locateHandJoints = reinterpret_cast<PFN_xrLocateHandJointsEXT>(
+        GetProc(context.instance, "xrLocateHandJointsEXT"));
+
+    XrReferenceSpaceCreateInfo spaceInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    XrSpace stageSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &stageSpace));
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR;
+    XrSpace localFloorSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &localFloorSpace));
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    XrSpace viewSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &viewSpace));
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+    spaceInfo.poseInReferenceSpace.position = {0.5f, 0.0f, 0.0f};
+    XrSpace offsetLocalSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &offsetLocalSpace));
+
+    XrHandTrackerCreateInfoEXT createInfo = {XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+    createInfo.hand = XR_HAND_LEFT_EXT;
+    createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+    XrHandTrackerEXT handTracker = XR_NULL_HANDLE;
+    XR_CHECK(createHandTracker(context.session, &createInfo, &handTracker));
+
+    LoopbackTrackingPeer peer(false);
+    oxr::protocol::TrackingPacket packet = {};
+    // Head at (1, 1.6, -2) with +90 deg yaw around +Y anchors LOCAL there.
+    packet.headPosition[0] = 1.0f;
+    packet.headPosition[1] = 1.6f;
+    packet.headPosition[2] = -2.0f;
+    packet.headOrientation[1] = 0.70710678f;
+    packet.headOrientation[3] = 0.70710678f;
+    packet.trackingFlags = oxr::protocol::TRACKING_FLAG_LEFT_HAND_ACTIVE;
+    for (uint32_t i = 0; i < oxr::protocol::HAND_JOINT_COUNT; ++i)
+    {
+        packet.leftHandJoints[i][0] = 1.0f;
+        packet.leftHandJoints[i][1] = 1.4f;
+        packet.leftHandJoints[i][2] = -2.5f;
+        packet.leftHandJoints[i][3] = 0.015f;
+    }
+    packet.leftHandJoints[XR_HAND_JOINT_WRIST_EXT][1] = 1.35f;
+    packet.leftHandJoints[XR_HAND_JOINT_WRIST_EXT][2] = -2.4f;
+    packet.leftHandJoints[XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT][1] = 1.45f;
+    packet.leftHandJoints[XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT][2] = -2.6f;
+    packet.leftHandJoints[XR_HAND_JOINT_LITTLE_PROXIMAL_EXT][0] = 0.95f;
+    packet.leftHandJoints[XR_HAND_JOINT_LITTLE_PROXIMAL_EXT][1] = 1.45f;
+    packet.leftHandJoints[XR_HAND_JOINT_LITTLE_PROXIMAL_EXT][2] = -2.6f;
+
+    std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> joints = {};
+    XrHandJointLocationsEXT locations = {XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+    locations.jointCount = static_cast<uint32_t>(joints.size());
+    locations.jointLocations = joints.data();
+
+    XrTime sampleTime = 1;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool received = false;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        peer.SendTracking(packet, sizeof(packet));
+        sampleTime = PumpTrackingFrame(context.session);
+        XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        locateInfo.baseSpace = stageSpace;
+        locateInfo.time = sampleTime;
+        XR_CHECK(locateHandJoints(handTracker, &locateInfo, &locations));
+        if (locations.isActive == XR_TRUE)
+        {
+            received = true;
+            break;
+        }
+    }
+    REQUIRE(received);
+
+    // STAGE matches raw world coordinates.
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.x, WithinAbs(1.0f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.y, WithinAbs(1.4f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.z, WithinAbs(-2.5f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].radius, WithinAbs(0.015f, 1e-5f));
+
+    // LOCAL is anchored at head (1, 1.6, -2) with +90 deg yaw: inv(R) * (0, -0.2, -0.5) = (0.5, -0.2, 0).
+    XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+    locateInfo.time = sampleTime;
+    locateInfo.baseSpace = context.localSpace;
+    XR_CHECK(locateHandJoints(handTracker, &locateInfo, &locations));
+    REQUIRE(locations.isActive == XR_TRUE);
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.x, WithinAbs(0.5f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.y, WithinAbs(-0.2f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.z, WithinAbs(0.0f, 1e-4f));
+
+    // LOCAL_FLOOR shares LOCAL's x/z + yaw at floor height y=0.
+    locateInfo.baseSpace = localFloorSpace;
+    XR_CHECK(locateHandJoints(handTracker, &locateInfo, &locations));
+    REQUIRE(locations.isActive == XR_TRUE);
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.x, WithinAbs(0.5f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.y, WithinAbs(1.4f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.z, WithinAbs(0.0f, 1e-4f));
+
+    // Offset LOCAL space shifts by poseInReferenceSpace (+0.5 on LOCAL +X).
+    locateInfo.baseSpace = offsetLocalSpace;
+    XR_CHECK(locateHandJoints(handTracker, &locateInfo, &locations));
+    REQUIRE(locations.isActive == XR_TRUE);
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.x, WithinAbs(0.0f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.y, WithinAbs(-0.2f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.z, WithinAbs(0.0f, 1e-4f));
+
+    // VIEW space matches the head pose.
+    locateInfo.baseSpace = viewSpace;
+    XR_CHECK(locateHandJoints(handTracker, &locateInfo, &locations));
+    REQUIRE(locations.isActive == XR_TRUE);
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.x, WithinAbs(0.5f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.y, WithinAbs(-0.2f, 1e-4f));
+    CHECK_THAT(joints[XR_HAND_JOINT_PALM_EXT].pose.position.z, WithinAbs(0.0f, 1e-4f));
+
+    XR_CHECK(destroyHandTracker(handTracker));
+    XR_CHECK(xrDestroySpace(offsetLocalSpace));
+    XR_CHECK(xrDestroySpace(viewSpace));
+    XR_CHECK(xrDestroySpace(localFloorSpace));
+    XR_CHECK(xrDestroySpace(stageSpace));
+}
+
+TEST_CASE("Instance creation accepts higher patch versions within supported OpenXR major.minor",
+          "[runtime][loader][validation]")
+{
+    const auto tryVersion = [](XrVersion version) {
+        XrInstanceCreateInfo createInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
+        std::strncpy(createInfo.applicationInfo.applicationName, "oxrsys_api_version_test",
+                     XR_MAX_APPLICATION_NAME_SIZE);
+        createInfo.applicationInfo.apiVersion = version;
+        XrInstance instance = XR_NULL_HANDLE;
+        const XrResult result = xrCreateInstance(&createInfo, &instance);
+        if (result == XR_SUCCESS && instance != XR_NULL_HANDLE)
+        {
+            XR_CHECK(xrDestroyInstance(instance));
+        }
+        return result;
+    };
+
+    CHECK(tryVersion(XR_MAKE_VERSION(1, 0, 0)) == XR_SUCCESS);
+    CHECK(tryVersion(XR_MAKE_VERSION(1, 0, 999)) == XR_SUCCESS);
+    CHECK(tryVersion(XR_MAKE_VERSION(1, 1, 0)) == XR_SUCCESS);
+    CHECK(tryVersion(XR_MAKE_VERSION(1, 1, 999)) == XR_SUCCESS);
+    CHECK(tryVersion(XR_MAKE_VERSION(1, 2, 0)) == XR_ERROR_API_VERSION_UNSUPPORTED);
+    CHECK(tryVersion(XR_MAKE_VERSION(2, 0, 0)) == XR_ERROR_API_VERSION_UNSUPPORTED);
+    CHECK(tryVersion(0) == XR_ERROR_API_VERSION_UNSUPPORTED);
 }
 
 TEST_CASE("Frame API supports pipelined waits and discarded begin semantics", "[runtime][frame]")
