@@ -100,13 +100,14 @@ enum AVPUSBEthernetLink {
     }
 
     nonisolated static func interfaceName(fromRoute output: String) -> String? {
-        output.split(whereSeparator: \.isNewline).compactMap { line in
+        for line in output.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: ":", maxSplits: 1)
             guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "interface" else {
-                return nil
+                continue
             }
             return parts[1].trimmingCharacters(in: .whitespaces)
-        }.first
+        }
+        return nil
     }
 
     nonisolated static func hardwarePortName(for interfaceName: String, in output: String) -> String? {
