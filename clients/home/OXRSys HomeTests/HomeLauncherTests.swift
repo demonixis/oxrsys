@@ -67,22 +67,92 @@ final class HomeLauncherTests: XCTestCase {
         try expect(merged.first?.source == .manual, "Expected merged app to stay manual")
     }
 
-    func testTerminalScriptQuoting() throws {
+    func testLaunchArgumentsPersistenceWithLegacyStore() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeURL = root.appendingPathComponent("launcher_apps.json")
+        try Data("""
+        {
+          "manualApps": [{
+            "name": "Game",
+            "bundlePath": "/Applications/Game.app",
+            "executablePath": "/Applications/Game.app/Contents/MacOS/Game",
+            "kind": "custom",
+            "source": "manual",
+            "lastSeen": "2026-01-01T00:00:00Z"
+          }],
+          "hiddenAutomaticAppPaths": ["/Applications/Hidden.app"]
+        }
+        """.utf8).write(to: storeURL)
+
+        var store = LauncherAppPersistence.load(from: storeURL.path)
+        let game = try XCTUnwrap(store.manualApps.first)
+        XCTAssertNil(store.launchArgumentsByAppID)
+        let hiddenPaths = store.hiddenAutomaticAppPaths
+        let arguments = #"--vr --profile "My Profile""#
+        store.setLaunchArguments(arguments, for: game.id)
+        let otherAppID = "/Applications/Other.app"
+        store.setLaunchArguments("--other", for: otherAppID)
+        try LauncherAppPersistence.save(store, to: storeURL.path)
+
+        store = LauncherAppPersistence.load(from: storeURL.path)
+        XCTAssertEqual(store.manualApps, [game])
+        XCTAssertEqual(store.hiddenAutomaticAppPaths, hiddenPaths)
+        XCTAssertEqual(store.launchArgumentsByAppID?[game.id], arguments)
+        store.setLaunchArguments(nil, for: game.id)
+        try LauncherAppPersistence.save(store, to: storeURL.path)
+        XCTAssertEqual(LauncherAppPersistence.load(from: storeURL.path).launchArgumentsByAppID, [otherAppID: "--other"])
+    }
+
+    func testLaunchArgumentParsing() throws {
+        XCTAssertEqual(try LauncherArguments.parse("  \t\n"), [])
+        XCTAssertEqual(
+            try LauncherArguments.parse(#"--vr --profile="My Profile" '一 二' a\ b "" "say \"hi\"" "a\b" 'c\d' $HOME *"#),
+            ["--vr", "--profile=My Profile", "一 二", "a b", "", "say \"hi\"", #"a\b"#, #"c\d"#, "$HOME", "*"]
+        )
+        for invalid in ["--profile 'My Profile", "--profile \"My Profile", "--profile tail\\", "--profile a\0b"] {
+            XCTAssertThrowsError(try LauncherArguments.parse(invalid))
+        }
+    }
+
+    func testTerminalScriptPassesLiteralArguments() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundleURL = root.appendingPathComponent("Quoted App.app", isDirectory: true)
+        try makeAppBundle(at: bundleURL, bundleIdentifier: "test.quoted", bundleName: "Quoted App", executableName: "it'works")
+        let executableURL = bundleURL.appendingPathComponent("Contents/MacOS/it'works")
+        try makeExecutableScript(at: executableURL, contents: #"""
+        #!/bin/zsh
+        printf '%s\0' "$XR_RUNTIME_JSON" "$@"
+        """#)
         let app = LauncherApp(
             name: "Quoted App",
             bundleIdentifier: nil,
-            bundlePath: "/Applications/Quoted App.app",
-            executablePath: "/Applications/Quoted App.app/Contents/MacOS/it'works",
+            bundlePath: bundleURL.path,
+            executablePath: executableURL.path,
             kind: .custom,
             source: .manual,
             lastSeen: Date()
         )
-        let script = TerminalLaunchScriptBuilder.script(
-            app: app,
-            runtimeManifestPath: "/tmp/Runtime's/oxrsys-runtime.json"
-        )
-        try expect(script.contains("export XR_RUNTIME_JSON='/tmp/Runtime'\\''s/oxrsys-runtime.json'"), "Expected quoted runtime path")
-        try expect(script.contains("exec '/Applications/Quoted App.app/Contents/MacOS/it'\\''works'"), "Expected quoted executable path")
+        let runtimeManifestPath = "/tmp/Runtime's/oxrsys-runtime.json"
+        let arguments = try LauncherArguments.parse(#"""
+        --vr --profile "My Profile" "it's literal" '$(printf wrong)' ; * ""
+        """#)
+        let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: runtimeManifestPath, arguments: arguments)
+        let scriptURL = root.appendingPathComponent("launch.command")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [scriptURL.path]
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(data, Data("\(runtimeManifestPath)\0--vr\0--profile\0My Profile\0it's literal\0$(printf wrong)\0;\0*\0\0".utf8))
     }
 
     func testQuestUsbDeviceParsing() throws {

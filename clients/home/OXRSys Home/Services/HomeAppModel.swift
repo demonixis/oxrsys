@@ -1226,20 +1226,35 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     func removeLauncherApp(_ app: LauncherApp) {
         stopApp(app)
         let appPath = normalizedPath(app.bundlePath)
+        var store = launcherStore
 
         if app.source == .manual {
-            launcherStore.manualApps.removeAll { normalizedPath($0.bundlePath) == appPath }
-        } else if !launcherStore.hiddenAutomaticAppPaths.map(normalizedPath).contains(appPath) {
-            launcherStore.hiddenAutomaticAppPaths.append(app.bundlePath)
+            store.manualApps.removeAll { normalizedPath($0.bundlePath) == appPath }
+        } else if !store.hiddenAutomaticAppPaths.map(normalizedPath).contains(appPath) {
+            store.hiddenAutomaticAppPaths.append(app.bundlePath)
         }
+        store.setLaunchArguments(nil, for: appPath)
 
         do {
-            try LauncherAppPersistence.save(launcherStore, to: HomePaths.launcherAppsPath)
+            try LauncherAppPersistence.save(store, to: HomePaths.launcherAppsPath)
             reloadLauncherApps()
             statusMessage = "Removed \(app.name) from the launcher."
         } catch {
             errorMessage = "Failed to update launcher apps: \(error.localizedDescription)"
         }
+    }
+
+    func launchArguments(for app: LauncherApp) -> String {
+        launcherStore.launchArgumentsByAppID?[app.id] ?? ""
+    }
+
+    func saveLaunchArguments(_ text: String, for app: LauncherApp) throws {
+        let arguments = try LauncherArguments.parse(text)
+        var store = launcherStore
+        store.setLaunchArguments(arguments.isEmpty ? nil : text, for: app.id)
+        try LauncherAppPersistence.save(store, to: HomePaths.launcherAppsPath)
+        launcherStore = store
+        statusMessage = "Saved launch arguments for \(app.name)."
     }
 
     func isAppRunning(_ app: LauncherApp) -> Bool {
@@ -1263,6 +1278,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: app.executablePath)
             process.currentDirectoryURL = URL(fileURLWithPath: app.bundlePath).deletingLastPathComponent()
+            process.arguments = try LauncherArguments.parse(launchArguments(for: app))
             var environment = ProcessInfo.processInfo.environment
             environment["XR_RUNTIME_JSON"] = manifestPath
             process.environment = environment
@@ -1310,10 +1326,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 throw LauncherAppError.invalidBundle(app.bundlePath)
             }
 
+            let arguments = try LauncherArguments.parse(launchArguments(for: app))
             let scriptsDirectory = URL(fileURLWithPath: HomePaths.terminalScriptsDirectory, isDirectory: true)
             try fileManager.createDirectory(at: scriptsDirectory, withIntermediateDirectories: true)
             let scriptURL = scriptsDirectory.appendingPathComponent("\(terminalSafeName(app.name)).command")
-            let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: manifestPath)
+            let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: manifestPath, arguments: arguments)
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 

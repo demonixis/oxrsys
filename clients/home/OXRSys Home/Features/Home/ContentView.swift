@@ -1105,6 +1105,7 @@ struct ContentView: View {
 private struct LauncherAppCard: View {
     let app: LauncherApp
     @ObservedObject var model: HomeAppModel
+    @State private var isEditingLaunchArguments = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1129,6 +1130,14 @@ private struct LauncherAppCard: View {
                 }
 
                 Spacer()
+
+                Button {
+                    isEditingLaunchArguments = true
+                } label: {
+                    Label("Launch Arguments", systemImage: "slider.horizontal.3")
+                        .labelStyle(.iconOnly)
+                }
+                .help("Edit launch arguments")
             }
 
             HStack(spacing: 8) {
@@ -1185,6 +1194,61 @@ private struct LauncherAppCard: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(model.isAppRunning(app) ? Color.green.opacity(0.6) : Color.secondary.opacity(0.18))
         )
+        .sheet(isPresented: $isEditingLaunchArguments) {
+            LauncherArgumentsEditor(app: app, model: model)
+        }
+    }
+}
+
+private struct LauncherArgumentsEditor: View {
+    let app: LauncherApp
+    let model: HomeAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var arguments: String
+    @State private var errorMessage: String?
+
+    init(app: LauncherApp, model: HomeAppModel) {
+        self.app = app
+        self.model = model
+        _arguments = State(initialValue: model.launchArguments(for: app))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Launch Arguments for \(app.name)")
+                .font(.headline)
+            TextField("Launch arguments", text: $arguments, prompt: Text(#"--vr --profile "My Profile""#))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+            Text("Use quotes around values with spaces. Leave blank to clear the arguments.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    do {
+                        try model.saveLaunchArguments(arguments, for: app)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
     }
 }
 
