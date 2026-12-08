@@ -794,7 +794,8 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
     peerToPeerLinkReady_.store(false);
     wifiDiscoveryHoldUntilNs_.store(0);
-    if (config.wifiPeerToPeer && config.streamingTransport == "wifi")
+    if (config.wifiPeerToPeer &&
+        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
     {
         peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
         if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))

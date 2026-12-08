@@ -8,10 +8,16 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace oxrsys::streaming_transport
 {
+
+inline bool AllowsPeerToPeer(std::string_view transport)
+{
+    return transport == "wifi" || transport == "auto";
+}
 
 inline bool UsbAdbTcpListenersReady(bool controlReady,
                                     bool videoReady,

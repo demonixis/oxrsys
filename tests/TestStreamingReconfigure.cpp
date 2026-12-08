@@ -86,6 +86,16 @@ TEST_CASE("USB network clients are recognized by the link subnet", "[streaming][
     CHECK_FALSE(IsUsbNetworkClientAddress("not-an-ip"));
 }
 
+TEST_CASE("Wi-Fi peer-to-peer is available in automatic and Wi-Fi transport modes", "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::AllowsPeerToPeer;
+
+    CHECK(AllowsPeerToPeer("auto"));
+    CHECK(AllowsPeerToPeer("wifi"));
+    CHECK_FALSE(AllowsPeerToPeer("usb_adb"));
+    CHECK_FALSE(AllowsPeerToPeer("usb_ncm"));
+}
+
 namespace
 {
 

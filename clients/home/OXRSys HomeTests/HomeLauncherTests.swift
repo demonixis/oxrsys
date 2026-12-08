@@ -676,6 +676,20 @@ final class HomeLauncherTests: XCTestCase {
         try expect(activity?.stateDisplayName == "Streaming (USB Network)", "Expected USB network display state")
     }
 
+    func testAvpUsbSelectionPreservesPeerToPeerOptIn() throws {
+        let original = """
+        [streaming]
+        transport = "wifi"
+        wifi_peer_to_peer = true
+        """
+        var config = OXRSysServerConfig.parse(from: original)
+        config.transport = HomePrimaryTransport.avpUsb.configTransport
+
+        let updated = config.merged(into: original)
+        try expect(OXRSysServerConfig.parse(from: updated).transport == .auto, "Expected AVP USB to use automatic transport")
+        try expect(updated.contains("wifi_peer_to_peer = true"), "Expected the peer-to-peer setting to survive the save")
+    }
+
     func testAvpUsbConnectionPhase() throws {
         let reachable = AVPUSBLinkStatus(
             isReachable: true,

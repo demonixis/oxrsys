@@ -5,7 +5,7 @@
 #include <functional>
 #include <memory>
 
-// Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi".
+// Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi" or "auto".
 //
 // A Network.framework UDP listener that includes peer-to-peer interfaces advertises the Bonjour
 // service _oxrsys-p2p._udp under the Mac's computer name. One headset connection is relayed at a
