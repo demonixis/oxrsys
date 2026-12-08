@@ -626,6 +626,50 @@ TEST_CASE("InputManager — Quest 3 controllers offer the Touch Plus extension p
     CHECK(im.GetActiveInteractionProfiles(InputManager::Hand::Left) == expected);
 }
 
+TEST_CASE("Vision Pro thumbstick clicks are independent of stick deflection and the other hand", "[input]")
+{
+    InputManager im;
+    TrackingReceiver receiver;
+    im.SetTrackingReceiver(&receiver);
+    im.SetStreamingClientName("OXRSys visionOS");
+
+    oxr::protocol::TrackingPacket packet = {};
+    packet.timestampNs = 1'000'000'000;
+    packet.headOrientation[3] = 1.0f;
+    packet.trackingFlags = oxr::protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE |
+                           oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE;
+    packet.leftControllerRot[3] = 1.0f;
+    packet.rightControllerRot[3] = 1.0f;
+
+    const auto update = [&] {
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+        im.Update(0.0f);
+        packet.timestampNs += 11'111'111;
+    };
+    const auto clicked = [&](InputManager::Hand hand) {
+        return im.GetBooleanComponentForProfile(
+            hand, "thumbstick/click", "/interaction_profiles/oculus/touch_controller");
+    };
+    using enum InputManager::Hand;
+
+    packet.buttonState = oxr::protocol::BUTTON_LEFT_THUMBSTICK;
+    update();
+    CHECK(clicked(Left));
+    CHECK_FALSE(clicked(Right));
+
+    packet.buttonState = oxr::protocol::BUTTON_RIGHT_THUMBSTICK;
+    update();
+    CHECK_FALSE(clicked(Left));
+    CHECK(clicked(Right));
+
+    packet.buttonState = 0;
+    packet.leftThumbstick[0] = 0.75f;
+    packet.rightThumbstick[1] = -0.75f;
+    update();
+    CHECK_FALSE(clicked(Left));
+    CHECK_FALSE(clicked(Right));
+}
+
 TEST_CASE("InputManager — streaming hands and controllers stay profile separated", "[input]")
 {
     InputManager im;

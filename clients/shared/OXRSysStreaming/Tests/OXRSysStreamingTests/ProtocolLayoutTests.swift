@@ -4,6 +4,11 @@ import XCTest
 @testable import OXRSysStreaming
 
 final class ProtocolLayoutTests: XCTestCase {
+    func testThumbstickClickBitsMatchCppWireFormat() {
+        XCTAssertEqual(ButtonFlags.leftThumbstick, 0x0020)
+        XCTAssertEqual(ButtonFlags.rightThumbstick, 0x0040)
+    }
+
     func testDiscoveryLayoutsMatchCppWireFormat() {
         XCTAssertEqual(OXRProtocol.serverAnnounceBaseSize, 92)
         XCTAssertEqual(OXRProtocol.clientConnectBaseSize, 80)

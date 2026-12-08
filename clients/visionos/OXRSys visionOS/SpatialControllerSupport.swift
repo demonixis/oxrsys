@@ -37,6 +37,7 @@ enum SpatialControllerSupport {
         static let trigger = "Trigger"
         static let grip = "Grip"
         static let thumbstick = "Thumbstick"
+        static let thumbstickButton = "Thumbstick Button"
         static let menuNames = ["Button Menu", "Button Share", "Button Options"]
     }
 
@@ -89,6 +90,9 @@ enum SpatialControllerSupport {
             } else {
                 if lower { input.buttons |= ButtonFlags.a }
                 if upper { input.buttons |= ButtonFlags.b }
+            }
+            if pressed(Sense.thumbstickButton) {
+                input.buttons |= isLeftHand ? ButtonFlags.leftThumbstick : ButtonFlags.rightThumbstick
             }
             if Sense.menuNames.contains(where: pressed) { input.buttons |= ButtonFlags.menu }
         }

@@ -495,6 +495,8 @@ public struct ButtonFlags {
     public static let x: UInt32 = 0x0004
     public static let y: UInt32 = 0x0008
     public static let menu: UInt32 = 0x0010
+    public static let leftThumbstick: UInt32 = 0x0020
+    public static let rightThumbstick: UInt32 = 0x0040
 }
 
 // MARK: - Control Channel
