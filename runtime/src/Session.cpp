@@ -712,7 +712,7 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                                     instance_->SupportsPassthroughBlendMode();
     const bool environmentAlphaBlend =
         frameEndInfo->environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
-    bool sourceAlphaProjectionLayer = false;
+    XrCompositionLayerFlags projectionLayerFlags = 0;
 
     FrameSource frameSource = {};
     bool hasProjectionLayer = false;
@@ -748,17 +748,12 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                     }
                     break;
                 }
-                if (oxrsys::runtime::IsSourceAlphaProjectionLayerForStreaming(
-                        projectionLayer.layerFlags, passthroughEnabled))
-                {
-                    sourceAlphaProjectionLayer = true;
-                }
-
                 XrResult result = ValidateProjectionLayer(projectionLayer, frameSource);
                 if (result != XR_SUCCESS)
                 {
                     return result;
                 }
+                projectionLayerFlags = projectionLayer.layerFlags;
                 hasProjectionLayer = true;
                 projectionLayerIndex = i;
                 break;
@@ -806,6 +801,13 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
         AppendOverlayLayers(*frameEndInfo, projectionLayerIndex, frameSource);
     }
 
+    const bool hasUnderlayLayers = std::any_of(
+        frameSource.overlays.begin(), frameSource.overlays.end(),
+        [](const FrameOverlayLayer& layer) { return layer.underlay; });
+    const bool sourceAlphaProjectionLayer =
+        hasProjectionLayer &&
+        oxrsys::runtime::IsSourceAlphaProjectionLayerForStreaming(
+            projectionLayerFlags, passthroughEnabled, hasUnderlayLayers);
     frameSource.alphaBlend = oxrsys::runtime::IsAlphaFrameForStreaming(
         frameEndInfo->environmentBlendMode, sourceAlphaProjectionLayer);
 
@@ -1021,8 +1023,10 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         return;
     }
 
-    static std::atomic_bool loggedUnderlay{false};
+    const bool projectionUsesSourceAlpha =
+        (projection.layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0;
     static std::atomic_bool loggedFirstOverlay{false};
+    static std::atomic_bool loggedFirstUnderlay{false};
 
     for (uint32_t i = 0; i < frameEndInfo.layerCount; ++i)
     {
@@ -1033,19 +1037,15 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         {
             continue;
         }
-        if (i < projectionLayerIndex)
+        const bool isUnderlay = i < projectionLayerIndex;
+        if (isUnderlay && !projectionUsesSourceAlpha)
         {
-            // Behind the projection layer. With an opaque projection it is hidden,
-            // which is what the spec asks; under a source-alpha projection it would
-            // show through, and we do not composite underlays yet.
-            if (!loggedUnderlay.exchange(true))
-            {
-                spdlog::info("OXRSys: a quad/cylinder layer submitted before the projection layer is not drawn (underlays are not composited)");
-            }
+            // Behind an opaque projection layer: completely occluded per OpenXR spec.
             continue;
         }
 
         FrameOverlayLayer overlay = {};
+        overlay.underlay = isUnderlay;
         XrSpace layerSpaceHandle = XR_NULL_HANDLE;
         XrPosef layerPose = {};
         XrEyeVisibility eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1132,7 +1132,17 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
             std::memcpy(overlay.clipFromLayer[eye], &clip[0][0], sizeof(overlay.clipFromLayer[eye]));
         }
 
-        if (!loggedFirstOverlay.exchange(true))
+        if (isUnderlay)
+        {
+            if (!loggedFirstUnderlay.exchange(true))
+            {
+                spdlog::info("OXRSys: compositing {} underlay layer beneath source-alpha projection ({}x{} m, image {}x{}, alpha={})",
+                             isQuad ? "quad" : "cylinder",
+                             isQuad ? overlay.width : overlay.radius * overlay.centralAngle, overlay.height,
+                             overlay.image.sourceWidth, overlay.image.sourceHeight, overlay.sourceAlpha);
+            }
+        }
+        else if (!loggedFirstOverlay.exchange(true))
         {
             spdlog::info("OXRSys: compositing {} layer into the eye images ({}x{} m, image {}x{}, alpha={})",
                          isQuad ? "quad" : "cylinder",
@@ -1287,9 +1297,10 @@ XrResult Session::CreateSwapchain(const XrSwapchainCreateInfo* createInfo, XrSwa
     {
         return reject(XR_ERROR_VALIDATION_FAILURE);
     }
-    if (createInfo->mipCount != 1)
+    if (!oxrsys::swapchain::IsValidMipCount(
+            createInfo->width, createInfo->height, createInfo->mipCount))
     {
-        return reject(XR_ERROR_FEATURE_UNSUPPORTED);
+        return reject(XR_ERROR_VALIDATION_FAILURE);
     }
 
     if (teardownStarted_.load(std::memory_order_acquire))

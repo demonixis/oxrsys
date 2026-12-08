@@ -4215,23 +4215,37 @@ TEST_CASE("Swapchain creation propagates backend initialization failures", "[run
     CHECK(swapchain == XR_NULL_HANDLE);
 }
 
-TEST_CASE("Unsupported swapchain mip counts report feature unsupported", "[runtime][swapchain]")
+TEST_CASE("Swapchains accept valid mip counts and reject out-of-range mip counts",
+          "[runtime][swapchain]")
 {
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
 
     XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     createInfo.format = SelectColorSwapchainFormat(context.session);
     createInfo.sampleCount = 1;
     createInfo.width = 16;
     createInfo.height = 16;
     createInfo.faceCount = 1;
     createInfo.arraySize = 1;
-    createInfo.mipCount = 2;
 
-    XrSwapchain swapchain = reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(0x1));
+    // 16x16 supports 1..5 mip levels.
+    createInfo.mipCount = 5;
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateSwapchain(context.session, &createInfo, &swapchain));
+    REQUIRE(swapchain != XR_NULL_HANDLE);
+    XR_CHECK(xrDestroySwapchain(swapchain));
+
+    createInfo.mipCount = 0;
+    swapchain = reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(0x1));
     CHECK(xrCreateSwapchain(context.session, &createInfo, &swapchain) ==
-          XR_ERROR_FEATURE_UNSUPPORTED);
+          XR_ERROR_VALIDATION_FAILURE);
+    CHECK(swapchain == XR_NULL_HANDLE);
+
+    createInfo.mipCount = 6;
+    swapchain = reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(0x1));
+    CHECK(xrCreateSwapchain(context.session, &createInfo, &swapchain) ==
+          XR_ERROR_VALIDATION_FAILURE);
     CHECK(swapchain == XR_NULL_HANDLE);
 }
 

@@ -974,3 +974,109 @@ TEST_CASE("A quad drawn before the headset connects is composited once it connec
     [queue release];
     [device release];
 }
+
+TEST_CASE("Metal swapchain preserves mipmap levels through array slice views and snapshots",
+          "[graphics][swapchain][metal]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    auto demand = std::make_shared<std::atomic_bool>(true);
+    XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    createInfo.format = MTLPixelFormatBGRA8Unorm;
+    createInfo.sampleCount = 1;
+    createInfo.width = 16;
+    createInfo.height = 16;
+    createInfo.faceCount = 1;
+    createInfo.arraySize = 2;
+    createInfo.mipCount = 5;
+    Swapchain swapchain(graphics, &createInfo);
+    REQUIRE(swapchain.InitializationResult() == XR_SUCCESS);
+    CHECK(swapchain.GetMipCount() == 5);
+    swapchain.SetStreamingSnapshotDemand(demand);
+
+    std::vector<XrSwapchainImageMetalKHR> images(swapchain.GetImageCount(), {XR_TYPE_SWAPCHAIN_IMAGE_METAL_KHR});
+    uint32_t imageCount = 0;
+    REQUIRE(swapchain.EnumerateImages(static_cast<uint32_t>(images.size()), &imageCount,
+                                      reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())) == XR_SUCCESS);
+    REQUIRE(imageCount > 0);
+    for (uint32_t i = 0; i < imageCount; ++i)
+    {
+        id<MTLTexture> tex = (__bridge id<MTLTexture>)images[i].texture;
+        REQUIRE(tex != nil);
+        CHECK(tex.mipmapLevelCount == 5);
+        CHECK(tex.arrayLength == 2);
+    }
+
+    uint32_t index = 0;
+    REQUIRE(swapchain.AcquireImage(nullptr, &index) == XR_SUCCESS);
+    XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    REQUIRE(swapchain.WaitImage(&waitInfo) == XR_SUCCESS);
+    REQUIRE(swapchain.ReleaseImage(nullptr) == XR_SUCCESS);
+
+    const FrameImageSource leftSlice = swapchain.GetLastReleasedFrameImageSource(0);
+    const FrameImageSource rightSlice = swapchain.GetLastReleasedFrameImageSource(1);
+    REQUIRE(leftSlice.IsValid());
+    REQUIRE(rightSlice.IsValid());
+    CHECK(((__bridge id<MTLTexture>)leftSlice.GetImage()).mipmapLevelCount == 5);
+    CHECK(((__bridge id<MTLTexture>)rightSlice.GetImage()).mipmapLevelCount == 5);
+
+    [queue release];
+    [device release];
+}
+
+TEST_CASE("Bicubic downscale kernel preserves sRGB eye colors when resolution_scale < 1.0",
+          "[video][encoder][videotoolbox]")
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> nals;
+    VideoEncoder encoder;
+    // Encode at 128x64 (64x64/eye) from 96x96 sRGB source eyes (~0.67x scale).
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+
+    FrameSource frame = {};
+    // Left eye solid white, right eye solid black in BGRA8Unorm_sRGB.
+    frame.left = MakeSource(device, 96, 96, MTLPixelFormatBGRA8Unorm_sRGB, 0xffffffffu);
+    frame.right = MakeSource(device, 96, 96, MTLPixelFormatBGRA8Unorm_sRGB, 0xff000000u);
+    encoder.ForceKeyframe();
+    REQUIRE(encoder.EncodeStereo(
+        std::move(frame),
+        1'000'000,
+        [&](const uint8_t* data, size_t size, bool, int64_t) {
+            std::lock_guard<std::mutex> lock(mutex);
+            nals.emplace_back(data, data + size);
+        },
+        [](const VideoEncoder::FrameMetrics&) {}));
+    encoder.FlushPendingFrames();
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+
+    std::lock_guard<std::mutex> lock(mutex);
+    CVPixelBufferRef decoded = DecodeH264Keyframe(nals);
+    REQUIRE(decoded != nullptr);
+    CVPixelBufferLockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(decoded));
+    const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(decoded);
+    const uint8_t leftCenterG = base[32 * bytesPerRow + 32 * 4 + 1];
+    const uint8_t rightCenterG = base[32 * bytesPerRow + 96 * 4 + 1];
+    CVPixelBufferUnlockBaseAddress(decoded, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(decoded);
+
+    CHECK(leftCenterG > 235);
+    CHECK(rightCenterG < 20);
+
+    [queue release];
+    [device release];
+}

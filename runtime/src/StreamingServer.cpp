@@ -2,6 +2,7 @@
 
 #include "StreamingServer.h"
 #include "ClientLiveness.h"
+#include "CompositionLayerAlpha.h"
 #include "Config.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
@@ -644,7 +645,10 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     clientSupportsFoveatedEncoding_.store(false);
     clientSupportsStreamReconfigure_.store(false);
     clientSupportsMixedRealityPassthrough_.store(false);
+    clientSupportsMixedRealityAlpha_.store(false);
     clientSupportsSpatialEntity_.store(false);
+    appSubmittedAlphaBlendFrame_.store(false);
+    clientUsesUsbNetwork_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
@@ -1409,6 +1413,55 @@ void StreamingServer::EncodeThread()
         uint32_t keyframeFrames = std::max(config.keyframeIntervalSec * currentRefreshHz, 1u);
         bool forceKeyframe = frame.frameIndex < 5 || (frame.frameIndex % keyframeFrames == 0);
 
+        if (frame.alphaBlend)
+        {
+            appSubmittedAlphaBlendFrame_.store(true);
+            if (!packedAlphaActive_.load() &&
+                oxrsys::runtime::ShouldEnablePackedAlpha(
+                    config.passthroughEnabled,
+                    config.appAlphaBlendPassthrough,
+                    clientSupportsMixedRealityAlpha_.load(),
+                    true) &&
+                IsGraphicsContextValid(graphicsContext_))
+            {
+                const StreamLayoutState layoutState = GetStreamLayoutState();
+                auto newEncoder = std::make_shared<VideoEncoder>();
+                const bool useFoveatedEncoding =
+                    layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
+                VideoEncoder::FoveationSettings foveationSettings =
+                    BuildEncoderFoveationSettings(useFoveatedEncoding, layoutState.foveation.layout);
+                foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
+                newEncoder->SetFoveationSettings(foveationSettings);
+                newEncoder->SetTenBitEncoding(tenBitEncodingActive_.load());
+                newEncoder->SetPackedAlpha(true);
+                const uint32_t bitrateMbps = currentBitrateMbps_.load();
+                const oxr::protocol::VideoCodec codec = activeVideoCodec_.load();
+                if (newEncoder->Initialize(layoutState.encodedWidth, layoutState.encodedHeight,
+                                           currentRefreshHz, bitrateMbps, graphicsContext_, codec))
+                {
+                    newEncoder->ForceKeyframe();
+                    std::lock_guard<std::mutex> lock(encoderMutex_);
+                    if (encoder_ != nullptr && state_.load() == State::Connected)
+                    {
+                        InvalidateCallbackAccess();
+                        if (encoder_->Shutdown())
+                        {
+                            encoder_.reset();
+                            RenewCallbackAccess();
+                            encoder_ = std::move(newEncoder);
+                            packedAlphaActive_.store(true);
+                            spdlog::info("StreamingServer: enabled packed alpha on first alpha-blend frame");
+                        }
+                        else
+                        {
+                            RenewCallbackAccess();
+                            spdlog::warn("StreamingServer: deferred packed-alpha encoder upgrade while draining");
+                        }
+                    }
+                }
+            }
+        }
+
         std::shared_ptr<VideoEncoder> encoder;
         std::shared_ptr<CallbackAccess> callbackAccess;
         {
@@ -1772,12 +1825,17 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         clientPort_ = ntohs(clientAddr.sin_port);
         clientName_ = clientName;
         clientUsesUsbAdb_.store(false);
+        clientUsesUsbNetwork_.store(oxrsys::streaming_transport::IsUsbNetworkClientAddress(ipStr));
     }
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH);
     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+    const bool clientSupportsMixedRealityAlpha =
+        HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA);
+    clientSupportsMixedRealityAlpha_.store(clientSupportsMixedRealityAlpha);
+    appSubmittedAlphaBlendFrame_.store(false);
     clientSupportsSpatialEntity_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_SPATIAL_ENTITY));
     if (Config::Get().GetValues().passthroughEnabled && !clientSupportsPassthrough)
@@ -1879,9 +1937,13 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 lastKeyframeRequestCountForAbr_ = 0;
                 lastVideoSendDroppedFrameCountForAbr_ = 0;
                 lastEncoderDroppedFrameCountForAbr_ = 0;
+                lastUdpRetransmitsForAbr_ = videoUdpRetransmittedPackets_.load();
+                lastSubmittedFrameCountForAbr_ = 0;
+                lastAbrReportTimeNs_ = 0;
                 requestKeyframeTotalForAbr_.store(0);
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
+                submittedFramesTotalForAbr_.store(0);
                 abrController_.Reset(oxrsys::streaming_abr::ParseMode(config.abrMode),
                                      bitrateMbps,
                                      bitrateMbps,
@@ -1923,9 +1985,11 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_TEN_BIT_ENCODING);
                     tenBitEncodingActive_.store(useTenBit);
                     encoder_->SetTenBitEncoding(useTenBit);
-                    const bool usePackedAlpha = config.passthroughEnabled &&
-                        config.appAlphaBlendPassthrough &&
-                        HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA);
+                    const bool usePackedAlpha = oxrsys::runtime::ShouldEnablePackedAlpha(
+                        config.passthroughEnabled,
+                        config.appAlphaBlendPassthrough,
+                        clientSupportsMixedRealityAlpha,
+                        appSubmittedAlphaBlendFrame_.load());
                     packedAlphaActive_.store(usePackedAlpha);
                     encoder_->SetPackedAlpha(usePackedAlpha);
                     if (encoder_->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, negotiatedRefresh,
@@ -2036,12 +2100,17 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         clientPort_ = oxr::protocol::CONTROL_PORT;
         clientName_ = clientName;
         clientUsesUsbAdb_.store(true);
+        clientUsesUsbNetwork_.store(false);
     }
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH);
     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+    const bool clientSupportsMixedRealityAlpha =
+        HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA);
+    clientSupportsMixedRealityAlpha_.store(clientSupportsMixedRealityAlpha);
+    appSubmittedAlphaBlendFrame_.store(false);
     clientSupportsSpatialEntity_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_SPATIAL_ENTITY));
     if (Config::Get().GetValues().passthroughEnabled && !clientSupportsPassthrough)
@@ -2142,9 +2211,13 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 lastKeyframeRequestCountForAbr_ = 0;
                 lastVideoSendDroppedFrameCountForAbr_ = 0;
                 lastEncoderDroppedFrameCountForAbr_ = 0;
+                lastUdpRetransmitsForAbr_ = videoUdpRetransmittedPackets_.load();
+                lastSubmittedFrameCountForAbr_ = 0;
+                lastAbrReportTimeNs_ = 0;
                 requestKeyframeTotalForAbr_.store(0);
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
+                submittedFramesTotalForAbr_.store(0);
                 abrController_.Reset(oxrsys::streaming_abr::ParseMode(config.abrMode),
                                      bitrateMbps,
                                      bitrateMbps,
@@ -2186,9 +2259,11 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_TEN_BIT_ENCODING);
                     tenBitEncodingActive_.store(useTenBit);
                     encoder_->SetTenBitEncoding(useTenBit);
-                    const bool usePackedAlpha = config.passthroughEnabled &&
-                        config.appAlphaBlendPassthrough &&
-                        HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA);
+                    const bool usePackedAlpha = oxrsys::runtime::ShouldEnablePackedAlpha(
+                        config.passthroughEnabled,
+                        config.appAlphaBlendPassthrough,
+                        clientSupportsMixedRealityAlpha,
+                        appSubmittedAlphaBlendFrame_.load());
                     packedAlphaActive_.store(usePackedAlpha);
                     encoder_->SetPackedAlpha(usePackedAlpha);
                     if (encoder_->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, negotiatedRefresh,
@@ -2330,7 +2405,10 @@ void StreamingServer::HandleClientDisconnect()
     clientSupportsFoveatedEncoding_.store(false);
     clientSupportsStreamReconfigure_.store(false);
     clientSupportsMixedRealityPassthrough_.store(false);
+    clientSupportsMixedRealityAlpha_.store(false);
     clientSupportsSpatialEntity_.store(false);
+    appSubmittedAlphaBlendFrame_.store(false);
+    clientUsesUsbNetwork_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
@@ -2344,9 +2422,13 @@ void StreamingServer::HandleClientDisconnect()
     requestKeyframeTotalForAbr_.store(0);
     videoSendDroppedFramesTotalForAbr_.store(0);
     encoderDroppedFramesTotalForAbr_.store(0);
+    submittedFramesTotalForAbr_.store(0);
     lastKeyframeRequestCountForAbr_ = 0;
     lastVideoSendDroppedFrameCountForAbr_ = 0;
     lastEncoderDroppedFrameCountForAbr_ = 0;
+    lastUdpRetransmitsForAbr_ = 0;
+    lastSubmittedFrameCountForAbr_ = 0;
+    lastAbrReportTimeNs_ = 0;
     UpdatePredictionHorizon();
 
     if (previousState == State::Connected)
@@ -2400,6 +2482,26 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
         uint32_t newEncoderDrops =
             encoderDroppedFrames - lastEncoderDroppedFrameCountForAbr_;
         lastEncoderDroppedFrameCountForAbr_ = encoderDroppedFrames;
+        const uint64_t udpRetransmits = videoUdpRetransmittedPackets_.load();
+        const uint32_t newUdpRetransmits = static_cast<uint32_t>(
+            udpRetransmits >= lastUdpRetransmitsForAbr_ ? udpRetransmits - lastUdpRetransmitsForAbr_ : 0);
+        lastUdpRetransmitsForAbr_ = udpRetransmits;
+
+        const int64_t reportNowNs = SteadyClockNowNs();
+        float reportIntervalSeconds = 1.0f;
+        if (lastAbrReportTimeNs_ > 0 && reportNowNs > lastAbrReportTimeNs_)
+        {
+            reportIntervalSeconds = std::clamp(
+                static_cast<float>(reportNowNs - lastAbrReportTimeNs_) / 1.0e9f,
+                0.25f, 5.0f);
+        }
+        lastAbrReportTimeNs_ = reportNowNs;
+        const uint64_t submittedFrames = submittedFramesTotalForAbr_.load();
+        const uint64_t newSubmittedFrames =
+            submittedFrames >= lastSubmittedFrameCountForAbr_ ? submittedFrames - lastSubmittedFrameCountForAbr_ : 0;
+        lastSubmittedFrameCountForAbr_ = submittedFrames;
+        const float appSubmittedFps =
+            newSubmittedFrames > 0 ? static_cast<float>(newSubmittedFrames) / reportIntervalSeconds : 0.0f;
 
         oxrsys::streaming_abr::Sample sample = {};
         sample.totalClientLatencyMs = smoothed;
@@ -2410,6 +2512,11 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
         sample.reprojectedFramesDelta = report.reprojectedFrames;
         sample.staleFrameReusesDelta = report.staleFrameReuses;
         sample.renderPoseFallbacksDelta = report.renderPoseFallbacks;
+        sample.udpRetransmitsDelta = newUdpRetransmits;
+        sample.appSubmittedFps = appSubmittedFps;
+        sample.targetRefreshRateHz = targetRefreshRateHz_.load();
+        sample.reportIntervalSeconds = reportIntervalSeconds;
+        sample.isUsbTransport = clientUsesUsbAdb_.load() || clientUsesUsbNetwork_.load();
 
         oxrsys::streaming_abr::Decision decision = abrController_.Update(sample);
         {
@@ -2893,8 +3000,9 @@ void StreamingServer::SendFrame(FrameSource frameSource,
     frame.source = std::move(frameSource);
     frame.frameIndex = frameIndex_++;
     frame.timestampNs = SteadyClockNowNs();
-    frame.alphaBlend = frameSource.alphaBlend;
+    frame.alphaBlend = frame.source.alphaBlend;
     frame.valid = true;
+    submittedFramesTotalForAbr_.fetch_add(1, std::memory_order_relaxed);
     pendingFrameDepthMax_.store(std::max(pendingFrameDepthMax_.load(), 1u));
 
     // Tag the frame with the exact head pose it was rendered for. The application's render pose

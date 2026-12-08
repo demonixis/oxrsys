@@ -104,3 +104,21 @@ TEST_CASE("Swapchain attachment usage must match the selected format",
     CHECK(oxrsys::swapchain::ValidateCreateInfo(GraphicsApi::Vulkan, createInfo) ==
           XR_ERROR_FEATURE_UNSUPPORTED);
 }
+
+TEST_CASE("Swapchain mip count validation honors texture dimensions",
+          "[graphics][swapchain]")
+{
+    CHECK(oxrsys::swapchain::MaxMipCount(0, 16) == 0);
+    CHECK(oxrsys::swapchain::MaxMipCount(16, 0) == 0);
+    CHECK(oxrsys::swapchain::MaxMipCount(1, 1) == 1);
+    CHECK(oxrsys::swapchain::MaxMipCount(16, 16) == 5);
+    CHECK(oxrsys::swapchain::MaxMipCount(1920, 1200) == 11);
+
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(0, 16, 1));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(16, 16, 0));
+    CHECK(oxrsys::swapchain::IsValidMipCount(16, 16, 1));
+    CHECK(oxrsys::swapchain::IsValidMipCount(16, 16, 5));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(16, 16, 6));
+    CHECK(oxrsys::swapchain::IsValidMipCount(1920, 1200, 11));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(1920, 1200, 12));
+}

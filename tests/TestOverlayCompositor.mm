@@ -266,3 +266,135 @@ TEST_CASE("A cylinder spans its central angle around the viewer", "[overlay][met
         [queue release];
     }
 }
+
+TEST_CASE("Underlay quads composite beneath source-alpha projection holes in back-to-front order",
+          "[overlay][metal]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        REQUIRE(device != nil);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        OverlayCompositor compositor;
+        const XrFovf fov = {-kPi / 4, kPi / 4, kPi / 4, -kPi / 4};
+
+        // Projection eye: opaque blue everywhere, except a punched transparent hole
+        // in the center (alpha=0) and a half-alpha premultiplied red edge at (100, 80).
+        std::vector<Bgra> eyePixels(kEye * kEye, Bgra{255, 0, 0, 255});
+        for (uint32_t y = 70; y < 130; ++y)
+        {
+            for (uint32_t x = 70; x < 130; ++x)
+            {
+                eyePixels[y * kEye + x] = Bgra{0, 0, 0, 0};
+            }
+        }
+        // Premultiplied half-alpha red pixel (r=128, a=128) inside the hole.
+        eyePixels[80 * kEye + 100] = Bgra{0, 0, 128, 128};
+
+        id<MTLTexture> eye = MakeTexture(device, MTLPixelFormatBGRA8Unorm, kEye, kEye, eyePixels);
+        id<MTLTexture> backRed = MakeTexture(device, MTLPixelFormatBGRA8Unorm, 1, 1, {Bgra{0, 0, 255, 255}});
+        id<MTLTexture> frontGreen = MakeTexture(device, MTLPixelFormatBGRA8Unorm, 1, 1, {Bgra{0, 255, 0, 255}});
+        id<MTLTexture> topWhite = MakeTexture(device, MTLPixelFormatBGRA8Unorm, 1, 1, {Bgra{255, 255, 255, 255}});
+
+        // Two underlays submitted back-to-front: backRed (full), frontGreen (inner),
+        // plus one small overlay (topWhite) in front of the projection layer.
+        FrameOverlayLayer u0 = Overlay(backRed, fov, At(0, 0, -2));
+        u0.width = u0.height = 2.0f; // pixels 50..150
+        u0.underlay = true;
+
+        FrameOverlayLayer u1 = Overlay(frontGreen, fov, At(0, 0, -2));
+        u1.width = u1.height = 1.0f; // pixels 75..125
+        u1.underlay = true;
+
+        FrameOverlayLayer o0 = Overlay(topWhite, fov, At(0, 0, -2));
+        o0.width = o0.height = 0.2f; // pixels 95..105 (center)
+        o0.underlay = false;
+
+        Draw(queue, compositor, eye, {u0, u1, o0}, 3);
+
+        // Opaque projection outside the punched hole (60, 100) stays blue (underlay occluded).
+        const Bgra opaqueScene = ReadPixel(eye, 60, 100);
+        CHECK(opaqueScene.b == 255);
+        CHECK(opaqueScene.r == 0);
+        CHECK(opaqueScene.g == 0);
+
+        // Inside the punched hole, outside u1 (72, 100): backRed underlay shows through.
+        const Bgra backUnderlay = ReadPixel(eye, 72, 100);
+        CHECK(backUnderlay.r == 255);
+        CHECK(backUnderlay.g == 0);
+        CHECK(backUnderlay.b == 0);
+        CHECK(backUnderlay.a == 255);
+
+        // Inside the punched hole and inside u1 (85, 100): frontGreen wins over backRed.
+        const Bgra frontUnderlay = ReadPixel(eye, 85, 100);
+        CHECK(frontUnderlay.g == 255);
+        CHECK(frontUnderlay.r == 0);
+        CHECK(frontUnderlay.b == 0);
+        CHECK(frontUnderlay.a == 255);
+
+        // Semi-transparent projection edge (100, 80): 0.5 red OVER green -> (r~128, g~128, a=255).
+        const Bgra blendedEdge = ReadPixel(eye, 100, 80);
+        CHECK(std::abs(int(blendedEdge.r) - 128) <= 2);
+        CHECK(std::abs(int(blendedEdge.g) - 128) <= 2);
+        CHECK(blendedEdge.b == 0);
+        CHECK(blendedEdge.a == 255);
+
+        // Overlay at center (100, 100) draws on top of both projection and underlays.
+        const Bgra overlayCenter = ReadPixel(eye, 100, 100);
+        CHECK(overlayCenter.r == 255);
+        CHECK(overlayCenter.g == 255);
+        CHECK(overlayCenter.b == 255);
+
+        [eye release];
+        [backRed release];
+        [frontGreen release];
+        [topWhite release];
+        [queue release];
+    }
+}
+
+TEST_CASE("Overlay sampler uses linear mipmap filtering on minified quads", "[overlay][metal]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        REQUIRE(device != nil);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        OverlayCompositor compositor;
+        const XrFovf fov = {-kPi / 4, kPi / 4, kPi / 4, -kPi / 4};
+
+        // 256x256 mipmapped texture: mip 0 is red, all lower mips (1..8) are green.
+        // Rendered into ~50x50 pixels (~5x minification), a mipmapped sampler picks green.
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:256
+                                                                                       height:256
+                                                                                    mipmapped:YES];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
+        id<MTLTexture> mipTex = [device newTextureWithDescriptor:desc];
+        REQUIRE(mipTex != nil);
+        REQUIRE(mipTex.mipmapLevelCount == 9);
+        std::vector<Bgra> mip0(256 * 256, Bgra{0, 0, 255, 255});
+        [mipTex replaceRegion:MTLRegionMake2D(0, 0, 256, 256) mipmapLevel:0 withBytes:mip0.data() bytesPerRow:256 * 4];
+        for (NSUInteger level = 1; level < mipTex.mipmapLevelCount; ++level)
+        {
+            const NSUInteger dim = std::max<NSUInteger>(1, 256 >> level);
+            std::vector<Bgra> green(dim * dim, Bgra{0, 255, 0, 255});
+            [mipTex replaceRegion:MTLRegionMake2D(0, 0, dim, dim) mipmapLevel:level withBytes:green.data() bytesPerRow:dim * 4];
+        }
+
+        id<MTLTexture> eye = MakeTexture(device, MTLPixelFormatBGRA8Unorm, kEye, kEye,
+                                         std::vector<Bgra>(kEye * kEye, Bgra{0, 0, 0, 255}));
+        FrameOverlayLayer quad = Overlay(mipTex, fov, At(0, 0, -2));
+        quad.width = quad.height = 1.0f; // 50x50 px out of 256x256 texture
+        Draw(queue, compositor, eye, {quad}, 1);
+
+        const Bgra center = ReadPixel(eye, 100, 100);
+        CHECK(center.g > 200);
+        CHECK(center.r < 30);
+
+        [eye release];
+        [mipTex release];
+        [queue release];
+    }
+}

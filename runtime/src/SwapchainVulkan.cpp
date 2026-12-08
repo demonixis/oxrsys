@@ -156,6 +156,7 @@ void Swapchain::InitVulkan(void* /*metalDevice*/, const VulkanGraphicsContext& v
     height_ = createInfo->height;
     format_ = createInfo->format;
     arraySize_ = createInfo->arraySize > 0 ? createInfo->arraySize : 1;
+    mipCount_ = createInfo->mipCount > 0 ? createInfo->mipCount : 1;
     imageCount_ = (createInfo->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) != 0
         ? 1
         : SwapchainImageCount;
@@ -208,7 +209,7 @@ void Swapchain::InitVulkan(void* /*metalDevice*/, const VulkanGraphicsContext& v
     imageCI.imageType = VK_IMAGE_TYPE_2D;
     imageCI.format = static_cast<VkFormat>(format_);
     imageCI.extent = {width_, height_, 1};
-    imageCI.mipLevels = 1;
+    imageCI.mipLevels = mipCount_;
     imageCI.arrayLayers = arraySize_;
     imageCI.samples = VK_SAMPLE_COUNT_1_BIT;
     imageCI.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -352,7 +353,7 @@ bool Swapchain::InitVulkanSnapshotPool()
         snapshotInfo.imageType = VK_IMAGE_TYPE_2D;
         snapshotInfo.format = static_cast<VkFormat>(format_);
         snapshotInfo.extent = {width_, height_, 1};
-        snapshotInfo.mipLevels = 1;
+        snapshotInfo.mipLevels = mipCount_;
         snapshotInfo.arrayLayers = arraySize_;
         snapshotInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         snapshotInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -688,7 +689,7 @@ void Swapchain::SnapshotVulkanReleasedImage(bool requested)
     toTransfer[0].image = image;
     toTransfer[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     toTransfer[0].subresourceRange.baseMipLevel = 0;
-    toTransfer[0].subresourceRange.levelCount = 1;
+    toTransfer[0].subresourceRange.levelCount = mipCount_;
     toTransfer[0].subresourceRange.baseArrayLayer = 0;
     toTransfer[0].subresourceRange.layerCount = arraySize_;
 
@@ -707,18 +708,27 @@ void Swapchain::SnapshotVulkanReleasedImage(bool requested)
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 2, toTransfer);
 
-    VkImageCopy region{};
-    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.srcSubresource.mipLevel = 0;
-    region.srcSubresource.baseArrayLayer = 0;
-    region.srcSubresource.layerCount = arraySize_;
-    region.srcOffset = {0, 0, 0};
-    region.dstSubresource = region.srcSubresource;
-    region.dstOffset = {0, 0, 0};
-    region.extent = {width_, height_, 1};
+    std::vector<VkImageCopy> regions(mipCount_);
+    for (uint32_t mip = 0; mip < mipCount_; ++mip)
+    {
+        VkImageCopy& region = regions[mip];
+        region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.srcSubresource.mipLevel = mip;
+        region.srcSubresource.baseArrayLayer = 0;
+        region.srcSubresource.layerCount = arraySize_;
+        region.srcOffset = {0, 0, 0};
+        region.dstSubresource = region.srcSubresource;
+        region.dstOffset = {0, 0, 0};
+        region.extent = {
+            std::max(1u, width_ >> mip),
+            std::max(1u, height_ >> mip),
+            1,
+        };
+    }
     functions->cmdCopyImage(
         slot.commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        slot.snapshotImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        slot.snapshotImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        static_cast<uint32_t>(regions.size()), regions.data());
 
     VkImageMemoryBarrier afterTransfer[2]{};
     afterTransfer[0] = toTransfer[0];
