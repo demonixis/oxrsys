@@ -33,6 +33,9 @@ constexpr XrSwapchainUsageFlags SupportedUsageFlags(GraphicsApi api)
         // Godot creates UNORM swapchain images and renders through an sRGB view of them.
         // SwapchainVulkan maps this to VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT.
         flags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+        // OpenComposite copies the texture an OpenVR game submits into the swapchain image.
+        // SwapchainVulkan maps this to VK_IMAGE_USAGE_TRANSFER_DST_BIT.
+        flags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     }
     return flags;
 }
@@ -63,6 +66,28 @@ constexpr bool IsDepthFormat(GraphicsApi api, int64_t format)
         return format == 126 || format == 130;
     }
     return false;
+}
+
+constexpr uint32_t MaxMipCount(uint32_t width, uint32_t height)
+{
+    if (width == 0 || height == 0)
+    {
+        return 0;
+    }
+    uint32_t maxDim = width > height ? width : height;
+    uint32_t levels = 1;
+    while (maxDim > 1)
+    {
+        maxDim >>= 1;
+        ++levels;
+    }
+    return levels;
+}
+
+constexpr bool IsValidMipCount(uint32_t width, uint32_t height, uint32_t mipCount)
+{
+    const uint32_t maxLevels = MaxMipCount(width, height);
+    return mipCount >= 1 && mipCount <= maxLevels;
 }
 
 constexpr XrResult ValidateCreateInfo(GraphicsApi api,

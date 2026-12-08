@@ -88,7 +88,7 @@ FrameImageSource MakeMetalFrameImageSource(id<MTLTexture> texture,
 
     id<MTLTexture> sliceView = [texture newTextureViewWithPixelFormat:texture.pixelFormat
                                                           textureType:MTLTextureType2D
-                                                               levels:NSMakeRange(0, 1)
+                                                               levels:NSMakeRange(0, texture.mipmapLevelCount)
                                                                slices:NSMakeRange(arrayIndex, 1)];
     source.image = AdoptMetalObject(sliceView);
     return source;
@@ -139,7 +139,7 @@ extern "C" void* OxrsysCreateMetalTextureSliceForSwapchain(
     }
     return (void*)[texture newTextureViewWithPixelFormat:texture.pixelFormat
                                               textureType:MTLTextureType2D
-                                                   levels:NSMakeRange(0, 1)
+                                                   levels:NSMakeRange(0, texture.mipmapLevelCount)
                                                    slices:NSMakeRange(arrayIndex, 1)];
 }
 
@@ -160,6 +160,7 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
     height_ = createInfo->height;
     format_ = createInfo->format;
     arraySize_ = createInfo->arraySize > 0 ? createInfo->arraySize : 1;
+    mipCount_ = createInfo->mipCount > 0 ? createInfo->mipCount : 1;
     imageCount_ = (createInfo->createFlags & XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT) != 0 ? 1 : SwapchainImageCount;
 
     if (!IsSupportedMetalFormat(format_))
@@ -175,7 +176,8 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
     MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format_
                                                                                     width:width_
                                                                                    height:height_
-                                                                                mipmapped:NO];
+                                                                                mipmapped:(mipCount_ > 1)];
+    desc.mipmapLevelCount = mipCount_;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT) != 0)
     {
@@ -215,8 +217,8 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
     InitMetalStaging(metalDevice);
 
     Runtime::Get().RegisterHandle(handle_, this);
-    spdlog::info("OXRSys: Metal swapchain created {}x{} format={} arraySize={} images={}",
-                  width_, height_, format_, arraySize_, imageCount_);
+    spdlog::info("OXRSys: Metal swapchain created {}x{} format={} arraySize={} mips={} images={}",
+                  width_, height_, format_, arraySize_, mipCount_, imageCount_);
 }
 
 void Swapchain::InitMetalStaging(void* metalDevice)
@@ -235,7 +237,8 @@ void Swapchain::InitMetalStaging(void* metalDevice)
     MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format_
                                                                                     width:width_
                                                                                    height:height_
-                                                                                mipmapped:NO];
+                                                                                mipmapped:(mipCount_ > 1)];
+    desc.mipmapLevelCount = mipCount_;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     desc.storageMode = MTLStorageModePrivate;
     if (arraySize_ > 1)
@@ -398,7 +401,7 @@ void* Swapchain::GetLastReleasedMetalTextureSlice(uint32_t arrayIndex) const
 
     id<MTLTexture> sliceView = [tex newTextureViewWithPixelFormat:tex.pixelFormat
                                                       textureType:MTLTextureType2D
-                                                           levels:NSMakeRange(0, 1)
+                                                           levels:NSMakeRange(0, tex.mipmapLevelCount)
                                                            slices:NSMakeRange(arrayIndex, 1)];
     return (void*)sliceView; // caller owns this reference
 }

@@ -14,8 +14,18 @@ TEST_CASE("Source-alpha projection layers mark passthrough streaming frames alph
     REQUIRE_FALSE(IsSourceAlphaProjectionLayerForStreaming(0, true));
     REQUIRE_FALSE(IsSourceAlphaProjectionLayerForStreaming(sourceAlpha, false));
     REQUIRE(IsSourceAlphaProjectionLayerForStreaming(sourceAlpha, true));
+    REQUIRE_FALSE(IsSourceAlphaProjectionLayerForStreaming(sourceAlpha, true, /*hasUnderlayLayers=*/true));
 
     REQUIRE_FALSE(IsAlphaFrameForStreaming(XR_ENVIRONMENT_BLEND_MODE_OPAQUE, false));
     REQUIRE(IsAlphaFrameForStreaming(XR_ENVIRONMENT_BLEND_MODE_OPAQUE, true));
     REQUIRE(IsAlphaFrameForStreaming(XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND, false));
+}
+
+TEST_CASE("Packed alpha is gated on actual alpha-blend frames", "[runtime][layers]")
+{
+    CHECK_FALSE(ShouldEnablePackedAlpha(true, true, true, false));
+    CHECK_FALSE(ShouldEnablePackedAlpha(false, true, true, true));
+    CHECK_FALSE(ShouldEnablePackedAlpha(true, false, true, true));
+    CHECK_FALSE(ShouldEnablePackedAlpha(true, true, false, true));
+    CHECK(ShouldEnablePackedAlpha(true, true, true, true));
 }

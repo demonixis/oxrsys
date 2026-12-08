@@ -624,8 +624,9 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateInstance(
     }
 
     const XrVersion requestedApiVersion = createInfo->applicationInfo.apiVersion;
-    if (requestedApiVersion == 0 || XR_VERSION_MAJOR(requestedApiVersion) != XR_VERSION_MAJOR(XR_CURRENT_API_VERSION) ||
-        requestedApiVersion > XR_CURRENT_API_VERSION)
+    if (requestedApiVersion == 0 ||
+        XR_VERSION_MAJOR(requestedApiVersion) != XR_VERSION_MAJOR(XR_CURRENT_API_VERSION) ||
+        XR_VERSION_MINOR(requestedApiVersion) > XR_VERSION_MINOR(XR_CURRENT_API_VERSION))
     {
         return XR_ERROR_API_VERSION_UNSUPPORTED;
     }

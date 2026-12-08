@@ -127,6 +127,17 @@ static float3 linear_to_srgb(float3 value)
     return select(powerSegment, linearSegment, value <= float3(0.0031308));
 }
 
+static float4 catmull_rom_weights(float t)
+{
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return float4(
+        -0.5 * t + t2 - 0.5 * t3,
+         1.0 - 2.5 * t2 + 1.5 * t3,
+         0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3);
+}
+
 kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[texture(0)]],
                               texture2d<float, access::write> outputTexture [[texture(1)]],
                               sampler linearSampler [[sampler(0)]],
@@ -138,8 +149,36 @@ kernel void video_copy_kernel(texture2d<float, access::sample> sourceTexture [[t
         return;
     }
 
-    float2 uv = (float2(gid) + float2(0.5)) / float2(params.destinationSize);
-    float4 color = sourceTexture.sample(linearSampler, uv);
+    const uint2 srcSize = uint2(sourceTexture.get_width(), sourceTexture.get_height());
+    float4 color;
+    if (srcSize.x == params.destinationSize.x && srcSize.y == params.destinationSize.y)
+    {
+        color = sourceTexture.read(gid);
+    }
+    else
+    {
+        // 4x4 Catmull-Rom bicubic resample when scaling (e.g., resolution_scale < 1.0)
+        // for sharper edges and UI legibility than single-tap bilinear filtering.
+        float2 srcPos = (float2(gid) + float2(0.5)) * (float2(srcSize) / float2(params.destinationSize)) - float2(0.5);
+        int2 base = int2(floor(srcPos));
+        float2 frac = srcPos - float2(base);
+        float4 wx = catmull_rom_weights(frac.x);
+        float4 wy = catmull_rom_weights(frac.y);
+        int2 maxCoord = int2(srcSize) - int2(1);
+        color = float4(0.0);
+        for (int dy = -1; dy <= 2; ++dy)
+        {
+            int sy = clamp(base.y + dy, 0, maxCoord.y);
+            float4 row = float4(0.0);
+            for (int dx = -1; dx <= 2; ++dx)
+            {
+                int sx = clamp(base.x + dx, 0, maxCoord.x);
+                row += sourceTexture.read(uint2(sx, sy)) * wx[dx + 1];
+            }
+            color += row * wy[dy + 1];
+        }
+        color = clamp(color, float4(0.0), float4(1.0));
+    }
     if (params.sourceSrgb != 0)
     {
         // Sampling an sRGB texture decodes it to linear. Re-encode before
@@ -2287,32 +2326,48 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
     }
     else if (stereo && needsDownscale)
     {
-        id<MTLTexture> tmpLeft = (id<MTLTexture>)slot.tmpLeftTexture;
-        id<MTLTexture> tmpRight = (id<MTLTexture>)slot.tmpRightTexture;
-        MPSImageBilinearScale* scaler = (MPSImageBilinearScale*)videoToolbox_.scaler;
-        [scaler encodeToCommandBuffer:cmdBuf sourceTexture:leftTex destinationTexture:tmpLeft];
-        [scaler encodeToCommandBuffer:cmdBuf sourceTexture:rightTex destinationTexture:tmpRight];
+        id<MTLComputePipelineState> pipeline =
+            (id<MTLComputePipelineState>)videoToolbox_.copyPipeline;
+        id<MTLSamplerState> sampler =
+            (id<MTLSamplerState>)videoToolbox_.copySampler;
+        const bool bicubicDownscaled =
+            EncodeVideoTextureCopy(cmdBuf, pipeline, sampler, leftTex, dstTexture,
+                                   MTLOriginMake(0, 0, 0),
+                                   MTLSizeMake(eyeWidth_, height_, 1),
+                                   false) &&
+            EncodeVideoTextureCopy(cmdBuf, pipeline, sampler, rightTex, dstTexture,
+                                   MTLOriginMake(eyeWidth_, 0, 0),
+                                   MTLSizeMake(eyeWidth_, height_, 1),
+                                   false);
+        if (!bicubicDownscaled)
+        {
+            id<MTLTexture> tmpLeft = (id<MTLTexture>)slot.tmpLeftTexture;
+            id<MTLTexture> tmpRight = (id<MTLTexture>)slot.tmpRightTexture;
+            MPSImageBilinearScale* scaler = (MPSImageBilinearScale*)videoToolbox_.scaler;
+            [scaler encodeToCommandBuffer:cmdBuf sourceTexture:leftTex destinationTexture:tmpLeft];
+            [scaler encodeToCommandBuffer:cmdBuf sourceTexture:rightTex destinationTexture:tmpRight];
 
-        id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
-        [blit copyFromTexture:tmpLeft
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(eyeWidth_, height_, 1)
-                    toTexture:dstTexture
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-        [blit copyFromTexture:tmpRight
-                  sourceSlice:0
-                  sourceLevel:0
-                 sourceOrigin:MTLOriginMake(0, 0, 0)
-                   sourceSize:MTLSizeMake(eyeWidth_, height_, 1)
-                    toTexture:dstTexture
-             destinationSlice:0
-             destinationLevel:0
-            destinationOrigin:MTLOriginMake(eyeWidth_, 0, 0)];
-        [blit endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cmdBuf blitCommandEncoder];
+            [blit copyFromTexture:tmpLeft
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(eyeWidth_, height_, 1)
+                        toTexture:dstTexture
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit copyFromTexture:tmpRight
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(eyeWidth_, height_, 1)
+                        toTexture:dstTexture
+                 destinationSlice:0
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(eyeWidth_, 0, 0)];
+            [blit endEncoding];
+        }
     }
     else if (stereo)
     {

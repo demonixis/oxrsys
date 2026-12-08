@@ -43,13 +43,13 @@ public:
     }
 
 private:
-    void* PipelineFor(void* device, uint64_t pixelFormat);
+    void* PipelineFor(void* device, uint64_t pixelFormat, bool underlay);
 
     std::mutex mutex_;
     void* device_ = nullptr;   // id<MTLDevice>, not retained (owned by the encoder)
     void* library_ = nullptr;  // id<MTLLibrary>
     void* sampler_ = nullptr;  // id<MTLSamplerState>
-    std::map<uint64_t, void*> pipelines_; // MTLPixelFormat -> id<MTLRenderPipelineState>
+    std::map<std::pair<uint64_t, bool>, void*> pipelines_; // (MTLPixelFormat, underlay) -> id<MTLRenderPipelineState>
     bool failed_ = false;
 };
 

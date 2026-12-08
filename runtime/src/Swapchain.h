@@ -118,6 +118,11 @@ public:
         return arraySize_;
     }
 
+    uint32_t GetMipCount() const
+    {
+        return mipCount_;
+    }
+
     bool HasReleasedImage() const;
 
     // OpenXR composes the most recently released image, however long ago it was
@@ -205,6 +210,7 @@ private:
     uint32_t height_ = 0;
     int64_t format_ = 0;
     uint32_t arraySize_ = 1;
+    uint32_t mipCount_ = 1;
     uint32_t imageCount_ = SwapchainImageCount;
 
     void* device_ = nullptr; // MTL::Device*

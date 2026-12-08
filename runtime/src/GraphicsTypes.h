@@ -152,6 +152,7 @@ struct FrameOverlayLayer
     float centralAngle = 0.0f;        // cylinder, radians
     bool sourceAlpha = false;         // XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT
     bool unpremultipliedAlpha = false; // XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT
+    bool underlay = false;            // submitted before the projection layer
 };
 
 struct FrameSource
@@ -159,7 +160,7 @@ struct FrameSource
     FrameImageSource left = {};
     FrameImageSource right = {};
     bool alphaBlend = false;
-    std::vector<FrameOverlayLayer> overlays = {}; // back to front, all after the projection layer
+    std::vector<FrameOverlayLayer> overlays = {}; // back to front; underlay=true before projection, false after
 
     bool IsStereoValid() const
     {

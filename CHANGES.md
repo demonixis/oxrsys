@@ -2,6 +2,33 @@
 
 This file tracks user-facing, integration-facing, and runtime-relevant changes for OXRSys.
 
+## 1.3.1 - TBD
+
+### Added
+
+- Vulkan swapchains accept `XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT` and create those images with
+  `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, as Metal swapchains already did. OpenComposite copies each texture
+  an OpenVR game submits into its swapchain image, and asks for this usage; before, its swapchains
+  failed with `XR_ERROR_FEATURE_UNSUPPORTED` and the game got no frames to the headset.
+
+### Fixed
+
+- Fixed streaming not starting for a session that begins after the application started a child
+  process. The runtime runs inside the application, and every process the application started
+  (under Wine, any child of the game, such as Steam's error reporter) inherited the runtime's
+  sockets and kept the control port bound after the runtime closed it: the next session logged
+  `Failed to bind control socket on port 9946` and never streamed. Subnautica through OpenComposite
+  hit this when OpenComposite restarted its session to register controls. The runtime's sockets and
+  the encoder helper's control socket and stderr pipe are now close-on-exec from creation.
+- Fixed `xrCreateInstance` rejecting OpenXR 1.0/1.1 applications whose patch version exceeded the
+  runtime's SDK headers, and updated the bundled OpenXR SDK and loader to `release-1.1.65`.
+- Fixed `xrLocateHandJointsEXT` returning joints in `STAGE` instead of transforming them into the
+  requested `baseSpace`, and aligned synthesized hand joint orientations with the OpenXR
+  `XR_EXT_hand_tracking` coordinate convention (`+Z` proximal, `+Y` dorsal).
+- Fixed `LOCAL` (and `LOCAL_FLOOR`) reference-space recentering not emitting
+  `XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING` when the initial headset tracking pose arrives
+  or resets on disconnect.
+
 ## 1.3.0 - TBD
 
 ### Added
@@ -208,6 +235,10 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   example Arizona Sunshine under Wine) waited out its timeout and re-initialised. Such a session now
   moves to `STOPPING` immediately. Frame-driven and exit-driven state transitions are serialized so
   an exit request racing the first `xrEndFrame` can no longer be overwritten back to `SYNCHRONIZED`.
+- Fixed restarting a Blender VR session crashing Blender. Blender stops rendering as soon as it
+  requests exit, so a session that had reached `FOCUSED` stayed there, and Blender's next
+  `xrCreateSession` failed with `XR_ERROR_LIMIT_REACHED`. `xrRequestExitSession` now moves any
+  running session to `STOPPING` immediately.
 - Fixed a headset that connects after another client, such as the desktop simulator, losing every
   tracking packet as "reordered" and being disconnected by the liveness watchdog. Clients do not
   share a clock, and the reorder guard compared the new client's timestamps against the previous

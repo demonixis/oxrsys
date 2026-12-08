@@ -38,7 +38,10 @@ TEST_CASE("Swapchain usage and creation flags are validated per graphics API",
                             XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
                             XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
     CHECK(oxrsys::swapchain::ValidateCreateInfo(GraphicsApi::Metal, createInfo) == XR_SUCCESS);
+    // OpenComposite copies each submitted OpenVR texture into a Vulkan swapchain image.
     createInfo.format = 37;
+    CHECK(oxrsys::swapchain::ValidateCreateInfo(GraphicsApi::Vulkan, createInfo) == XR_SUCCESS);
+    createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
     CHECK(oxrsys::swapchain::ValidateCreateInfo(GraphicsApi::Vulkan, createInfo) ==
           XR_ERROR_FEATURE_UNSUPPORTED);
     createInfo.format = 80;
@@ -100,4 +103,22 @@ TEST_CASE("Swapchain attachment usage must match the selected format",
     createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     CHECK(oxrsys::swapchain::ValidateCreateInfo(GraphicsApi::Vulkan, createInfo) ==
           XR_ERROR_FEATURE_UNSUPPORTED);
+}
+
+TEST_CASE("Swapchain mip count validation honors texture dimensions",
+          "[graphics][swapchain]")
+{
+    CHECK(oxrsys::swapchain::MaxMipCount(0, 16) == 0);
+    CHECK(oxrsys::swapchain::MaxMipCount(16, 0) == 0);
+    CHECK(oxrsys::swapchain::MaxMipCount(1, 1) == 1);
+    CHECK(oxrsys::swapchain::MaxMipCount(16, 16) == 5);
+    CHECK(oxrsys::swapchain::MaxMipCount(1920, 1200) == 11);
+
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(0, 16, 1));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(16, 16, 0));
+    CHECK(oxrsys::swapchain::IsValidMipCount(16, 16, 1));
+    CHECK(oxrsys::swapchain::IsValidMipCount(16, 16, 5));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(16, 16, 6));
+    CHECK(oxrsys::swapchain::IsValidMipCount(1920, 1200, 11));
+    CHECK_FALSE(oxrsys::swapchain::IsValidMipCount(1920, 1200, 12));
 }

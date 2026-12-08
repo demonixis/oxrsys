@@ -77,8 +77,8 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   `vkGetInstanceProcAddr` through `dlsym(RTLD_DEFAULT, ...)`.
 - `Session::EndFrame()` must remain non-blocking.
 - Session-state transitions driven by frame submission and by `xrRequestExitSession` share one
-  short-held mutex. A session that never ran a frame loop goes straight to `STOPPING` on an exit
-  request.
+  short-held mutex. An exit request moves a running session straight to `STOPPING`, whether or not
+  it ran a frame loop.
 - Encoded-frame dispatch is bounded and latest-frame-oriented. Replacing a pending frame must
   release its `FrameSource` resources; backpressure must never run in VideoToolbox callbacks or
   `Session::EndFrame()`.
@@ -89,6 +89,8 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   their rendered view into the runtime-owned texture before releasing it.
 - Vulkan swapchains accept `XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT` and create those images with
   `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`; Godot renders through an sRGB view of UNORM images.
+- Vulkan swapchains accept `XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT` and create those images with
+  `VK_IMAGE_USAGE_TRANSFER_DST_BIT`; OpenComposite copies each texture an OpenVR game submits into them.
 - Metal swapchains accept `XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT` and create those textures with
   `MTLTextureUsagePixelFormatView`; Godot's Metal driver renders through an sRGB/UNORM view of
   the swapchain texture.
@@ -120,6 +122,9 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   mid-stream, falls back to the in-process session and reclaims every in-flight frame's slot and
   drain lease. Helper sockets use `SO_NOSIGPIPE` and `MSG_NOSIGNAL`; the runtime must not install a
   process-wide `SIGPIPE` handler in the host application.
+- The runtime's sockets and both ends of the encoder helper's control socket and stderr pipe are
+  close-on-exec from creation: the runtime runs inside the host application, and a process the host
+  starts must not inherit them. The helper receives its ends only through its spawn file actions.
 - The helper is always `arm64`. Every package, universal and `x86_64` included, ships it at
   `runtime/oxrsys-encoder-helper` beside the runtime dylib, and packaging rejects any other slice
   set.

@@ -19,6 +19,7 @@ namespace
 
 constexpr const char* kOculusTouchProfile = "/interaction_profiles/oculus/touch_controller";
 constexpr const char* kTouchPlusPromotedProfile = "/interaction_profiles/meta/touch_plus_controller";
+constexpr const char* kTouchPlusExtensionProfile = "/interaction_profiles/meta/touch_controller_plus";
 constexpr const char* kSimpleControllerProfile = "/interaction_profiles/khr/simple_controller";
 constexpr const char* kHandInteractionProfile = "/interaction_profiles/ext/hand_interaction_ext";
 constexpr const char* kValveFrameProfile = "/interaction_profiles/valve/frame_controller_valve";
@@ -123,38 +124,55 @@ glm::vec3 JointVec3(const InputManager::StreamingHandState& handState, size_t in
 glm::quat BuildTrackedHandOrientation(InputManager::Hand hand,
                                       const InputManager::StreamingHandState& handState)
 {
+    // OpenXR XR_EXT_hand_tracking convention: -Z points distally along the
+    // metacarpals/fingers (+Z proximally toward the wrist), +Y points dorsally
+    // out the back of the hand (-Y out the palm), and +X completes a
+    // right-handed basis (little->index on left hand, index->little on right).
     glm::vec3 palm = JointVec3(handState, XR_HAND_JOINT_PALM_EXT);
     glm::vec3 wrist = JointVec3(handState, XR_HAND_JOINT_WRIST_EXT);
-    glm::vec3 indexBase = JointVec3(handState, XR_HAND_JOINT_INDEX_METACARPAL_EXT);
-    glm::vec3 littleBase = JointVec3(handState, XR_HAND_JOINT_LITTLE_METACARPAL_EXT);
 
-    glm::vec3 up = palm - wrist;
-    if (glm::dot(up, up) < 1e-6f)
+    glm::vec3 proximal = wrist - palm;
+    if (glm::dot(proximal, proximal) < 1e-6f)
     {
-        up = glm::vec3(0.0f, 1.0f, 0.0f);
+        proximal = glm::vec3(0.0f, 0.0f, 1.0f);
     }
-    up = glm::normalize(up);
+    proximal = glm::normalize(proximal);
 
-    glm::vec3 across = indexBase - littleBase;
-    if (glm::dot(across, across) < 1e-6f)
+    glm::vec3 indexRef = JointVec3(handState, XR_HAND_JOINT_INDEX_METACARPAL_EXT);
+    glm::vec3 littleRef = JointVec3(handState, XR_HAND_JOINT_LITTLE_METACARPAL_EXT);
+    if (handState.joints[XR_HAND_JOINT_INDEX_PROXIMAL_EXT].w > 0.0f &&
+        handState.joints[XR_HAND_JOINT_LITTLE_PROXIMAL_EXT].w > 0.0f)
     {
-        across = glm::vec3(1.0f, 0.0f, 0.0f);
-    }
-    across = glm::normalize(across);
-    if (hand == InputManager::Hand::Left)
-    {
-        across = -across;
+        glm::vec3 indexKnuckle = JointVec3(handState, XR_HAND_JOINT_INDEX_PROXIMAL_EXT);
+        glm::vec3 littleKnuckle = JointVec3(handState, XR_HAND_JOINT_LITTLE_PROXIMAL_EXT);
+        if (glm::dot(indexKnuckle - littleKnuckle, indexKnuckle - littleKnuckle) > 1e-6f)
+        {
+            indexRef = indexKnuckle;
+            littleRef = littleKnuckle;
+        }
     }
 
-    glm::vec3 forward = glm::cross(across, up);
-    if (glm::dot(forward, forward) < 1e-6f)
+    glm::vec3 approxRight = (hand == InputManager::Hand::Left)
+                                ? (indexRef - littleRef)
+                                : (littleRef - indexRef);
+    if (glm::dot(approxRight, approxRight) < 1e-6f)
     {
-        forward = glm::vec3(0.0f, 0.0f, -1.0f);
+        approxRight = glm::vec3(1.0f, 0.0f, 0.0f);
     }
-    forward = glm::normalize(forward);
-    across = glm::normalize(glm::cross(up, forward));
+    approxRight = glm::normalize(approxRight);
 
-    glm::mat3 basis(across, up, forward);
+    glm::vec3 dorsal = glm::cross(proximal, approxRight);
+    if (glm::dot(dorsal, dorsal) < 1e-6f)
+    {
+        glm::vec3 fallbackAxis = std::fabs(proximal.y) < 0.9f
+                                     ? glm::vec3(0.0f, 1.0f, 0.0f)
+                                     : glm::vec3(1.0f, 0.0f, 0.0f);
+        dorsal = glm::cross(proximal, fallbackAxis);
+    }
+    dorsal = glm::normalize(dorsal);
+    glm::vec3 right = glm::normalize(glm::cross(dorsal, proximal));
+
+    glm::mat3 basis(right, dorsal, proximal);
     return glm::normalize(glm::quat_cast(basis));
 }
 
@@ -205,6 +223,7 @@ void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
     trackingReceiver_ = receiver;
     if (receiver == nullptr)
     {
+        localReferenceCaptured_ = false;
         streamingControllerActive_.fill(false);
         for (auto& handState : streamingHands_)
         {
@@ -490,6 +509,7 @@ void InputManager::RecenterLocalReference()
         yaw = 0.0f;
     }
     localReferenceYaw_ = glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+    ++localReferenceGeneration_;
 }
 
 XrPosef InputManager::GetReferenceSpacePose(XrReferenceSpaceType referenceSpaceType) const
@@ -842,6 +862,12 @@ std::vector<std::string> InputManager::GetActiveInteractionProfiles(Hand hand) c
 
     if (IsControllerTrackingActive(hand))
     {
+        // XR_META_touch_controller_plus names the profile OpenXR 1.1 promoted as meta/touch_plus_controller.
+        // Apps that bind only the extension's name, as Unity's OpenXR plug-in does, would otherwise get Touch.
+        if (currentProfile == kTouchPlusPromotedProfile)
+        {
+            AddProfileIfMissing(profiles, kTouchPlusExtensionProfile);
+        }
         if (currentProfile.find("/interaction_profiles/meta/") == 0 ||
             currentProfile == kOculusTouchProfile || currentProfile == kValveFrameProfile)
         {

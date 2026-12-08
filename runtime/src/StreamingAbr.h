@@ -34,6 +34,11 @@ struct Sample
     uint32_t reprojectedFramesDelta = 0;
     uint32_t staleFrameReusesDelta = 0;
     uint32_t renderPoseFallbacksDelta = 0;
+    uint32_t udpRetransmitsDelta = 0;
+    float appSubmittedFps = 0.0f;
+    uint32_t targetRefreshRateHz = 0;
+    float reportIntervalSeconds = 1.0f;
+    bool isUsbTransport = false;
 };
 
 struct Decision
@@ -120,11 +125,12 @@ public:
             return decision;
         }
 
-        samples_.push_back(sample);
+        samples_.push_back(NormalizeSample(sample));
         if (samples_.size() > kWindowSize)
         {
             samples_.pop_front();
         }
+        const Sample& normalized = samples_.back();
 
         const float averageLatencyMs = Average([](const Sample& item) {
             return item.totalClientLatencyMs;
@@ -139,29 +145,46 @@ public:
             return static_cast<float>(item.staleFrameReusesDelta);
         });
 
-        const bool immediateRecovery =
-            sample.keyframeRequestsDelta > 0 ||
-            sample.videoSendDroppedFramesDelta > 1 ||
-            sample.encoderDroppedFramesDelta > 0 ||
-            sample.displayedFrameAgeMs >= kRecoveryFrameAgeMs ||
-            sample.reprojectedFramesDelta >= kRecoveryReprojectedFrames ||
-            sample.staleFrameReusesDelta >= kRecoveryStaleReuses;
-        const bool constrained =
-            immediateRecovery ||
-            averageLatencyMs >= kConstrainedLatencyMs ||
-            averageFrameAgeMs >= kConstrainedFrameAgeMs ||
-            averageReprojectedFrames >= kConstrainedReprojectedFrames ||
-            averageStaleReuses >= kConstrainedStaleReuses ||
-            sample.renderPoseFallbacksDelta >= kConstrainedFallbacks;
+        const bool transportRecovery =
+            normalized.keyframeRequestsDelta > 0 ||
+            normalized.videoSendDroppedFramesDelta > 1 ||
+            normalized.encoderDroppedFramesDelta > 0 ||
+            normalized.udpRetransmitsDelta >= kRecoveryUdpRetransmits;
+        const bool transportConstrained =
+            transportRecovery ||
+            normalized.udpRetransmitsDelta > 0 ||
+            averageLatencyMs >= kConstrainedLatencyMs;
+
+        // Lossless USB links (usb_ncm, usb_adb) do not suffer radio congestion:
+        // do not drop bitrate solely from headset reprojection/stale-reuse
+        // counters when transport loss and latency are clean.
+        const bool immediateRecovery = sample.isUsbTransport
+            ? transportRecovery
+            : (transportRecovery ||
+               normalized.displayedFrameAgeMs >= kRecoveryFrameAgeMs ||
+               normalized.reprojectedFramesDelta >= kRecoveryReprojectedFrames ||
+               normalized.staleFrameReusesDelta >= kRecoveryStaleReuses);
+        const bool constrained = sample.isUsbTransport
+            ? transportConstrained
+            : (immediateRecovery ||
+               transportConstrained ||
+               averageFrameAgeMs >= kConstrainedFrameAgeMs ||
+               averageReprojectedFrames >= kConstrainedReprojectedFrames ||
+               averageStaleReuses >= kConstrainedStaleReuses ||
+               normalized.renderPoseFallbacksDelta >= kConstrainedFallbacks);
 
         state_ = immediateRecovery ? State::Recovery : (constrained ? State::Constrained : State::Stable);
+
+        const uint32_t minBitrateForLink = sample.isUsbTransport
+            ? std::min(maxBitrateMbps_, std::max(kMinBitrateMbps, maxBitrateMbps_ / 2u))
+            : kMinBitrateMbps;
 
         uint32_t nextBitrate = currentBitrateMbps_;
         if (state_ == State::Recovery || state_ == State::Constrained)
         {
             stableWindows_ = 0;
             const uint32_t numerator = state_ == State::Recovery ? 80u : 90u;
-            nextBitrate = std::max(currentBitrateMbps_ * numerator / 100u, kMinBitrateMbps);
+            nextBitrate = std::max(currentBitrateMbps_ * numerator / 100u, minBitrateForLink);
             minimumProfileHoldWindows_ = std::max(minimumProfileHoldWindows_, kMinimumProfileHoldWindows);
         }
         else
@@ -206,6 +229,41 @@ private:
     static constexpr uint32_t kRecoveryReprojectedFrames = 12;
     static constexpr uint32_t kRecoveryStaleReuses = 18;
     static constexpr uint32_t kConstrainedFallbacks = 2;
+    static constexpr uint32_t kRecoveryUdpRetransmits = 8;
+
+    static Sample NormalizeSample(const Sample& raw)
+    {
+        Sample adjusted = raw;
+        if (raw.appSubmittedFps > 0.0f && raw.targetRefreshRateHz > 0)
+        {
+            const float targetHz = static_cast<float>(raw.targetRefreshRateHz);
+            if (raw.appSubmittedFps < targetHz * 0.95f)
+            {
+                // Separate app-GPU-bound frame starvation from transport pressure:
+                // when the app submits below headset refresh rate, subtract the
+                // expected frame shortfall and extra inter-frame display age.
+                const float intervalSeconds = std::clamp(raw.reportIntervalSeconds, 0.25f, 5.0f);
+                const float shortfallFrames =
+                    std::max(0.0f, (targetHz - raw.appSubmittedFps) * intervalSeconds);
+                const uint32_t explainedShortfall =
+                    static_cast<uint32_t>(shortfallFrames * 1.15f + 2.0f);
+                adjusted.reprojectedFramesDelta = raw.reprojectedFramesDelta > explainedShortfall
+                    ? raw.reprojectedFramesDelta - explainedShortfall
+                    : 0u;
+                adjusted.staleFrameReusesDelta = raw.staleFrameReusesDelta > explainedShortfall
+                    ? raw.staleFrameReusesDelta - explainedShortfall
+                    : 0u;
+
+                const float appFramePeriodMs = 1000.0f / std::max(raw.appSubmittedFps, 1.0f);
+                const float displayFramePeriodMs = 1000.0f / targetHz;
+                const float cadenceAgeExcessMs =
+                    std::clamp(appFramePeriodMs - displayFramePeriodMs, 0.0f, 60.0f);
+                adjusted.displayedFrameAgeMs =
+                    std::max(0.0f, raw.displayedFrameAgeMs - cadenceAgeExcessMs);
+            }
+        }
+        return adjusted;
+    }
 
     template <typename Getter>
     float Average(Getter getter) const

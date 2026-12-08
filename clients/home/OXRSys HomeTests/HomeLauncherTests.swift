@@ -67,22 +67,92 @@ final class HomeLauncherTests: XCTestCase {
         try expect(merged.first?.source == .manual, "Expected merged app to stay manual")
     }
 
-    func testTerminalScriptQuoting() throws {
+    func testLaunchArgumentsPersistenceWithLegacyStore() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storeURL = root.appendingPathComponent("launcher_apps.json")
+        try Data("""
+        {
+          "manualApps": [{
+            "name": "Game",
+            "bundlePath": "/Applications/Game.app",
+            "executablePath": "/Applications/Game.app/Contents/MacOS/Game",
+            "kind": "custom",
+            "source": "manual",
+            "lastSeen": "2026-01-01T00:00:00Z"
+          }],
+          "hiddenAutomaticAppPaths": ["/Applications/Hidden.app"]
+        }
+        """.utf8).write(to: storeURL)
+
+        var store = LauncherAppPersistence.load(from: storeURL.path)
+        let game = try XCTUnwrap(store.manualApps.first)
+        XCTAssertNil(store.launchArgumentsByAppID)
+        let hiddenPaths = store.hiddenAutomaticAppPaths
+        let arguments = #"--vr --profile "My Profile""#
+        store.setLaunchArguments(arguments, for: game.id)
+        let otherAppID = "/Applications/Other.app"
+        store.setLaunchArguments("--other", for: otherAppID)
+        try LauncherAppPersistence.save(store, to: storeURL.path)
+
+        store = LauncherAppPersistence.load(from: storeURL.path)
+        XCTAssertEqual(store.manualApps, [game])
+        XCTAssertEqual(store.hiddenAutomaticAppPaths, hiddenPaths)
+        XCTAssertEqual(store.launchArgumentsByAppID?[game.id], arguments)
+        store.setLaunchArguments(nil, for: game.id)
+        try LauncherAppPersistence.save(store, to: storeURL.path)
+        XCTAssertEqual(LauncherAppPersistence.load(from: storeURL.path).launchArgumentsByAppID, [otherAppID: "--other"])
+    }
+
+    func testLaunchArgumentParsing() throws {
+        XCTAssertEqual(try LauncherArguments.parse("  \t\n"), [])
+        XCTAssertEqual(
+            try LauncherArguments.parse(#"--vr --profile="My Profile" '一 二' a\ b "" "say \"hi\"" "a\b" 'c\d' $HOME *"#),
+            ["--vr", "--profile=My Profile", "一 二", "a b", "", "say \"hi\"", #"a\b"#, #"c\d"#, "$HOME", "*"]
+        )
+        for invalid in ["--profile 'My Profile", "--profile \"My Profile", "--profile tail\\", "--profile a\0b"] {
+            XCTAssertThrowsError(try LauncherArguments.parse(invalid))
+        }
+    }
+
+    func testTerminalScriptPassesLiteralArguments() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundleURL = root.appendingPathComponent("Quoted App.app", isDirectory: true)
+        try makeAppBundle(at: bundleURL, bundleIdentifier: "test.quoted", bundleName: "Quoted App", executableName: "it'works")
+        let executableURL = bundleURL.appendingPathComponent("Contents/MacOS/it'works")
+        try makeExecutableScript(at: executableURL, contents: #"""
+        #!/bin/zsh
+        printf '%s\0' "$XR_RUNTIME_JSON" "$@"
+        """#)
         let app = LauncherApp(
             name: "Quoted App",
             bundleIdentifier: nil,
-            bundlePath: "/Applications/Quoted App.app",
-            executablePath: "/Applications/Quoted App.app/Contents/MacOS/it'works",
+            bundlePath: bundleURL.path,
+            executablePath: executableURL.path,
             kind: .custom,
             source: .manual,
             lastSeen: Date()
         )
-        let script = TerminalLaunchScriptBuilder.script(
-            app: app,
-            runtimeManifestPath: "/tmp/Runtime's/oxrsys-runtime.json"
-        )
-        try expect(script.contains("export XR_RUNTIME_JSON='/tmp/Runtime'\\''s/oxrsys-runtime.json'"), "Expected quoted runtime path")
-        try expect(script.contains("exec '/Applications/Quoted App.app/Contents/MacOS/it'\\''works'"), "Expected quoted executable path")
+        let runtimeManifestPath = "/tmp/Runtime's/oxrsys-runtime.json"
+        let arguments = try LauncherArguments.parse(#"""
+        --vr --profile "My Profile" "it's literal" '$(printf wrong)' ; * ""
+        """#)
+        let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: runtimeManifestPath, arguments: arguments)
+        let scriptURL = root.appendingPathComponent("launch.command")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [scriptURL.path]
+        process.standardOutput = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(data, Data("\(runtimeManifestPath)\0--vr\0--profile\0My Profile\0it's literal\0$(printf wrong)\0;\0*\0\0".utf8))
     }
 
     func testQuestUsbDeviceParsing() throws {
@@ -604,6 +674,134 @@ final class HomeLauncherTests: XCTestCase {
         """.utf8))
         try expect(activity?.transport == .usbNcm, "Expected USB network activity transport")
         try expect(activity?.stateDisplayName == "Streaming (USB Network)", "Expected USB network display state")
+    }
+
+    func testAvpUsbConnectionPhase() throws {
+        let reachable = AVPUSBLinkStatus(
+            isReachable: true,
+            hostAddress: "169.254.34.86",
+            interfaceName: "en17",
+            message: "reachable"
+        )
+        let unreachable = AVPUSBLinkStatus.disconnected("169.254.34.86", message: "unreachable")
+        let streaming = HomeRuntimeActivity(state: .streaming, deviceType: .visionPro)
+
+        try expect(
+            AVPUSBStatus.resolve(isTesting: false, linkStatus: reachable, runtimeActivity: .idle).linkPhase
+                == .linkReachable,
+            "Expected a successful ping to be only 'USB link reachable'"
+        )
+        try expect(
+            AVPUSBConnectionPhase.linkReachable.pillTitle == "USB link reachable"
+                && AVPUSBStatus.resolve(isTesting: false, linkStatus: reachable, runtimeActivity: .idle)
+                    .isVisionProStreaming == false,
+            "Expected a reachable link alone not to count as Vision Pro streaming"
+        )
+        try expect(
+            AVPUSBStatus.resolve(isTesting: false, linkStatus: unreachable, runtimeActivity: .idle).linkPhase
+                == .linkUnreachable,
+            "Expected a failed ping to be 'USB link unreachable'"
+        )
+        try expect(
+            AVPUSBConnectionPhase.linkUnreachable.pillTitle == "USB link unreachable",
+            "Expected 'USB link unreachable' title"
+        )
+        try expect(
+            AVPUSBStatus.resolve(isTesting: true, linkStatus: unreachable, runtimeActivity: .idle).linkPhase
+                == .testing,
+            "Expected an active test to show Testing"
+        )
+
+        // Vision Pro streaming is shown separately from USB link health.
+        let streamingWithCable = AVPUSBStatus.resolve(isTesting: false, linkStatus: reachable, runtimeActivity: streaming)
+        try expect(
+            streamingWithCable.isVisionProStreaming && streamingWithCable.linkPhase == .linkReachable,
+            "Expected Vision Pro streaming shown alongside USB link reachable"
+        )
+
+        // Streaming over Wi-Fi with the cable unplugged shows both 'Vision Pro streaming' and 'USB link unreachable'.
+        let wifiStreaming = HomeRuntimeActivity(state: .streaming, transport: .wifi, deviceType: .visionPro)
+        let unplugged = AVPUSBStatus.resolve(isTesting: false, linkStatus: unreachable, runtimeActivity: wifiStreaming)
+        try expect(unplugged.isVisionProStreaming, "Expected Vision Pro streaming over Wi-Fi to be reported")
+        try expect(unplugged.streamingPillTitle == "Vision Pro streaming", "Expected 'Vision Pro streaming' title")
+        try expect(unplugged.linkPhase == .linkUnreachable, "Expected 'USB link unreachable' to be reported separately")
+        try expect(unplugged.linkPhase.pillTitle == "USB link unreachable", "Expected 'USB link unreachable' title")
+        try expect(
+            AVPUSBStatus.visionProStreamingPillTitle == "Vision Pro streaming",
+            "Expected 'Vision Pro streaming' title"
+        )
+
+        // Only show 'Vision Pro streaming' when the runtime identifies the device as a Vision Pro.
+        let questStreaming = HomeRuntimeActivity(state: .streaming, deviceType: .quest)
+        let quest = AVPUSBStatus.resolve(isTesting: false, linkStatus: reachable, runtimeActivity: questStreaming)
+        try expect(!quest.isVisionProStreaming, "Expected a Quest session not to count as Vision Pro streaming")
+        try expect(quest.streamingPillTitle == nil, "Expected no streaming pill for a Quest session")
+        try expect(quest.linkPhase == .linkReachable, "Expected Quest streaming not to affect USB link health")
+        let unknownDevice = AVPUSBStatus.resolve(
+            isTesting: false,
+            linkStatus: reachable,
+            runtimeActivity: HomeRuntimeActivity(state: .streaming, deviceType: .unknown)
+        )
+        try expect(!unknownDevice.isVisionProStreaming, "Expected an unknown device not to count as Vision Pro streaming")
+        let noDeviceType = AVPUSBStatus.resolve(
+            isTesting: false,
+            linkStatus: reachable,
+            runtimeActivity: HomeRuntimeActivity(state: .streaming)
+        )
+        try expect(!noDeviceType.isVisionProStreaming, "Expected a missing device type not to count as Vision Pro streaming")
+        let idleStatus = AVPUSBStatus.resolve(isTesting: false, linkStatus: unreachable, runtimeActivity: .idle)
+        try expect(!idleStatus.isVisionProStreaming && idleStatus.streamingPillTitle == nil, "Expected no streaming pill when idle")
+    }
+
+    func testAvpUsbNetworkStatusParsing() throws {
+        let route = """
+        route to: 169.254.34.86
+        destination: 169.254.0.0
+        interface: en17
+        """
+        try expect(
+            AVPUSBEthernetLink.interfaceName(fromRoute: route) == "en17",
+            "Expected route interface parsing"
+        )
+
+        let hardwarePorts = """
+        Hardware Port: Wi-Fi
+        Device: en0
+        Ethernet Address: aa:bb:cc:dd:ee:ff
+
+        Hardware Port: Vision Pro
+        Device: en17
+        Ethernet Address: 12:f9:c3:45:1c:9d
+        """
+        let hardwarePort = AVPUSBEthernetLink.hardwarePortName(for: "en17", in: hardwarePorts)
+        try expect(hardwarePort == "Vision Pro", "Expected Vision Pro USB Ethernet interface lookup")
+        try expect(
+            AVPUSBEthernetLink.isUsbEthernetPort(hardwarePort ?? ""),
+            "Expected Vision Pro interface to be identified as USB Ethernet"
+        )
+        try expect(
+            !AVPUSBEthernetLink.isUsbEthernetPort("Wi-Fi"),
+            "Expected Wi-Fi not to be identified as USB Ethernet"
+        )
+
+        try expect(
+            AVPUSBEthernetLink.hardwarePortName(for: "en99", in: hardwarePorts) == nil,
+            "Expected unknown device to have no hardware port"
+        )
+        try expect(
+            AVPUSBEthernetLink.hardwarePortName(for: "lo0", in: hardwarePorts) == nil,
+            "Expected loopback to be missing from the hardware port inventory"
+        )
+        try expect(
+            AVPUSBEthernetLink.interfaceName(
+                fromRoute: "route to: 169.254.34.86\ndestination: 169.254.0.0"
+            ) == nil,
+            "Expected missing interface line to yield nil"
+        )
+        try expect(
+            AVPUSBEthernetLink.isUsbEthernetPort("USB 10/100/1000 LAN"),
+            "Expected generic USB LAN adapter to be identified as USB Ethernet"
+        )
     }
 
     func testUsbNetworkMacConfigurationParsing() throws {

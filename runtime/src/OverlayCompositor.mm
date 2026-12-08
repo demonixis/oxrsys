@@ -168,7 +168,7 @@ OverlayCompositor::~OverlayCompositor()
     }
 }
 
-void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat)
+void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat, bool underlay)
 {
     id<MTLDevice> device = (id<MTLDevice>)deviceHandle;
     if (device_ != nullptr && device_ != deviceHandle)
@@ -197,7 +197,8 @@ void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat)
         return nullptr;
     }
 
-    auto existing = pipelines_.find(pixelFormat);
+    const auto key = std::make_pair(pixelFormat, underlay);
+    auto existing = pipelines_.find(key);
     if (existing != pipelines_.end())
     {
         return existing->second;
@@ -220,6 +221,8 @@ void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat)
         MTLSamplerDescriptor* samplerDesc = [[MTLSamplerDescriptor alloc] init];
         samplerDesc.minFilter = MTLSamplerMinMagFilterLinear;
         samplerDesc.magFilter = MTLSamplerMinMagFilterLinear;
+        samplerDesc.mipFilter = MTLSamplerMipFilterLinear;
+        samplerDesc.maxAnisotropy = 8;
         samplerDesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
         samplerDesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
         sampler_ = (void*)[device newSamplerStateWithDescriptor:samplerDesc];
@@ -243,10 +246,23 @@ void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat)
     color.blendingEnabled = YES;
     color.rgbBlendOperation = MTLBlendOperationAdd;
     color.alphaBlendOperation = MTLBlendOperationAdd;
-    color.sourceRGBBlendFactor = MTLBlendFactorOne;
-    color.sourceAlphaBlendFactor = MTLBlendFactorOne;
-    color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-    color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    if (underlay)
+    {
+        // Destination-Over: composites underlays beneath the already-rendered
+        // source-alpha projection layer: out = dst + (1 - dst.a) * src.
+        // Drawing underlays front-to-back reproduces exact back-to-front OVER order.
+        color.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorOne;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
+    else
+    {
+        color.sourceRGBBlendFactor = MTLBlendFactorOne;
+        color.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
 
     NSError* error = nil;
     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
@@ -255,13 +271,15 @@ void* OverlayCompositor::PipelineFor(void* deviceHandle, uint64_t pixelFormat)
     [fragmentFunction release];
     if (pipeline == nil)
     {
-        spdlog::error("OverlayCompositor: failed to create the overlay pipeline for format {}: {}",
+        spdlog::error("OverlayCompositor: failed to create the {} pipeline for format {}: {}",
+                      underlay ? "underlay" : "overlay",
                       pixelFormat, error != nil ? error.localizedDescription.UTF8String : "unknown error");
         failed_ = true;
         return nullptr;
     }
-    pipelines_[pixelFormat] = (void*)pipeline;
-    spdlog::info("OverlayCompositor: overlay pipeline ready for format {}", pixelFormat);
+    pipelines_[key] = (void*)pipeline;
+    spdlog::info("OverlayCompositor: {} pipeline ready for format {}",
+                 underlay ? "underlay" : "overlay", pixelFormat);
     return (void*)pipeline;
 }
 
@@ -279,10 +297,36 @@ int OverlayCompositor::Draw(void* commandBufferHandle, void* targetHandle, uint3
         return -1;
     }
 
+    bool hasUnderlay = false;
+    bool hasOverlay = false;
+    for (const auto& layer : overlays)
+    {
+        if ((layer.eyeMask & (1u << eyeIndex)) == 0)
+        {
+            continue;
+        }
+        if (layer.underlay)
+        {
+            hasUnderlay = true;
+        }
+        else
+        {
+            hasOverlay = true;
+        }
+    }
+    if (!hasUnderlay && !hasOverlay)
+    {
+        return 0;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
-    id<MTLRenderPipelineState> pipeline =
-        (id<MTLRenderPipelineState>)PipelineFor((void*)commandBuffer.device, (uint64_t)target.pixelFormat);
-    if (pipeline == nil)
+    id<MTLRenderPipelineState> underlayPipeline = hasUnderlay
+        ? (id<MTLRenderPipelineState>)PipelineFor((void*)commandBuffer.device, (uint64_t)target.pixelFormat, true)
+        : nil;
+    id<MTLRenderPipelineState> overlayPipeline = hasOverlay
+        ? (id<MTLRenderPipelineState>)PipelineFor((void*)commandBuffer.device, (uint64_t)target.pixelFormat, false)
+        : nil;
+    if ((hasUnderlay && underlayPipeline == nil) || (hasOverlay && overlayPipeline == nil))
     {
         return -1;
     }
@@ -296,22 +340,20 @@ int OverlayCompositor::Draw(void* commandBufferHandle, void* targetHandle, uint3
     {
         return -1;
     }
-    [encoder setRenderPipelineState:pipeline];
     [encoder setCullMode:MTLCullModeNone];
     [encoder setFragmentSamplerState:(id<MTLSamplerState>)sampler_ atIndex:0];
 
     const bool targetIsLinear = IsSrgbTextureFormat(static_cast<uint64_t>(target.pixelFormat));
     int drawn = 0;
-    for (const auto& overlay : overlays)
-    {
+    auto drawLayer = [&](const FrameOverlayLayer& overlay) {
         if ((overlay.eyeMask & (1u << eyeIndex)) == 0)
         {
-            continue;
+            return;
         }
         id<MTLTexture> image = (id<MTLTexture>)overlay.image.GetImage();
         if (image == nil || image.width == 0 || image.height == 0)
         {
-            continue;
+            return;
         }
 
         OverlayUniforms u = {};
@@ -354,6 +396,29 @@ int OverlayCompositor::Draw(void* commandBufferHandle, void* targetHandle, uint3
         [encoder setFragmentTexture:image atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:u.columns * 6];
         ++drawn;
+    };
+
+    if (hasUnderlay)
+    {
+        [encoder setRenderPipelineState:underlayPipeline];
+        for (auto it = overlays.rbegin(); it != overlays.rend(); ++it)
+        {
+            if (it->underlay)
+            {
+                drawLayer(*it);
+            }
+        }
+    }
+    if (hasOverlay)
+    {
+        [encoder setRenderPipelineState:overlayPipeline];
+        for (const auto& overlay : overlays)
+        {
+            if (!overlay.underlay)
+            {
+                drawLayer(overlay);
+            }
+        }
     }
     [encoder endEncoding];
     return drawn;

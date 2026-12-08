@@ -2,12 +2,15 @@
 
 import SwiftUI
 import UniformTypeIdentifiers
+import Darwin
 
 struct ContentView: View {
     @ObservedObject var model: HomeAppModel
     @ObservedObject var preferences: HomePreferences
     @Environment(\.openWindow) private var openWindow
-
+    @State private var isErrorAlertPresented = false
+    @State private var networkAddresses: [InterfaceAddress] = []
+    
     private var selectedLogApp: LauncherApp? {
         guard let selectedLogAppID = model.selectedLogAppID else {
             return nil
@@ -36,6 +39,43 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
+            VStack(alignment: .leading, spacing: 8) {
+                
+                Divider()
+                
+                HStack {
+                    Text("Mac USB-Ethernet Address for AVP (Hostname)")
+                        .font(.headline)
+
+                    Spacer()
+
+                    Button {
+                        refreshNetworkAddresses()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Refresh network addresses")
+                }
+
+                if networkAddresses.isEmpty {
+                    Text("No network addresses found")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(networkAddresses) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.address)
+                                .font(.system(.body, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                Divider()
+                
+            }.padding(.horizontal, 20)
+             .padding(.bottom, 8)
+
             TabView(selection: $model.selectedTab) {
                 appsTab
                     .tag(HomeTab.apps)
@@ -63,20 +103,24 @@ struct ContentView: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 20)
         }
-        .frame(minWidth: 980, minHeight: 720)
+        .frame(minWidth: 1270, minHeight: 720)
         .task {
             model.presentRuntimeSetupGuidanceIfNeeded()
         }
-        .alert("Error", isPresented: Binding(
-            get: { model.errorMessage != nil },
-            set: { newValue in
-                if !newValue {
-                    model.errorMessage = nil
-                }
-            })
-        ) {
-            Button("OK", role: .cancel) {
+        .onAppear {
+            isErrorAlertPresented = model.errorMessage != nil
+        }
+        .onChange(of: model.errorMessage) { _, errorMessage in
+            isErrorAlertPresented = errorMessage != nil
+        }
+        .onChange(of: isErrorAlertPresented) { _, isPresented in
+            if !isPresented {
                 model.errorMessage = nil
+            }
+        }
+        .alert("Error", isPresented: $isErrorAlertPresented) {
+            Button("OK", role: .cancel) {
+                isErrorAlertPresented = false
             }
         } message: {
             Text(model.errorMessage ?? "")
@@ -182,6 +226,88 @@ struct ContentView: View {
                 .stroke(Color.secondary.opacity(0.18))
         )
     }
+    
+    /// Returns the numeric IPv4 and IPv6 addresses assigned to local interfaces.
+    private struct InterfaceAddress: Identifiable {
+        let id: String
+        let interface: String
+        let address: String
+    }
+
+    private func getAllInterfaceAddresses() -> [InterfaceAddress] {
+        var addresses: [InterfaceAddress] = []
+        var interfaceList: UnsafeMutablePointer<ifaddrs>?
+
+        guard getifaddrs(&interfaceList) == 0, let firstInterface = interfaceList else {
+            return []
+        }
+        defer {
+            freeifaddrs(interfaceList)
+        }
+
+        for pointer in sequence(first: firstInterface, next: { $0.pointee.ifa_next }) {
+            let interface = pointer.pointee
+            guard let socketAddress = interface.ifa_addr else { continue }
+
+            let family = socketAddress.pointee.sa_family
+            guard family == UInt8(AF_INET) else {
+                continue
+            }
+
+            let interfaceName = String(cString: interface.ifa_name)
+
+            // Loopback und WLAN ausschließen
+            if interfaceName == "lo0" || interfaceName == "en0" {
+                continue
+            }
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                socketAddress,
+                socklen_t(socketAddress.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+
+            guard result == 0 else { continue }
+            let address = String(cString: hostname)
+            addresses.append(
+                InterfaceAddress(
+                    id: "\(interfaceName)-\(address)",
+                    interface: interfaceName,
+                    address: address
+                )
+            )
+        }
+
+        return addresses.sorted {
+            if $0.interface == $1.interface {
+                return $0.address < $1.address
+            }
+            return $0.interface < $1.interface
+        }
+    }
+    
+    private func refreshNetworkAddresses() {
+        networkAddresses = getAllInterfaceAddresses()
+    }
+
+    private func transportPillColor(readiness: HomeTransportReadiness) -> Color {
+        readiness.isReady ? .green : .red
+    }
+
+    private func avpUsbLinkPillColor(_ phase: AVPUSBConnectionPhase) -> Color {
+        switch phase {
+        case .linkReachable:
+            return .blue
+        case .testing:
+            return .orange
+        case .linkUnreachable:
+            return .red
+        }
+    }
 
     private var macAddressesRow: some View {
         HStack(spacing: 10) {
@@ -228,19 +354,33 @@ struct ContentView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 190)
+            .frame(width: 240)
 
-            StatusPill(
-                title: readiness.isReady ? "Ready" : "Action needed",
-                color: readiness.isReady ? .green : .red
-            )
+            if model.mainTransportSelection == .avpUsb {
+                avpUsbStatusPills
+            } else {
+                StatusPill(
+                    title: readiness.isReady ? "Ready" : "Action needed",
+                    color: transportPillColor(readiness: readiness)
+                ).frame(width: 70)
+            }
 
             Text(readiness.message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: 280, alignment: .leading)
+                .frame(minWidth: 85)
+
+            if model.mainTransportSelection == .avpUsb {
+                TextField("Vision Pro IP", text: Binding(
+                    get: { model.avpUsbLink.hostAddress },
+                    set: { model.setAvpUsbHostAddress($0) }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 140)
+                .help("IPv4 address of the Vision Pro on USB Ethernet")
+            }
 
             if readiness.canConfigureUsb {
                 Button {
@@ -256,6 +396,17 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 360, alignment: .leading)
+    }
+
+    /// Vision Pro streaming status, shown separately from USB link health.
+    private var avpUsbStatusPills: some View {
+        let status = model.avpUsbStatus
+        return HStack(spacing: 8) {
+            if let streamingTitle = status.streamingPillTitle {
+                StatusPill(title: streamingTitle, color: .green)
+            }
+            StatusPill(title: status.linkPhase.pillTitle, color: avpUsbLinkPillColor(status.linkPhase))
+        }
     }
 
     private var appsTab: some View {
@@ -988,6 +1139,7 @@ struct ContentView: View {
 private struct LauncherAppCard: View {
     let app: LauncherApp
     @ObservedObject var model: HomeAppModel
+    @State private var isEditingLaunchArguments = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1012,6 +1164,14 @@ private struct LauncherAppCard: View {
                 }
 
                 Spacer()
+
+                Button {
+                    isEditingLaunchArguments = true
+                } label: {
+                    Label("Launch Arguments", systemImage: "slider.horizontal.3")
+                        .labelStyle(.iconOnly)
+                }
+                .help("Edit launch arguments")
             }
 
             HStack(spacing: 8) {
@@ -1068,6 +1228,61 @@ private struct LauncherAppCard: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(model.isAppRunning(app) ? Color.green.opacity(0.6) : Color.secondary.opacity(0.18))
         )
+        .sheet(isPresented: $isEditingLaunchArguments) {
+            LauncherArgumentsEditor(app: app, model: model)
+        }
+    }
+}
+
+private struct LauncherArgumentsEditor: View {
+    let app: LauncherApp
+    let model: HomeAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var arguments: String
+    @State private var errorMessage: String?
+
+    init(app: LauncherApp, model: HomeAppModel) {
+        self.app = app
+        self.model = model
+        _arguments = State(initialValue: model.launchArguments(for: app))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Launch Arguments for \(app.name)")
+                .font(.headline)
+            TextField("Launch arguments", text: $arguments, prompt: Text(#"--vr --profile "My Profile""#))
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+            Text("Use quotes around values with spaces. Leave blank to clear the arguments.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    do {
+                        try model.saveLaunchArguments(arguments, for: app)
+                        dismiss()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
     }
 }
 

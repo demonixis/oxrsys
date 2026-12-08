@@ -247,10 +247,12 @@ private:
     std::atomic_bool clientSupportsFoveationEyeCenter_{false};
     std::atomic_bool clientSupportsStreamReconfigure_{false};
     std::atomic_bool clientSupportsMixedRealityPassthrough_{false};
+    std::atomic_bool clientSupportsMixedRealityAlpha_{false};
     std::atomic_bool clientSupportsSpatialEntity_{false};
     std::atomic_bool clientSupportsControlReplies_{false};
     std::atomic<int64_t> lastVideoSentNs_{0};
     int64_t lastStreamIdleSentNs_ = 0; // control thread only
+    std::atomic_bool appSubmittedAlphaBlendFrame_{false};
     std::atomic<oxr::protocol::VideoCodec> activeVideoCodec_{oxr::protocol::VideoCodec::H265};
     std::atomic<uint32_t> targetRefreshRateHz_{90};
     std::atomic<float> clientPipelineLatencyMs_{18.0f};
@@ -265,6 +267,9 @@ private:
     uint32_t lastKeyframeRequestCountForAbr_ = 0;
     uint32_t lastVideoSendDroppedFrameCountForAbr_ = 0;
     uint32_t lastEncoderDroppedFrameCountForAbr_ = 0;
+    uint64_t lastUdpRetransmitsForAbr_ = 0;
+    uint64_t lastSubmittedFrameCountForAbr_ = 0;
+    int64_t lastAbrReportTimeNs_ = 0;
     oxrsys::streaming_abr::Controller abrController_;
     std::mutex abrStateMutex_;
     std::string abrModeName_ = "bitrate";
@@ -303,6 +308,7 @@ private:
     bool wifiEnabled_ = true;
     bool usbAdbEnabled_ = true;
     std::atomic_bool clientUsesUsbAdb_{false};
+    std::atomic_bool clientUsesUsbNetwork_{false};
 
     // Client info
     std::string clientIp_;
@@ -333,6 +339,7 @@ private:
     oxrsys::KeyframeRequestCoalescer keyframeCoalescer_; // guarded by keyframeMutex_
     std::atomic<uint32_t> requestKeyframeTotalForAbr_{0};
     std::atomic<uint32_t> encoderDroppedFramesTotalForAbr_{0};
+    std::atomic<uint64_t> submittedFramesTotalForAbr_{0};
     std::atomic<uint32_t> videoSendQueueDepthMax_{0};
     std::atomic<uint32_t> videoSendDroppedFrames_{0};
     std::atomic<uint32_t> videoSendDroppedFramesTotalForAbr_{0};

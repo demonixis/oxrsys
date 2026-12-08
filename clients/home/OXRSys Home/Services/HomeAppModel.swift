@@ -77,6 +77,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private let runtimeManifestPathKey = "runtimeManifestPath"
     private let adbModeKey = "adbMode"
     private let customAdbPathKey = "customAdbPath"
+    let avpUsbLink = AVPUSBEthernetLinkModel()
+    private var avpUsbLinkObserver: AnyCancellable?
     private let launcherScanner = LauncherAppScanner()
     private let maxLogCharacters = 30_000
     private var launcherStore = LauncherAppsStore()
@@ -106,6 +108,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     init() {
         runtimeManifestPath = defaults.string(forKey: runtimeManifestPathKey) ?? SourceDefaults.defaultRuntimeManifestPath()
         customAdbPath = defaults.string(forKey: customAdbPathKey) ?? ""
+        avpUsbLinkObserver = avpUsbLink.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        if avpUsbLink.isSelected {
+            mainTransportOverride = .avpUsb
+        }
         if let rawMode = defaults.string(forKey: adbModeKey),
            let storedMode = HomeAdbMode(rawValue: rawMode) {
             adbMode = storedMode
@@ -113,6 +121,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             adbMode = .custom
         }
         loadAll()
+        if mainTransportSelection == .avpUsb {
+            testAvpUsbConnection()
+        }
         configureUsbOnStartupIfNeeded()
         startPolling()
     }
@@ -200,6 +211,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 return .usbAdb
             case .usbNcm:
                 return .usbNetwork
+            case .avpUsb:
+                return .avpUsb
             case nil:
                 break
             }
@@ -274,7 +287,22 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 message: usbNetworkStatus.message,
                 canConfigureUsb: !usbNetworkStatus.isReady
             )
+        case .avpUsb:
+            return HomeTransportReadiness(
+                isReady: avpUsbStatus.isVisionProStreaming,
+                message: avpUsbLink.status.message
+            )
         }
+    }
+
+    /// Vision Pro streaming comes from the runtime's session status; a ping only proves the USB link is reachable.
+    /// Streaming and USB link health are reported separately.
+    var avpUsbStatus: AVPUSBStatus {
+        AVPUSBStatus.resolve(
+            isTesting: avpUsbLink.isTesting,
+            linkStatus: avpUsbLink.status,
+            runtimeActivity: runtimeActivity
+        )
     }
 
     var latestRuntimeStats: HomeRuntimeStreamingStats? {
@@ -472,6 +500,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         if mainTransportSelection == .usbNetwork && !isUsbNetworkSetupInProgress {
             startUsbNetworkRefresh()
         }
+        // AVP USB is not polled. While the link is reachable it is re-checked silently so a
+        // dropped cable is noticed; otherwise tests run on address entry, tab selection,
+        // the Test button and when a runtime session ends.
+        if mainTransportSelection == .avpUsb && avpUsbLink.status.isReachable && !avpUsbLink.isTesting {
+            avpUsbLink.test(silently: true)
+        }
     }
 
     func refreshQuestUsbDevices() {
@@ -523,6 +557,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func setMainTransportSelection(_ selection: HomePrimaryTransport) {
+        avpUsbLink.cancelPendingTest()
+        avpUsbLink.setSelected(selection == .avpUsb)
         if selection == .usbAdb {
             mainTransportOverride = .usbAdb
             startUsbTransportSetup(requireSelectedDevice: false, persistTransportOnSuccess: true)
@@ -536,9 +572,27 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
 
         mainTransportOverride = selection
+        // AVP USB selects nothing in the runtime: the config falls back to auto.
         serverConfig.transport = selection.configTransport
         saveStructuredConfig()
         refreshTransportHealth(force: true)
+        if selection == .avpUsb {
+            testAvpUsbConnection()
+        }
+    }
+
+    func setAvpUsbHostAddress(_ hostAddress: String) {
+        avpUsbLink.setHostAddress(hostAddress)
+        if mainTransportSelection == .avpUsb {
+            avpUsbLink.scheduleTestAfterAddressEntry()
+        }
+    }
+
+    func testAvpUsbConnection() {
+        guard mainTransportSelection == .avpUsb else {
+            return
+        }
+        avpUsbLink.test()
     }
 
     func setAdbMode(_ mode: HomeAdbMode) {
@@ -1171,8 +1225,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func refreshRuntimeActivity() {
         let activity = HomeRuntimeActivity.read()
+        let hadAvpSession = avpUsbStatus.isVisionProStreaming
         updateRuntimeStatsHistory(with: activity)
         runtimeActivity = activity
+        if hadAvpSession, !avpUsbStatus.isVisionProStreaming {
+            // The session ended: check whether the USB link itself is still up.
+            testAvpUsbConnection()
+        }
     }
 
     private func updateRuntimeStatsHistory(with activity: HomeRuntimeActivity) {
@@ -1309,20 +1368,35 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     func removeLauncherApp(_ app: LauncherApp) {
         stopApp(app)
         let appPath = normalizedPath(app.bundlePath)
+        var store = launcherStore
 
         if app.source == .manual {
-            launcherStore.manualApps.removeAll { normalizedPath($0.bundlePath) == appPath }
-        } else if !launcherStore.hiddenAutomaticAppPaths.map(normalizedPath).contains(appPath) {
-            launcherStore.hiddenAutomaticAppPaths.append(app.bundlePath)
+            store.manualApps.removeAll { normalizedPath($0.bundlePath) == appPath }
+        } else if !store.hiddenAutomaticAppPaths.map(normalizedPath).contains(appPath) {
+            store.hiddenAutomaticAppPaths.append(app.bundlePath)
         }
+        store.setLaunchArguments(nil, for: appPath)
 
         do {
-            try LauncherAppPersistence.save(launcherStore, to: HomePaths.launcherAppsPath)
+            try LauncherAppPersistence.save(store, to: HomePaths.launcherAppsPath)
             reloadLauncherApps()
             statusMessage = "Removed \(app.name) from the launcher."
         } catch {
             errorMessage = "Failed to update launcher apps: \(error.localizedDescription)"
         }
+    }
+
+    func launchArguments(for app: LauncherApp) -> String {
+        launcherStore.launchArgumentsByAppID?[app.id] ?? ""
+    }
+
+    func saveLaunchArguments(_ text: String, for app: LauncherApp) throws {
+        let arguments = try LauncherArguments.parse(text)
+        var store = launcherStore
+        store.setLaunchArguments(arguments.isEmpty ? nil : text, for: app.id)
+        try LauncherAppPersistence.save(store, to: HomePaths.launcherAppsPath)
+        launcherStore = store
+        statusMessage = "Saved launch arguments for \(app.name)."
     }
 
     func isAppRunning(_ app: LauncherApp) -> Bool {
@@ -1346,6 +1420,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: app.executablePath)
             process.currentDirectoryURL = URL(fileURLWithPath: app.bundlePath).deletingLastPathComponent()
+            process.arguments = try LauncherArguments.parse(launchArguments(for: app))
             var environment = ProcessInfo.processInfo.environment
             environment["XR_RUNTIME_JSON"] = manifestPath
             process.environment = environment
@@ -1393,10 +1468,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 throw LauncherAppError.invalidBundle(app.bundlePath)
             }
 
+            let arguments = try LauncherArguments.parse(launchArguments(for: app))
             let scriptsDirectory = URL(fileURLWithPath: HomePaths.terminalScriptsDirectory, isDirectory: true)
             try fileManager.createDirectory(at: scriptsDirectory, withIntermediateDirectories: true)
             let scriptURL = scriptsDirectory.appendingPathComponent("\(terminalSafeName(app.name)).command")
-            let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: manifestPath)
+            let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: manifestPath, arguments: arguments)
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 

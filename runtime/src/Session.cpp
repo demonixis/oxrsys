@@ -329,16 +329,23 @@ XrResult Session::RequestExitSession()
     std::scoped_lock transitionLock(stateTransitionMutex_);
     exitRequested_ = true;
 
-    // Exit normally advances one step per submitted frame. A session that never left READY has
-    // no frame loop to do that (OpenComposite requests exit and only pumps events), so step
-    // straight to STOPPING here instead of leaving the app to time out.
+    // Step straight to STOPPING instead of waiting for frames: apps may stop rendering once they
+    // request exit and only pump events until STOPPING arrives. OpenComposite does so before its
+    // first frame, and Blender's VR session after its frame loop ran.
+    switch (state_)
     {
-        std::scoped_lock lock(frameStateMutex_);
-        if (state_ == XR_SESSION_STATE_READY && !frameBegun_ && waitedFrameCount_ == 0)
-        {
+        case XR_SESSION_STATE_FOCUSED:
+            TransitionState(XR_SESSION_STATE_VISIBLE);
+            [[fallthrough]];
+        case XR_SESSION_STATE_VISIBLE:
+        case XR_SESSION_STATE_READY:
             TransitionState(XR_SESSION_STATE_SYNCHRONIZED);
+            [[fallthrough]];
+        case XR_SESSION_STATE_SYNCHRONIZED:
             TransitionState(XR_SESSION_STATE_STOPPING);
-        }
+            break;
+        default:
+            break;
     }
     return XR_SUCCESS;
 }
@@ -614,6 +621,7 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState* 
     GetStageBounds(&bounds);
 
     auto displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now - startTime_).count();
+    EmitLocalReferenceSpaceChangeIfNeeded(static_cast<XrTime>(displayTime));
 
     frameState->type = XR_TYPE_FRAME_STATE;
     frameState->predictedDisplayTime = static_cast<XrTime>(displayTime);
@@ -704,7 +712,7 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                                     instance_->SupportsPassthroughBlendMode();
     const bool environmentAlphaBlend =
         frameEndInfo->environmentBlendMode == XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
-    bool sourceAlphaProjectionLayer = false;
+    XrCompositionLayerFlags projectionLayerFlags = 0;
 
     FrameSource frameSource = {};
     bool hasProjectionLayer = false;
@@ -740,17 +748,12 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                     }
                     break;
                 }
-                if (oxrsys::runtime::IsSourceAlphaProjectionLayerForStreaming(
-                        projectionLayer.layerFlags, passthroughEnabled))
-                {
-                    sourceAlphaProjectionLayer = true;
-                }
-
                 XrResult result = ValidateProjectionLayer(projectionLayer, frameSource);
                 if (result != XR_SUCCESS)
                 {
                     return result;
                 }
+                projectionLayerFlags = projectionLayer.layerFlags;
                 hasProjectionLayer = true;
                 projectionLayerIndex = i;
                 break;
@@ -798,6 +801,13 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
         AppendOverlayLayers(*frameEndInfo, projectionLayerIndex, frameSource);
     }
 
+    const bool hasUnderlayLayers = std::any_of(
+        frameSource.overlays.begin(), frameSource.overlays.end(),
+        [](const FrameOverlayLayer& layer) { return layer.underlay; });
+    const bool sourceAlphaProjectionLayer =
+        hasProjectionLayer &&
+        oxrsys::runtime::IsSourceAlphaProjectionLayerForStreaming(
+            projectionLayerFlags, passthroughEnabled, hasUnderlayLayers);
     frameSource.alphaBlend = oxrsys::runtime::IsAlphaFrameForStreaming(
         frameEndInfo->environmentBlendMode, sourceAlphaProjectionLayer);
 
@@ -1013,8 +1023,10 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         return;
     }
 
-    static std::atomic_bool loggedUnderlay{false};
+    const bool projectionUsesSourceAlpha =
+        (projection.layerFlags & XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT) != 0;
     static std::atomic_bool loggedFirstOverlay{false};
+    static std::atomic_bool loggedFirstUnderlay{false};
 
     for (uint32_t i = 0; i < frameEndInfo.layerCount; ++i)
     {
@@ -1025,19 +1037,15 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         {
             continue;
         }
-        if (i < projectionLayerIndex)
+        const bool isUnderlay = i < projectionLayerIndex;
+        if (isUnderlay && !projectionUsesSourceAlpha)
         {
-            // Behind the projection layer. With an opaque projection it is hidden,
-            // which is what the spec asks; under a source-alpha projection it would
-            // show through, and we do not composite underlays yet.
-            if (!loggedUnderlay.exchange(true))
-            {
-                spdlog::info("OXRSys: a quad/cylinder layer submitted before the projection layer is not drawn (underlays are not composited)");
-            }
+            // Behind an opaque projection layer: completely occluded per OpenXR spec.
             continue;
         }
 
         FrameOverlayLayer overlay = {};
+        overlay.underlay = isUnderlay;
         XrSpace layerSpaceHandle = XR_NULL_HANDLE;
         XrPosef layerPose = {};
         XrEyeVisibility eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1124,7 +1132,17 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
             std::memcpy(overlay.clipFromLayer[eye], &clip[0][0], sizeof(overlay.clipFromLayer[eye]));
         }
 
-        if (!loggedFirstOverlay.exchange(true))
+        if (isUnderlay)
+        {
+            if (!loggedFirstUnderlay.exchange(true))
+            {
+                spdlog::info("OXRSys: compositing {} underlay layer beneath source-alpha projection ({}x{} m, image {}x{}, alpha={})",
+                             isQuad ? "quad" : "cylinder",
+                             isQuad ? overlay.width : overlay.radius * overlay.centralAngle, overlay.height,
+                             overlay.image.sourceWidth, overlay.image.sourceHeight, overlay.sourceAlpha);
+            }
+        }
+        else if (!loggedFirstOverlay.exchange(true))
         {
             spdlog::info("OXRSys: compositing {} layer into the eye images ({}x{} m, image {}x{}, alpha={})",
                          isQuad ? "quad" : "cylinder",
@@ -1226,30 +1244,10 @@ void Session::AdvanceSessionStateAfterFrameSubmission()
         return;
     }
 
+    // RequestExitSession already moved the session to STOPPING; frames submitted until
+    // xrEndSession must not move it back.
     if (exitRequested_)
     {
-        switch (state_)
-        {
-            case XR_SESSION_STATE_FOCUSED:
-                TransitionState(XR_SESSION_STATE_VISIBLE);
-                break;
-
-            case XR_SESSION_STATE_VISIBLE:
-                TransitionState(XR_SESSION_STATE_SYNCHRONIZED);
-                break;
-
-            case XR_SESSION_STATE_READY:
-                DelayFrameTransitionForTest();
-                TransitionState(XR_SESSION_STATE_SYNCHRONIZED);
-                break;
-
-            case XR_SESSION_STATE_SYNCHRONIZED:
-                TransitionState(XR_SESSION_STATE_STOPPING);
-                break;
-
-            default:
-                break;
-        }
         return;
     }
 
@@ -1299,9 +1297,10 @@ XrResult Session::CreateSwapchain(const XrSwapchainCreateInfo* createInfo, XrSwa
     {
         return reject(XR_ERROR_VALIDATION_FAILURE);
     }
-    if (createInfo->mipCount != 1)
+    if (!oxrsys::swapchain::IsValidMipCount(
+            createInfo->width, createInfo->height, createInfo->mipCount))
     {
-        return reject(XR_ERROR_FEATURE_UNSUPPORTED);
+        return reject(XR_ERROR_VALIDATION_FAILURE);
     }
 
     if (teardownStarted_.load(std::memory_order_acquire))
@@ -1403,6 +1402,36 @@ XrResult Session::GetStageBounds(XrExtent2Df* bounds)
         stageBoundsAvailable_ = available;
     }
     return available ? XR_SUCCESS : XR_SPACE_BOUNDS_UNAVAILABLE;
+}
+
+void Session::EmitLocalReferenceSpaceChangeIfNeeded(XrTime changeTime)
+{
+    std::lock_guard<std::mutex> lock(localReferenceEventMutex_);
+    const uint64_t generation = inputManager_->GetLocalReferenceGeneration();
+    if (generation == lastLocalReferenceGeneration_)
+    {
+        return;
+    }
+    lastLocalReferenceGeneration_ = generation;
+
+    const XrTime effectiveChangeTime = std::max<XrTime>(1, changeTime);
+    auto pushChange = [&](XrReferenceSpaceType spaceType) {
+        XrEventDataBuffer event = {};
+        auto* change = reinterpret_cast<XrEventDataReferenceSpaceChangePending*>(&event);
+        change->type = XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING;
+        change->session = reinterpret_cast<XrSession>(handle_);
+        change->referenceSpaceType = spaceType;
+        change->changeTime = effectiveChangeTime;
+        change->poseValid = XR_FALSE;
+        change->poseInPreviousSpace.orientation.w = 1.0f;
+        instance_->PushEvent(event);
+    };
+
+    pushChange(XR_REFERENCE_SPACE_TYPE_LOCAL);
+    if (instance_->SupportsLocalFloor())
+    {
+        pushChange(XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR);
+    }
 }
 
 XrResult Session::CreateReferenceSpace(const XrReferenceSpaceCreateInfo* createInfo, XrSpace* space)

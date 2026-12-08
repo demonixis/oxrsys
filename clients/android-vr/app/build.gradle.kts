@@ -35,6 +35,21 @@ val oxrsysBuild = oxrsysVersionConfig["OXRSYS_BUILD"]?.toIntOrNull()
 val preferredDisplayRefreshRateHz =
     providers.gradleProperty("oxrsysAndroidDisplayRefreshRateHz").orElse("72")
 
+val releaseSigning = mapOf(
+    "STORE_FILE" to providers.environmentVariable("OXRSYS_ANDROID_STORE_FILE").orNull,
+    "STORE_PASSWORD" to providers.environmentVariable("OXRSYS_ANDROID_STORE_PASSWORD").orNull,
+    "KEY_ALIAS" to providers.environmentVariable("OXRSYS_ANDROID_KEY_ALIAS").orNull,
+    "KEY_PASSWORD" to providers.environmentVariable("OXRSYS_ANDROID_KEY_PASSWORD").orNull,
+)
+val hasAnyReleaseSigning = releaseSigning.values.any { !it.isNullOrEmpty() }
+val hasAllReleaseSigning = releaseSigning.values.all { !it.isNullOrEmpty() }
+if (hasAnyReleaseSigning && !hasAllReleaseSigning) {
+    throw GradleException(
+        "Set all four OXRSYS_ANDROID_STORE_FILE, OXRSYS_ANDROID_STORE_PASSWORD, " +
+            "OXRSYS_ANDROID_KEY_ALIAS, and OXRSYS_ANDROID_KEY_PASSWORD variables or leave all unset."
+    )
+}
+
 android {
     namespace = "net.demonixis.oxrsys.android"
     compileSdk = 35
@@ -66,6 +81,17 @@ android {
         }
     }
 
+    if (hasAllReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseSigning.getValue("STORE_FILE")!!)
+                storePassword = releaseSigning.getValue("STORE_PASSWORD")
+                keyAlias = releaseSigning.getValue("KEY_ALIAS")
+                keyPassword = releaseSigning.getValue("KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isDebuggable = true
@@ -80,8 +106,12 @@ android {
         }
         release {
             isMinifyEnabled = false
-            isDebuggable = true
-            signingConfig = signingConfigs.getByName("debug") // Use debug key for sideloading
+            isDebuggable = !hasAllReleaseSigning
+            signingConfig = if (hasAllReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug") // Use debug key for sideloading
+            }
             externalNativeBuild {
                 cmake {
                     arguments += listOf(

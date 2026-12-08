@@ -50,11 +50,19 @@ struct LauncherApp: Codable, Equatable, Identifiable {
 struct LauncherAppsStore: Codable, Equatable {
     var manualApps: [LauncherApp] = []
     var hiddenAutomaticAppPaths: [String] = []
+    var launchArgumentsByAppID: [String: String]?
+
+    mutating func setLaunchArguments(_ arguments: String?, for appID: String) {
+        var savedArguments = launchArgumentsByAppID ?? [:]
+        savedArguments[appID] = arguments
+        launchArgumentsByAppID = savedArguments.isEmpty ? nil : savedArguments
+    }
 }
 
 enum LauncherAppError: LocalizedError {
     case invalidBundle(String)
     case missingRuntimeManifest(String)
+    case invalidLaunchArguments(String)
 
     var errorDescription: String? {
         switch self {
@@ -62,7 +70,64 @@ enum LauncherAppError: LocalizedError {
             return "No launchable macOS app bundle was found at \(path)"
         case let .missingRuntimeManifest(path):
             return "Runtime JSON not found at \(path)"
+        case let .invalidLaunchArguments(message):
+            return message
         }
+    }
+}
+
+enum LauncherArguments {
+    static func parse(_ text: String) throws -> [String] {
+        guard !text.utf8.contains(0) else {
+            throw LauncherAppError.invalidLaunchArguments("Launch arguments cannot contain a null character.")
+        }
+
+        var arguments: [String] = []
+        var argument = ""
+        var argumentStarted = false
+        var quote: Unicode.Scalar?
+        var characters = text.unicodeScalars.makeIterator()
+
+        while let character = characters.next() {
+            if character == "\\", quote != "'" {
+                guard let escaped = characters.next() else {
+                    throw LauncherAppError.invalidLaunchArguments("Enter a character after the final backslash.")
+                }
+                if escaped == "\n" {
+                    continue
+                }
+                if quote == "\"", !["\"", "\\", "$", "`"].contains(escaped) {
+                    argument.unicodeScalars.append(character)
+                }
+                argument.unicodeScalars.append(escaped)
+            } else if let activeQuote = quote {
+                if character == activeQuote {
+                    quote = nil
+                } else {
+                    argument.unicodeScalars.append(character)
+                }
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if CharacterSet.whitespacesAndNewlines.contains(character) {
+                if argumentStarted {
+                    arguments.append(argument)
+                    argument = ""
+                    argumentStarted = false
+                }
+                continue
+            } else {
+                argument.unicodeScalars.append(character)
+            }
+            argumentStarted = true
+        }
+
+        guard quote == nil else {
+            throw LauncherAppError.invalidLaunchArguments("Close the quoted launch argument before saving.")
+        }
+        if argumentStarted {
+            arguments.append(argument)
+        }
+        return arguments
     }
 }
 
@@ -270,13 +335,14 @@ enum LauncherAppPersistence {
 }
 
 enum TerminalLaunchScriptBuilder {
-    static func script(app: LauncherApp, runtimeManifestPath: String) -> String {
+    static func script(app: LauncherApp, runtimeManifestPath: String, arguments: [String]) -> String {
         let workingDirectory = URL(fileURLWithPath: app.bundlePath).deletingLastPathComponent().path
+        let command = ([app.executablePath] + arguments).map(shellQuoted).joined(separator: " ")
         return """
         #!/bin/zsh
         export XR_RUNTIME_JSON=\(shellQuoted(runtimeManifestPath))
         cd \(shellQuoted(workingDirectory))
-        exec \(shellQuoted(app.executablePath))
+        exec \(command)
         """
     }
 
