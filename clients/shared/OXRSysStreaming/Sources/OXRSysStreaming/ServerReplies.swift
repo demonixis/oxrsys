@@ -81,4 +81,13 @@ public struct ServerReplies: Sendable, Equatable {
             return nil
         }
     }
+
+    public func streamStatusText(serverName: String, nowNs: Int64, hasDecodedVideo: Bool,
+                                 videoStalled: Bool, streamingStatus: String) -> String {
+        if hasDecodedVideo && !videoStalled {
+            return streamingStatus
+        }
+        return statusText(serverName: serverName, nowNs: nowNs) ??
+            (hasDecodedVideo ? "Recovering video…" : "Waiting for video from \(serverName)…")
+    }
 }

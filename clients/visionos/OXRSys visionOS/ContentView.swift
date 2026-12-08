@@ -178,7 +178,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
 
-                    Text("Or connect directly")
+                    Text("Connect by address")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -190,6 +190,7 @@ struct ContentView: View {
                                 set: { appModel.directServerHost = $0 }
                             )
                         )
+                            .accessibilityLabel("Mac IPv4 address or hostname")
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .onSubmit {
@@ -204,22 +205,11 @@ struct ContentView: View {
                 }
             }
 
-        case .discovering:
+        case .discovering, .connecting:
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
-
-                Button("Cancel", role: .cancel) {
-                    Task {
-                        await disconnectAndDismissImmersive()
-                    }
-                }
-            }
-
-        case .connecting:
-            HStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
+                    .accessibilityLabel("Connecting to OXRSys")
 
                 Button("Cancel", role: .cancel) {
                     Task {

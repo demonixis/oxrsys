@@ -260,7 +260,7 @@ final class AppModel {
     var shouldRestoreControlWindowOnImmersiveClose = false
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
-    var statusText = "Searching for the runtime..."
+    var statusText = "Looking for OXRSys on your Mac…"
     var directServerHost = UserDefaults.standard.string(
         forKey: AppModel.directServerHostPreferenceKey
     ) ?? ""
@@ -551,13 +551,14 @@ final class AppModel {
         trackingManager.worldTracking
     }
 
-    func startDiscovery() {
+    func startDiscovery(reconnectReason: String? = nil) {
         guard connectionState == .disconnected else { return }
         shouldAutoReconnect = true
         usesDirectServerAddress = false
         connectionState = .discovering
         discoveredServer = nil
-        statusText = "Searching for server..."
+        statusText = reconnectReason.map { "\($0). Looking for the runtime again…" }
+            ?? "Looking for OXRSys on your Mac…"
 
         // Broadcast needs a restricted entitlement on visionOS, so also ask the servers this
         // client already knows directly, once a second for as long as discovery runs.
@@ -593,7 +594,7 @@ final class AppModel {
             return
         }
         guard pendingWiFiConnect == nil else { return }
-        statusText = "Found \(server.name), looking for a direct link..."
+        statusText = "Found \(server.name). Checking for Direct Wi-Fi…"
         pendingWiFiConnect = Task { [weak self] in
             try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
             guard let self, !Task.isCancelled, self.connectionState == .discovering else { return }
@@ -804,7 +805,7 @@ final class AppModel {
         streamingStatusText = streamsOverPeerLink
             ? peerLinkStreamingStatus
             : "Streaming from \(server.name) via \(serverAddress)"
-        statusText = streamingStatusText
+        statusText = "Waiting for video from \(connectedServerName)…"
     }
 
     private var peerLinkStreamingStatus: String {
@@ -861,7 +862,7 @@ final class AppModel {
         framesDecoded = 0
         isTrackingActive = false
         stats = StreamStats()
-        statusText = "Tap Search to find the runtime"
+        statusText = "Find your Mac or connect by address"
         pixelBufferState.set(nil, presentationTimeNs: 0, decodeTimeNs: 0)
         keyframeRecoveryState.reset()
         renderPoseReprojector.reset()
@@ -1094,9 +1095,9 @@ final class AppModel {
         guard connectionState == .streaming else { return }
         print("[Connection] lost: \(reason)")
         disconnect(userInitiated: false)
-        statusText = "\(reason) — searching..."
+        statusText = reason
         if shouldAutoReconnect {
-            startDiscovery()
+            startDiscovery(reconnectReason: reason)
         }
     }
 
@@ -1121,10 +1122,11 @@ final class AppModel {
 
         // While video has stopped but the session is kept (burst loss), say so. The immersive
         // view shows the same state as a dimmed frame with a pulsing ring.
-        let lastFrameNs = videoReceiver.lastFrameDeliveryTimeNs
-        let stalled = lastFrameNs != 0 && now - lastFrameNs > 500_000_000
-        statusText = controlChannel.serverReplies().statusText(serverName: connectedServerName, nowNs: now) ??
-            (stalled ? "Reconnecting…" : streamingStatusText)
+        let stalled = now - lastDecodeProgressNs > 500_000_000
+        statusText = controlChannel.serverReplies().streamStatusText(
+            serverName: connectedServerName, nowNs: now, hasDecodedVideo: framesDecoded > 0,
+            videoStalled: stalled, streamingStatus: streamingStatusText
+        )
     }
 
     /// The server says the OpenXR app submits no frames, so a stale frame is waiting, not

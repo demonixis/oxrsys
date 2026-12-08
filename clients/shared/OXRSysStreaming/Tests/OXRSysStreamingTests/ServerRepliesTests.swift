@@ -76,4 +76,24 @@ final class ServerRepliesTests: XCTestCase {
         XCTAssertFalse(apply([ControlType.haptics.rawValue, 0, 0, 0], to: &replies, nowNs: second))
         XCTAssertEqual(replies, ServerReplies())
     }
+
+    func testStreamStatusDistinguishesStartupRecoveryAndLiveVideo() {
+        var replies = ServerReplies()
+        func status(hasDecodedVideo: Bool, videoStalled: Bool) -> String {
+            replies.streamStatusText(serverName: "Studio Mac", nowNs: second,
+                                     hasDecodedVideo: hasDecodedVideo, videoStalled: videoStalled,
+                                     streamingStatus: "Streaming via Direct Wi-Fi")
+        }
+
+        XCTAssertEqual(status(hasDecodedVideo: false, videoStalled: false), "Waiting for video from Studio Mac…")
+        XCTAssertEqual(status(hasDecodedVideo: true, videoStalled: true), "Recovering video…")
+        XCTAssertEqual(status(hasDecodedVideo: true, videoStalled: false), "Streaming via Direct Wi-Fi")
+
+        XCTAssertTrue(apply(connectResultBytes(.busy, owner: "Quest 3"), to: &replies, nowNs: second))
+        XCTAssertEqual(status(hasDecodedVideo: false, videoStalled: false), "Studio Mac is streaming to Quest 3")
+        XCTAssertEqual(status(hasDecodedVideo: true, videoStalled: false), "Streaming via Direct Wi-Fi")
+
+        XCTAssertTrue(apply(withUnsafeBytes(of: StreamIdle()) { Array($0) }, to: &replies, nowNs: second))
+        XCTAssertEqual(status(hasDecodedVideo: true, videoStalled: true), "Waiting for the app on Studio Mac…")
+    }
 }
