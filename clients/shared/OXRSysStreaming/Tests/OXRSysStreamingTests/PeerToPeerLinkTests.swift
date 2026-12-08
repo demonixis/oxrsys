@@ -6,6 +6,14 @@ import XCTest
 @testable import OXRSysStreaming
 
 final class PeerToPeerLinkTests: XCTestCase {
+    func testDirectRouteRequiresOnlyPeerToPeerInterfaces() {
+        XCTAssertEqual(PeerToPeerLink.directInterfaceName(in: ["awdl0"]), "awdl0")
+        XCTAssertEqual(PeerToPeerLink.directInterfaceName(in: ["llw0", "awdl0"]), "llw0")
+        XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["awdl0", "en0"]))
+        XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["en5"]))
+        XCTAssertNil(PeerToPeerLink.directInterfaceName(in: []))
+    }
+
     func testFrameTagsTheUnmodifiedDatagram() {
         let datagram: [UInt8] = [0x04]
         let framed = datagram.withUnsafeBytes { PeerToPeerFraming.frame(.control, $0) }

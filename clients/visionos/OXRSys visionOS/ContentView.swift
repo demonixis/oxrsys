@@ -120,36 +120,37 @@ struct ContentView: View {
     }
 
     private var networkAddressDiagnostics: some View {
-    VStack(alignment: .leading, spacing: 8) {
-        HStack {
-            Text("Local IPv4 addresses")
-                .font(.headline)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Local IPv4 addresses")
+                    .font(.headline)
 
-            Spacer()
+                Spacer()
 
-            Button {
-                refreshNetworkAddresses()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+                Button {
+                    refreshNetworkAddresses()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Refresh network addresses")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Refresh network addresses")
-        }
 
-        if networkAddresses.isEmpty {
-            Text("No network addresses found")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        } else {
-            ForEach(networkAddresses) { item in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(item.interface): \(item.address)")
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
+            if networkAddresses.isEmpty {
+                Text("No network addresses found")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(networkAddresses) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(item.interface): \(item.address)")
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
-    }
+        .onAppear(perform: refreshNetworkAddresses)
     }
 
     @ViewBuilder

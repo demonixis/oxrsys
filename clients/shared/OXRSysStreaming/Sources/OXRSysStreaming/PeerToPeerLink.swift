@@ -230,10 +230,13 @@ public final class PeerToPeerLink: @unchecked Sendable {
     public static let serviceType = "_oxrsys-p2p._udp"
     /// The server address the streaming components use to go through the link.
     public static let relayHost = "127.0.0.1"
+    /// Time to finish the direct attempt and receive a runtime discovery reply through the relay.
+    public static let discoveryPreferenceWindow =
+        Duration.seconds(directAttemptTimeoutSeconds + 1)
 
     public enum Event: Sendable {
         /// Datagrams to `relayHost` now reach the runtime advertised as `serviceName`.
-        case ready(serviceName: String, interfaceName: String)
+        case ready(serviceName: String, directInterfaceName: String?)
         /// A ready connection failed or was cancelled.
         case lost
         /// Whether the browser currently lists a runtime advertising the service.
@@ -243,7 +246,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
     private static let retryDelay = DispatchTimeInterval.seconds(1)
     /// How long a connection limited to the peer-to-peer radio may take before the link settles
     /// for the shared Wi-Fi network instead.
-    private static let directAttemptTimeout = DispatchTimeInterval.seconds(3)
+    private static let directAttemptTimeoutSeconds = 3
     private static let counterLogInterval = DispatchTimeInterval.seconds(5)
 
     // All state below is used only on `queue`.
@@ -322,6 +325,10 @@ public final class PeerToPeerLink: @unchecked Sendable {
         connection.stateUpdateHandler = { [weak self] state in
             self?.handle(state, of: connection, serviceName: name)
         }
+        connection.pathUpdateHandler = { [weak self] path in
+            guard let self, connection === self.connection, self.relay != nil else { return }
+            self.reportRoute(serviceName: name, path: path)
+        }
         print("[P2P] Connecting to \(name)")
         connection.start(queue: queue)
     }
@@ -333,6 +340,8 @@ public final class PeerToPeerLink: @unchecked Sendable {
 
         let directOnly = !prohibitedInterfaces.isEmpty
         switch state {
+        case .ready where relay != nil:
+            reportRoute(serviceName: serviceName, path: connection.currentPath)
         case .ready where !directOnly && !directAttemptFailed:
             let infrastructure = connection.currentPath?.availableInterfaces.filter { !Self.isPeerToPeer($0) } ?? []
             if !infrastructure.isEmpty {
@@ -340,7 +349,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
                 prohibitedInterfaces = infrastructure
                 closeConnection()
                 connectIfIdle()
-                queue.asyncAfter(deadline: .now() + Self.directAttemptTimeout) { [weak self] in
+                queue.asyncAfter(deadline: .now() + .seconds(Self.directAttemptTimeoutSeconds)) { [weak self] in
                     self?.giveUpDirectAttemptIfNotReady()
                 }
                 return
@@ -378,7 +387,16 @@ public final class PeerToPeerLink: @unchecked Sendable {
     }
 
     private static func isPeerToPeer(_ interface: NWInterface) -> Bool {
-        interface.name.hasPrefix("awdl") || interface.name.hasPrefix("llw")
+        isPeerToPeerInterfaceName(interface.name)
+    }
+
+    private static func isPeerToPeerInterfaceName(_ name: String) -> Bool {
+        name.hasPrefix("awdl") || name.hasPrefix("llw")
+    }
+
+    static func directInterfaceName(in names: [String]) -> String? {
+        guard names.allSatisfy(isPeerToPeerInterfaceName) else { return nil }
+        return names.first
     }
 
     /// The peer-to-peer-only attempt did not become ready: use the shared Wi-Fi network.
@@ -402,8 +420,12 @@ public final class PeerToPeerLink: @unchecked Sendable {
         self.relay = relay
         receive(on: connection, relay: relay)
         startCounterLog()
-        let interfaceName = connection.currentPath?.availableInterfaces.first?.name ?? "unknown"
-        onEvent?(.ready(serviceName: serviceName, interfaceName: interfaceName))
+        reportRoute(serviceName: serviceName, path: connection.currentPath)
+    }
+
+    private func reportRoute(serviceName: String, path: NWPath?) {
+        let interfaces = path?.availableInterfaces.map(\.name) ?? []
+        onEvent?(.ready(serviceName: serviceName, directInterfaceName: Self.directInterfaceName(in: interfaces)))
     }
 
     private func receive(on connection: NWConnection, relay: PeerToPeerRelay) {

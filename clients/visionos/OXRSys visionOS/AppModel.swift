@@ -192,9 +192,6 @@ final class AppModel {
     #else
     private static let usesPeerLink = true
     #endif
-    /// How long a server found over Wi-Fi waits for the same runtime over the direct link.
-    private static let peerLinkPreferenceWindow = Duration.milliseconds(1500)
-
     enum ConnectionState {
         case disconnected
         case discovering
@@ -360,9 +357,9 @@ final class AppModel {
     /// the request or the keyframe itself is lost.
     private let lossKeyframeRequestCooldownNs: UInt64 = 250_000_000
     private var usesDirectServerAddress = false
-    /// Bonjour name and interface of the ready direct link; the name is nil while it is down.
+    /// Bonjour name of the ready relay and its peer-to-peer interface, when known.
     private var peerLinkServiceName: String?
-    private var peerLinkInterfaceName = ""
+    private var peerLinkInterfaceName: String?
     /// A runtime advertises the direct link, which may not be ready yet.
     private var peerLinkAdvertised = false
     /// The current session goes through the direct link's loopback relay.
@@ -598,7 +595,7 @@ final class AppModel {
         guard pendingWiFiConnect == nil else { return }
         statusText = "Found \(server.name), looking for a direct link..."
         pendingWiFiConnect = Task { [weak self] in
-            try? await Task.sleep(for: Self.peerLinkPreferenceWindow)
+            try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
             guard let self, !Task.isCancelled, self.connectionState == .discovering else { return }
             self.connect(to: server)
         }
@@ -628,10 +625,14 @@ final class AppModel {
         case let .ready(serviceName, interfaceName):
             peerLinkServiceName = serviceName
             peerLinkInterfaceName = interfaceName
+            if streamsOverPeerLink {
+                streamingStatusText = peerLinkStreamingStatus
+            }
         case .lost:
             peerLinkServiceName = nil
+            peerLinkInterfaceName = nil
             if streamsOverPeerLink {
-                handleConnectionLost(reason: "The direct link was lost")
+                handleConnectionLost(reason: "The network relay was lost")
             }
         case let .advertised(advertised):
             peerLinkAdvertised = advertised
@@ -641,6 +642,7 @@ final class AppModel {
     private func stopPeerLink() {
         peerLink.stop()
         peerLinkServiceName = nil
+        peerLinkInterfaceName = nil
         peerLinkAdvertised = false
     }
 
@@ -800,9 +802,16 @@ final class AppModel {
         connectedAtNs = VideoReceiver.monotonicNs()
         wantsImmersiveSpace = autoEnterImmersiveOnConnect
         streamingStatusText = streamsOverPeerLink
-            ? "Streaming from \(connectedServerName) via direct link (\(peerLinkInterfaceName))"
+            ? peerLinkStreamingStatus
             : "Streaming from \(server.name) via \(serverAddress)"
         statusText = streamingStatusText
+    }
+
+    private var peerLinkStreamingStatus: String {
+        if let peerLinkInterfaceName {
+            return "Streaming from \(connectedServerName) via Direct Wi-Fi (\(peerLinkInterfaceName))"
+        }
+        return "Streaming from \(connectedServerName) via network relay"
     }
 
     /// Re-enter the immersive view from the menu while already connected (server already found).
