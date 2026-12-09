@@ -50,7 +50,15 @@ public final class VideoReceiver: @unchecked Sendable {
     public var lastFrameDeliveryTimeNs: Int64 { state.withLock { $0.lastFrameDeliveryTimeNs } }
     public var lastPacketReceivedTimeNs: Int64 { state.withLock { $0.lastPacketReceivedTimeNs } }
 
-    public init() {}
+    private let port: UInt16
+
+    public convenience init() {
+        self.init(port: OXRProtocol.videoPort)
+    }
+
+    init(port: UInt16) {
+        self.port = port
+    }
 
     public func start(onNalUnit: @escaping OnNalUnit, onRenderPose: OnRenderPose? = nil) {
         startReceivingEncoded(onNalUnit: { frame in
@@ -58,10 +66,12 @@ public final class VideoReceiver: @unchecked Sendable {
         }, onRenderPose: onRenderPose)
     }
 
+    /// Binds the socket before returning so callers can safely start the server stream.
+    @discardableResult
     public func startReceivingEncoded(onNalUnit: @escaping OnEncodedNalUnit,
                                       onRenderPose: OnRenderPose? = nil,
                                       onNack: OnNack? = nil,
-                                      onFrameLoss: OnFrameLoss? = nil) {
+                                      onFrameLoss: OnFrameLoss? = nil) -> UInt16? {
         let generation = state.withLock { state -> UInt64? in
             guard !state.running else { return nil }
             // A new connection must wait for its own video. Old counters would suppress
@@ -69,63 +79,79 @@ public final class VideoReceiver: @unchecked Sendable {
             state = State(running: true, generation: state.generation &+ 1)
             return state.generation
         }
-        guard let generation else { return }
+        guard let generation else { return nil }
 
-        let thread = Thread { [self] in
-            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard fd >= 0 else {
-                state.withLock { if $0.generation == generation { $0.running = false } }
-                print("[VideoRecv] Failed to create socket: \(errno)")
-                return
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            state.withLock { if $0.generation == generation { $0.running = false } }
+            print("[VideoRecv] Failed to create socket: \(errno)")
+            return nil
+        }
+
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        // Request large receive buffer — critical for high-bitrate UDP video
+        var rcvBuf: Int32 = 8 * 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        // Verify actual buffer size
+        var actualBuf: Int32 = 0
+        var optLen = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actualBuf, &optLen)
+        print("[VideoRecv] Requested \(rcvBuf) byte recv buffer, got \(actualBuf)")
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
+        }
+        guard bindResult == 0 else {
+            print("[VideoRecv] Bind failed: \(errno)")
+            close(fd)
+            state.withLock { if $0.generation == generation { $0.running = false } }
+            return nil
+        }
 
-            var yes: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-            // Request large receive buffer — critical for high-bitrate UDP video
-            var rcvBuf: Int32 = 8 * 1024 * 1024
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
-
-            // Verify actual buffer size
-            var actualBuf: Int32 = 0
-            var optLen = socklen_t(MemoryLayout<Int32>.size)
-            getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &actualBuf, &optLen)
-            print("[VideoRecv] Requested \(rcvBuf) byte recv buffer, got \(actualBuf)")
-
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = OXRProtocol.videoPort.bigEndian
-            addr.sin_addr.s_addr = INADDR_ANY
-
-            let bindResult = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        if port == 0 {
+            var addressLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let result = withUnsafeMutablePointer(to: &addr) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getsockname(fd, $0, &addressLength)
                 }
             }
-            guard bindResult == 0 else {
-                print("[VideoRecv] Bind failed: \(errno)")
+            guard result == 0 else {
+                print("[VideoRecv] getsockname failed: \(errno)")
                 close(fd)
                 state.withLock { if $0.generation == generation { $0.running = false } }
-                return
+                return nil
             }
+        }
+        let boundPort = UInt16(bigEndian: addr.sin_port)
 
-            // Short timeout: responsive stop(), and the reassembler's NACK and abandon timers run
-            // on the idle path.
-            var tv = timeval(tv_sec: 0, tv_usec: 5_000)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // Short timeout: responsive stop(), and the reassembler's NACK and abandon timers run
+        // on the idle path.
+        var tv = timeval(tv_sec: 0, tv_usec: 5_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-            let shouldContinue = state.withLock { state in
-                guard state.running, state.generation == generation else { return false }
-                state.socket = fd
-                return true
-            }
-            guard shouldContinue else {
-                close(fd)
-                return
-            }
-            print("[VideoRecv] Listening on port \(OXRProtocol.videoPort)")
+        let shouldContinue = state.withLock { state in
+            guard state.running, state.generation == generation else { return false }
+            state.socket = fd
+            return true
+        }
+        guard shouldContinue else {
+            close(fd)
+            return nil
+        }
+        print("[VideoRecv] Listening on port \(boundPort)")
 
+        let thread = Thread { [self] in
             self.receiveLoop(fd: fd, generation: generation, onNalUnit: onNalUnit, onRenderPose: onRenderPose,
                              onNack: onNack, onFrameLoss: onFrameLoss)
 
@@ -143,6 +169,7 @@ public final class VideoReceiver: @unchecked Sendable {
         thread.qualityOfService = .userInteractive
         thread.name = "oxr.video.recv"
         thread.start()
+        return boundPort
     }
 
     public func stop() {

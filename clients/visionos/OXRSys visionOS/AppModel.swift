@@ -815,7 +815,7 @@ final class AppModel {
             }
         }
 
-        videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
+        let videoPort = videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
             guard let self else { return }
             self.latencyReporter.noteFrameReceived(
                 presentationTimeNs: frame.presentationTimeNs,
@@ -844,7 +844,11 @@ final class AppModel {
             }
         })
 
-        Thread.sleep(forTimeInterval: 0.05)
+        guard videoPort != nil else {
+            disconnect(userInitiated: false, keepSelectedServer: true)
+            statusText = "Couldn’t open the video receiver. Select Enter Immersive to try again."
+            return
+        }
 
         // The server foveates and 10-bit-encodes only when the client advertises it can decode
         // the result; compute the inverse-warp params from what the server announces it will send.
