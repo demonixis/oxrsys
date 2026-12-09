@@ -32,6 +32,7 @@ public final class VideoReceiver: @unchecked Sendable {
     private struct State {
         var socket: Int32 = -1
         var running = false
+        var generation: UInt64 = 0
         var packetsReceived: UInt32 = 0
         var nalUnitsDelivered: UInt32 = 0
         var groupsDropped: UInt32 = 0
@@ -61,19 +62,19 @@ public final class VideoReceiver: @unchecked Sendable {
                                       onRenderPose: OnRenderPose? = nil,
                                       onNack: OnNack? = nil,
                                       onFrameLoss: OnFrameLoss? = nil) {
-        let shouldStart = state.withLock { state in
-            if state.running {
-                return false
-            }
-            state.running = true
-            return true
+        let generation = state.withLock { state -> UInt64? in
+            guard !state.running else { return nil }
+            // A new connection must wait for its own video. Old counters would suppress
+            // ClientConnect retries and make a restarted stream appear to have stalled.
+            state = State(running: true, generation: state.generation &+ 1)
+            return state.generation
         }
-        guard shouldStart else { return }
+        guard let generation else { return }
 
         let thread = Thread { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else {
-                state.withLock { $0.running = false }
+                state.withLock { if $0.generation == generation { $0.running = false } }
                 print("[VideoRecv] Failed to create socket: \(errno)")
                 return
             }
@@ -105,7 +106,7 @@ public final class VideoReceiver: @unchecked Sendable {
             guard bindResult == 0 else {
                 print("[VideoRecv] Bind failed: \(errno)")
                 close(fd)
-                state.withLock { $0.running = false }
+                state.withLock { if $0.generation == generation { $0.running = false } }
                 return
             }
 
@@ -115,7 +116,7 @@ public final class VideoReceiver: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
             let shouldContinue = state.withLock { state in
-                guard state.running else { return false }
+                guard state.running, state.generation == generation else { return false }
                 state.socket = fd
                 return true
             }
@@ -125,16 +126,14 @@ public final class VideoReceiver: @unchecked Sendable {
             }
             print("[VideoRecv] Listening on port \(OXRProtocol.videoPort)")
 
-            self.receiveLoop(fd: fd, onNalUnit: onNalUnit, onRenderPose: onRenderPose,
+            self.receiveLoop(fd: fd, generation: generation, onNalUnit: onNalUnit, onRenderPose: onRenderPose,
                              onNack: onNack, onFrameLoss: onFrameLoss)
 
             let shouldClose = state.withLock { state in
+                guard state.generation == generation, state.socket == fd else { return false }
                 state.running = false
-                if state.socket == fd {
-                    state.socket = -1
-                    return true
-                }
-                return false
+                state.socket = -1
+                return true
             }
             if shouldClose {
                 close(fd)
@@ -158,13 +157,13 @@ public final class VideoReceiver: @unchecked Sendable {
         }
     }
 
-    private func isRunning() -> Bool {
-        state.withLock { $0.running }
+    private func isRunning(generation: UInt64) -> Bool {
+        state.withLock { $0.running && $0.generation == generation }
     }
 
     // MARK: - Receive loop (raw memory, zero-copy hot path)
 
-    private func receiveLoop(fd: Int32, onNalUnit: @escaping OnEncodedNalUnit, onRenderPose: OnRenderPose?,
+    private func receiveLoop(fd: Int32, generation: UInt64, onNalUnit: @escaping OnEncodedNalUnit, onRenderPose: OnRenderPose?,
                              onNack: OnNack?, onFrameLoss: OnFrameLoss?) {
         let headerSize = MemoryLayout<VideoPacketHeader>.size
         let maxPacketSize = headerSize + OXRProtocol.maxPacketPayload
@@ -175,11 +174,13 @@ public final class VideoReceiver: @unchecked Sendable {
 
         let reassembler = FrameReassembler(onFrame: { [self] frame in
             let deliveryTimeNs = Self.monotonicNs()
-            let deliveredCount = state.withLock { state in
+            let deliveredCount = state.withLock { state -> UInt32? in
+                guard state.running, state.generation == generation else { return nil }
                 state.nalUnitsDelivered &+= 1
                 state.lastFrameDeliveryTimeNs = deliveryTimeNs
                 return state.nalUnitsDelivered
             }
+            guard let deliveredCount else { return }
             if deliveredCount <= 10 || deliveredCount % 200 == 0 {
                 print("[VideoRecv] NAL #\(deliveredCount) (\(frame.data.count) bytes, frame \(frame.frameIndex))")
             }
@@ -197,13 +198,15 @@ public final class VideoReceiver: @unchecked Sendable {
 
         func publishCounters() {
             state.withLock { state in
+                guard state.running, state.generation == generation else { return }
                 state.groupsDropped = reassembler.framesDropped
                 state.totalFramesSeen = reassembler.groupsSeen
             }
         }
 
-        while isRunning() {
+        while isRunning(generation: generation) {
             let n = recv(fd, recvBuf, maxPacketSize, 0)
+            guard isRunning(generation: generation) else { break }
 
             guard n > headerSize else {
                 // Timeout or runt: let the reassembler NACK quiet groups and abandon expired ones.
@@ -214,6 +217,7 @@ public final class VideoReceiver: @unchecked Sendable {
 
             let nowNs = Self.monotonicNs()
             state.withLock {
+                guard $0.running, $0.generation == generation else { return }
                 $0.packetsReceived &+= 1
                 $0.lastPacketReceivedTimeNs = nowNs
             }
