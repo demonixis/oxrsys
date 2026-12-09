@@ -195,6 +195,7 @@ final class AppModel {
     enum ConnectionState {
         case disconnected
         case discovering
+        case ready
         case connecting
         case streaming
     }
@@ -218,6 +219,9 @@ final class AppModel {
     let controlWindowID = "ControlWindow"
 
     var immersiveSpaceState = ImmersiveSpaceState.closed
+    private(set) var immersivePresentationID: UInt64 = 0
+    private var enterAfterClosing = false
+    private var trackingStartupNotice: Task<Void, Never>?
     // Serializes ContentView's presentation sync. One AppModel change (a dropped connection sets
     // both connectionState and wantsImmersiveSpace) notifies several observers at once, and two
     // overlapping openImmersiveSpace/dismissImmersiveSpace calls leave the space open with
@@ -347,6 +351,7 @@ final class AppModel {
     private var rememberedConnectedServer = false
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
+    private var autoEnterAfterDiscovery: Bool?
     /// Set when the app left the foreground with a session or search to resume.
     private var resumeDiscoveryOnForeground = false
     private var lastStatsTimeNs: Int64 = 0
@@ -543,8 +548,12 @@ final class AppModel {
             trackingSender.send(packet)
 
             Task { @MainActor [weak self] in
-                self?.isTrackingActive = snapshot.isTracking
-                self?.updateControllerIndicators(left: snapshot.leftController, right: snapshot.rightController)
+                guard let self, self.immersiveSpaceState == .open, self.wantsImmersiveSpace else { return }
+                if snapshot.isTracking && self.connectionState == .ready {
+                    self.startStreaming()
+                }
+                self.isTrackingActive = snapshot.isTracking
+                self.updateControllerIndicators(left: snapshot.leftController, right: snapshot.rightController)
             }
         }
     }
@@ -563,9 +572,10 @@ final class AppModel {
         trackingManager.worldTracking
     }
 
-    func startDiscovery(reconnectReason: String? = nil) {
+    func startDiscovery(reconnectReason: String? = nil, autoEnter: Bool? = nil) {
         guard connectionState == .disconnected else { return }
         shouldAutoReconnect = true
+        autoEnterAfterDiscovery = autoEnter
         usesDirectServerAddress = false
         if reconnectReason == nil { routeWarning = nil }
         connectionState = .discovering
@@ -697,6 +707,7 @@ final class AppModel {
         directServerHost = host
         UserDefaults.standard.set(host, forKey: Self.directServerHostPreferenceKey)
         usesDirectServerAddress = true
+        autoEnterAfterDiscovery = nil
         routeWarning = nil
         connectionState = .discovering
         discoveredServer = nil
@@ -726,12 +737,38 @@ final class AppModel {
     func connect() {
         guard let server = discoveredServer else { return }
         let serverAddress = resolvedServerAddress(for: server)
-        let refreshRateHz = refreshRate
+        streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
+        if Self.usesPeerLink && !streamsOverPeerLink && !usesDirectServerAddress {
+            routeWarning = Self.awdlFallbackWarning
+            stopPeerLink()
+        }
+        connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
+        connectedServerAddress = serverAddress
+        streamingStatusText = streamsOverPeerLink
+            ? peerLinkStreamingStatus
+            : "Streaming from \(server.name) via local network (\(serverAddress))"
+        discovery.stop()
+        connectionState = .ready
+        statusText = "\(connectedServerName) found. Enter Immersive to start streaming."
 
-        // Fresh ARKit session/providers for this connection — single-use providers can't be
-        // re-run after a previous disconnect. Must happen before the immersive space opens so
-        // the renderer captures the live world-tracking provider.
-        trackingManager.prepareForNewSession()
+        let autoEnter = autoEnterAfterDiscovery ?? autoEnterImmersiveOnConnect
+        autoEnterAfterDiscovery = nil
+        if autoEnter {
+            if immersiveSpaceState == .closed {
+                enterImmersiveSpace()
+            } else {
+                enterAfterClosing = true
+            }
+        }
+    }
+
+    private func startStreaming() {
+        guard connectionState == .ready, immersiveSpaceState == .open,
+              wantsImmersiveSpace, let server = discoveredServer else { return }
+        trackingStartupNotice?.cancel()
+        trackingStartupNotice = nil
+        let serverAddress = connectedServerAddress
+        let refreshRateHz = refreshRate
 
         connectionState = .connecting
         statusText = "Connecting to \(server.name)..."
@@ -814,7 +851,6 @@ final class AppModel {
 
         // ClientConnect goes out on the control socket, so the server's control messages,
         // including its ServerDisconnect, come back to that socket.
-        discovery.stop()
         controlChannel.connect(serverIP: serverAddress, onServerDisconnect: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.handleConnectionLost(reason: "The server ended the session")
@@ -828,28 +864,16 @@ final class AppModel {
             clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding |
                 ClientCapabilityFlags.controlReplies
         )
+        trackingSender.connect(serverIP: serverAddress)
+        rememberedConnectedServer = false
+
         controlChannel.sendClientConnect(clientConnect)
         pendingClientConnect = clientConnect
         lastClientConnectSentNs = VideoReceiver.monotonicNs()
-        streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
-        if Self.usesPeerLink && !streamsOverPeerLink && !usesDirectServerAddress {
-            routeWarning = Self.awdlFallbackWarning
-            stopPeerLink()
-        }
-        connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
-        trackingSender.connect(serverIP: serverAddress)
-        connectedServerAddress = serverAddress
-        rememberedConnectedServer = false
-
-        startStatsTimer()
-        updateTrackingState()
-
         connectionState = .streaming
-        connectedAtNs = VideoReceiver.monotonicNs()
-        wantsImmersiveSpace = autoEnterImmersiveOnConnect
-        streamingStatusText = streamsOverPeerLink
-            ? peerLinkStreamingStatus
-            : "Streaming from \(server.name) via local network (\(serverAddress))"
+        connectedAtNs = lastClientConnectSentNs
+        streamPresentationState.set(true)
+        startStatsTimer()
         statusText = "Waiting for video from \(connectedServerName)…"
     }
 
@@ -865,19 +889,23 @@ final class AppModel {
 
     /// Re-enter the immersive view from the menu while already connected (server already found).
     func enterImmersiveSpace() {
-        guard connectionState == .streaming else { return }
+        guard connectionState == .ready, immersiveSpaceState == .closed else { return }
         // Recreate tracking providers before reopening so head tracking resumes — the previous
         // providers stopped when the immersive space closed and can't be re-run.
         trackingManager.prepareForNewSession()
         wantsImmersiveSpace = true
     }
 
-    func disconnect(userInitiated: Bool = true) {
+    func disconnect(userInitiated: Bool = true, keepSelectedServer: Bool = false) {
         if userInitiated {
             shouldAutoReconnect = false
             routeWarning = nil
         }
+        let hadStream = connectedAtNs != 0
         connectedAtNs = 0
+        trackingStartupNotice?.cancel()
+        trackingStartupNotice = nil
+        enterAfterClosing = false
         pendingClientConnect = nil
         lastDecodedFrames = 0
         lastDecodeProgressNs = 0
@@ -890,14 +918,14 @@ final class AppModel {
         trackingSender.disconnect()
         // Let the server end the session now instead of waiting out its tracking timeout, so it
         // returns to discovery and can answer this client's next request immediately.
-        controlChannel.sendGoodbye()
+        if hadStream { controlChannel.sendGoodbye() }
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()
         pendingWiFiConnect?.cancel()
         pendingWiFiConnect = nil
         pendingWiFiServer = nil
-        streamsOverPeerLink = false
+        if !keepSelectedServer { streamsOverPeerLink = false }
         // After the goodbye, which the link forwards before it closes. A lost connection keeps the
         // link, which reconnects on its own while discovery runs again.
         if userInitiated {
@@ -905,16 +933,22 @@ final class AppModel {
         }
         latencyReporter.reset()
 
-        connectionState = .disconnected
-        usesDirectServerAddress = false
         wantsImmersiveSpace = false
-        discoveredServer = nil
+        connectionState = keepSelectedServer ? .ready : .disconnected
+        if !keepSelectedServer {
+            usesDirectServerAddress = false
+            discoveredServer = nil
+        }
         framesDecoded = 0
         isTrackingActive = false
         stats = StreamStats()
         lastControllerPressAt = nil
         previousControllerButtons = 0
-        statusText = "Find your Mac or connect by address"
+        if keepSelectedServer {
+            statusText = hadStream ? "Enter Immersive to resume streaming." : "Enter Immersive to start streaming."
+        } else {
+            statusText = "Find your Mac or connect by address"
+        }
         pixelBufferState.set(nil, presentationTimeNs: 0, decodeTimeNs: 0)
         keyframeRecoveryState.reset()
         renderPoseReprojector.reset()
@@ -995,31 +1029,42 @@ final class AppModel {
         startDiscovery()
     }
 
-    func immersiveSpaceDidOpen() {
+    func beginImmersivePresentation() -> UInt64 {
+        immersivePresentationID &+= 1
+        immersiveSpaceState = .inTransition
+        return immersivePresentationID
+    }
+
+    func immersiveSpaceDidOpen(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID else { return }
         immersiveSpaceState = .open
-        updateTrackingState()
+        guard connectionState == .ready, wantsImmersiveSpace else { return }
+        statusText = "Starting headset tracking…"
+        trackingManager.start()
+        #if targetEnvironment(simulator)
+        // The simulator can exercise the network session without a physical tracked headset.
+        startStreaming()
+        #else
+        trackingStartupNotice = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.immersivePresentationID == presentationID,
+                  self.connectionState == .ready, self.wantsImmersiveSpace else { return }
+            self.statusText = "Waiting for headset tracking. Check tracking permission or return to the menu to retry."
+        }
+        #endif
     }
 
-    func immersiveSpaceDidClose() {
+    func immersiveSpaceDidClose(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID, immersiveSpaceState != .closed else { return }
+        let shouldReenter = enterAfterClosing
+        enterAfterClosing = false
         immersiveSpaceState = .closed
-        // The view was dismissed (e.g. Digital Crown); drop the intent so we settle on the
-        // menu and let the user re-enter explicitly instead of immediately reopening.
         wantsImmersiveSpace = false
-        updateTrackingState()
-    }
-
-    private func updateTrackingState() {
-        // Start as soon as the stream is up rather than waiting for the immersive space to open.
-        // Running the ARKit session is asynchronous (it has to clear authorization first), so
-        // gating it on the space being open meant the renderer's first frames queried a provider
-        // that was not running yet: no device anchor, "this drawable won't be presented", and a
-        // frozen image until the user reconnected. Warming it at connect closes that window.
-        let shouldTrack = connectionState == .streaming
-        streamPresentationState.set(shouldTrack)
-        if shouldTrack {
-            trackingManager.start()
-        } else {
-            stopTracking()
+        if connectionState == .ready || connectionState == .streaming {
+            disconnect(userInitiated: false, keepSelectedServer: true)
+            if shouldReenter {
+                enterImmersiveSpace()
+            }
         }
     }
 
@@ -1144,12 +1189,13 @@ final class AppModel {
     /// Tear the session down and start looking for a server again. Distinct from a user-initiated
     /// disconnect, which stays disconnected.
     private func handleConnectionLost(reason: String) {
-        guard connectionState == .streaming else { return }
+        guard connectionState == .ready || connectionState == .streaming else { return }
         print("[Connection] lost: \(reason)")
+        let resumeImmersive = wantsImmersiveSpace || enterAfterClosing
         disconnect(userInitiated: false)
         statusText = reason
         if shouldAutoReconnect {
-            startDiscovery(reconnectReason: reason)
+            startDiscovery(reconnectReason: reason, autoEnter: resumeImmersive)
         }
     }
 

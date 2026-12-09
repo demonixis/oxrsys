@@ -66,7 +66,7 @@ struct ContentView: View {
         .onDisappear {
             print("[Window] Control window closed")
             // Keep the status visible during streaming unless the user chose to hide it.
-            guard appModel.connectionState == .streaming,
+            guard appModel.connectionState == .streaming || appModel.connectionState == .ready,
                   appModel.keepControlWindowVisibleInImmersive else { return }
             openWindow(id: appModel.controlWindowID)
         }
@@ -106,7 +106,7 @@ struct ContentView: View {
                 Text("Select the OXRSys window, then press a face button or click a stick.")
                     .foregroundStyle(.secondary)
             } else if focusRequestedAt != nil && appModel.immersiveSpaceState == .closed {
-                Text("Press a face button or click a stick to check focus.")
+                Text("Enter Immersive, then press a face button or click a stick to check focus.")
                     .foregroundStyle(.secondary)
             } else {
                 Text("No recent controller input")
@@ -261,13 +261,13 @@ struct ContentView: View {
                 }
             }
 
-        case .streaming:
+        case .ready, .streaming:
             HStack(spacing: 10) {
                 Button("Enter Immersive") {
                     appModel.enterImmersiveSpace()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(appModel.immersiveSpaceState != .closed)
+                .disabled(appModel.connectionState != .ready || appModel.immersiveSpaceState != .closed)
 
                 Button("Disconnect", role: .destructive) {
                     Task {
@@ -319,28 +319,29 @@ struct ContentView: View {
     }
 
     private func applyPresentationState() async {
-        let shouldBeImmersed = appModel.connectionState == .streaming && appModel.wantsImmersiveSpace
+        let shouldBeImmersed = appModel.wantsImmersiveSpace &&
+            (appModel.connectionState == .ready || appModel.connectionState == .streaming)
 
         if shouldBeImmersed {
             guard appModel.immersiveSpaceState == .closed else { return }
-            appModel.immersiveSpaceState = .inTransition
+            let presentationID = appModel.beginImmersivePresentation()
             switch await openImmersiveSpace(id: appModel.immersiveSpaceID) {
             case .opened:
-                appModel.immersiveSpaceDidOpen()
-                appModel.requestKeyframe()
+                appModel.immersiveSpaceDidOpen(presentationID: presentationID)
                 hideControlWindowIfNeeded()
             case .userCancelled, .error:
-                appModel.immersiveSpaceState = .closed
+                appModel.immersiveSpaceDidClose(presentationID: presentationID)
             @unknown default:
-                appModel.immersiveSpaceState = .closed
+                appModel.immersiveSpaceDidClose(presentationID: presentationID)
             }
         } else {
             guard appModel.immersiveSpaceState != .closed else { return }
+            let presentationID = appModel.immersivePresentationID
             appModel.immersiveSpaceState = .inTransition
             // Open the window first: visionOS terminates an app that is left without any scene.
             restoreControlWindowIfNeeded()
             await dismissImmersiveSpace()
-            appModel.immersiveSpaceDidClose()
+            appModel.immersiveSpaceDidClose(presentationID: presentationID)
         }
     }
 

@@ -111,27 +111,31 @@ actor ImmersiveRenderer {
 
     @MainActor
     static func startRenderLoop(_ layerRenderer: LayerRenderer, appModel: AppModel, worldTracking: WorldTrackingProvider) {
+        let presentationID = appModel.immersivePresentationID
         Task(executorPreference: ImmersiveRendererTaskExecutor.shared) {
             let renderer = ImmersiveRenderer(layerRenderer: layerRenderer, appModel: appModel, worldTracking: worldTracking)
-            await renderer.renderLoop()
+            await renderer.renderLoop(presentationID: presentationID)
         }
     }
 
-    private func renderLoop() async {
+    private func renderLoop(presentationID: UInt64) async {
         while true {
             if layerRenderer.state == .invalidated {
                 await MainActor.run {
-                    appModel.immersiveSpaceDidClose()
+                    appModel.immersiveSpaceDidClose(presentationID: presentationID)
                 }
                 return
             }
 
             if layerRenderer.state == .paused {
                 await MainActor.run {
+                    guard appModel.immersivePresentationID == presentationID, appModel.wantsImmersiveSpace else { return }
                     appModel.immersiveSpaceState = .inTransition
                 }
                 layerRenderer.waitUntilRunning()
+                guard layerRenderer.state == .running else { continue }
                 await MainActor.run {
+                    guard appModel.immersivePresentationID == presentationID, appModel.wantsImmersiveSpace else { return }
                     appModel.immersiveSpaceState = .open
                     // References may have been dropped while the view was hidden.
                     appModel.requestKeyframe()
