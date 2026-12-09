@@ -329,8 +329,10 @@ struct ContentView: View {
             case .opened:
                 appModel.immersiveSpaceDidOpen(presentationID: presentationID)
                 hideControlWindowIfNeeded()
-            case .userCancelled, .error:
+            case .userCancelled:
                 appModel.immersiveSpaceDidClose(presentationID: presentationID)
+            case .error:
+                appModel.immersiveSpaceOpenFailed(presentationID: presentationID)
             @unknown default:
                 appModel.immersiveSpaceDidClose(presentationID: presentationID)
             }

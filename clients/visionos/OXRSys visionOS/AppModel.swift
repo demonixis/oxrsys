@@ -221,6 +221,8 @@ final class AppModel {
     var immersiveSpaceState = ImmersiveSpaceState.closed
     private(set) var immersivePresentationID: UInt64 = 0
     private var enterAfterClosing = false
+    private var retryAutomaticImmersionOnError = false
+    private var immersiveOpenRetry: Task<Void, Never>?
     private var trackingStartupNotice: Task<Void, Never>?
     // Serializes ContentView's presentation sync. One AppModel change (a dropped connection sets
     // both connectionState and wantsImmersiveSpace) notifies several observers at once, and two
@@ -755,7 +757,7 @@ final class AppModel {
         autoEnterAfterDiscovery = nil
         if autoEnter {
             if immersiveSpaceState == .closed {
-                enterImmersiveSpace()
+                enterImmersiveSpace(automatically: true)
             } else {
                 enterAfterClosing = true
             }
@@ -888,8 +890,11 @@ final class AppModel {
         "AWDL unavailable. If you use Mac Virtual Display, check that it’s connected. OXRSys can connect over your local network."
 
     /// Re-enter the immersive view from the menu while already connected (server already found).
-    func enterImmersiveSpace() {
+    func enterImmersiveSpace(automatically: Bool = false) {
         guard connectionState == .ready, immersiveSpaceState == .closed else { return }
+        immersiveOpenRetry?.cancel()
+        immersiveOpenRetry = nil
+        retryAutomaticImmersionOnError = automatically
         // Recreate tracking providers before reopening so head tracking resumes — the previous
         // providers stopped when the immersive space closed and can't be re-run.
         trackingManager.prepareForNewSession()
@@ -905,6 +910,9 @@ final class AppModel {
         connectedAtNs = 0
         trackingStartupNotice?.cancel()
         trackingStartupNotice = nil
+        immersiveOpenRetry?.cancel()
+        immersiveOpenRetry = nil
+        retryAutomaticImmersionOnError = false
         enterAfterClosing = false
         pendingClientConnect = nil
         lastDecodedFrames = 0
@@ -1037,6 +1045,7 @@ final class AppModel {
 
     func immersiveSpaceDidOpen(presentationID: UInt64) {
         guard immersivePresentationID == presentationID else { return }
+        retryAutomaticImmersionOnError = false
         immersiveSpaceState = .open
         guard connectionState == .ready, wantsImmersiveSpace else { return }
         statusText = "Starting headset tracking…"
@@ -1063,8 +1072,30 @@ final class AppModel {
         if connectionState == .ready || connectionState == .streaming {
             disconnect(userInitiated: false, keepSelectedServer: true)
             if shouldReenter {
-                enterImmersiveSpace()
+                enterImmersiveSpace(automatically: true)
             }
+        }
+    }
+
+    func immersiveSpaceOpenFailed(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID,
+              immersiveSpaceState == .inTransition else { return }
+        let shouldRetry = retryAutomaticImmersionOnError && wantsImmersiveSpace
+        immersiveSpaceDidClose(presentationID: presentationID)
+        guard connectionState == .ready, !wantsImmersiveSpace else { return }
+        guard shouldRetry else {
+            statusText = "Couldn’t open the immersive view. Select Enter Immersive to try again."
+            return
+        }
+        statusText = "Retrying immersive entry…"
+        // After a runtime restart, visionOS may still be releasing the previous space.
+        // Retry an automatic request once, and let an explicit cancellation return to the menu.
+        immersiveOpenRetry = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.immersivePresentationID == presentationID,
+                  self.connectionState == .ready, self.immersiveSpaceState == .closed,
+                  !self.wantsImmersiveSpace else { return }
+            self.enterImmersiveSpace()
         }
     }
 
@@ -1191,7 +1222,9 @@ final class AppModel {
     private func handleConnectionLost(reason: String) {
         guard connectionState == .ready || connectionState == .streaming else { return }
         print("[Connection] lost: \(reason)")
-        let resumeImmersive = wantsImmersiveSpace || enterAfterClosing
+        // A provider or runtime may close the old space before discovery reports the loss.
+        // The saved preference still applies to the next session.
+        let resumeImmersive = wantsImmersiveSpace || enterAfterClosing || autoEnterImmersiveOnConnect
         disconnect(userInitiated: false)
         statusText = reason
         if shouldAutoReconnect {
