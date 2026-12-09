@@ -10,6 +10,9 @@ struct ContentView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @State private var networkAddresses: [InterfaceAddress] = []
+    @State private var focusRequestID = 0
+    @State private var focusRequestedAt: Date?
+    @State private var focusRequestFailed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -38,24 +41,31 @@ struct ContentView: View {
                 .font(.callout)
             }
 
-            // While immersed the window only shows the status: it stays open to keep the app in
-            // the foreground, and a button there would sit in view and catch stray presses. The
-            // Digital Crown leaves the immersive view and brings the full menu back.
-            if appModel.immersiveSpaceState != .open {
+            // Only keep the focus recovery control beside the status while immersed.
+            if appModel.immersiveSpaceState == .open {
+                controllerFocusControl
+            } else {
                 menu
             }
         }
         .padding(20)
         .frame(width: 360)
+        .background {
+            ControlWindowFocusAdapter(requestID: focusRequestID) {
+                if focusRequestedAt != nil {
+                    focusRequestFailed = true
+                }
+            }
+            .allowsHitTesting(false)
+        }
         .onAppear {
             print("[Window] Control window open")
             VisionTrackingManager.logLaunchDiagnostics()
         }
         .onDisappear {
             print("[Window] Control window closed")
-            // The window holds the app's game-controller opt-in, and a CompositorLayer has no view to
-            // carry it, so visionOS delivers no controller buttons while it is closed. Bring it back
-            // while streaming, unless the user chose to hide it in the immersive view.
+            // Keep the focus recovery control available during streaming unless the user
+            // chose to hide the window in the immersive view.
             guard appModel.connectionState == .streaming,
                   appModel.keepControlWindowVisibleInImmersive else { return }
             openWindow(id: appModel.controlWindowID)
@@ -69,6 +79,8 @@ struct ContentView: View {
             await synchronizePresentationState()
         }
         .onChange(of: appModel.connectionState) { _, _ in
+            focusRequestedAt = nil
+            focusRequestFailed = false
             Task {
                 await synchronizePresentationState()
             }
@@ -77,6 +89,39 @@ struct ContentView: View {
             Task {
                 await synchronizePresentationState()
             }
+        }
+    }
+
+    private var controllerFocusControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button("Reclaim VR Focus", systemImage: "gamecontroller") {
+                focusRequestedAt = .now
+                focusRequestFailed = false
+                focusRequestID += 1
+            }
+            .buttonStyle(.bordered)
+
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let receivedInput = appModel.lastControllerPressAt.map { lastPress in
+                    context.date.timeIntervalSince(lastPress) < 3 &&
+                        lastPress >= (focusRequestedAt ?? .distantPast)
+                } ?? false
+
+                if receivedInput {
+                    Label("Controller input received", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else if focusRequestFailed {
+                    Text("Select the OXRSys window, then press a face button or click a stick.")
+                        .foregroundStyle(.secondary)
+                } else if focusRequestedAt != nil {
+                    Text("Press a face button or click a stick to check focus.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No recent controller input")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
         }
     }
 

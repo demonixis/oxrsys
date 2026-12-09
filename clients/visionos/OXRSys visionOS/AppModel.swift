@@ -276,8 +276,17 @@ final class AppModel {
     }
     var leftControllerIndicator = ControllerIndicator.unpaired
     var rightControllerIndicator = ControllerIndicator.unpaired
+    private(set) var lastControllerPressAt: Date?
+    private var previousControllerButtons: UInt32 = 0
 
     private func updateControllerIndicators(left: VisionControllerState?, right: VisionControllerState?) {
+        guard connectionState == .streaming else { return }
+        let buttons = (left?.buttonState ?? 0) | (right?.buttonState ?? 0)
+        if buttons & ~previousControllerButtons != 0 {
+            lastControllerPressAt = .now
+        }
+        previousControllerButtons = buttons
+
         let paired = GCController.controllers()
             .filter { $0.productCategory == GCProductCategorySpatialController }
             .map { $0.vendorName ?? "" }
@@ -895,6 +904,8 @@ final class AppModel {
         framesDecoded = 0
         isTrackingActive = false
         stats = StreamStats()
+        lastControllerPressAt = nil
+        previousControllerButtons = 0
         statusText = "Find your Mac or connect by address"
         pixelBufferState.set(nil, presentationTimeNs: 0, decodeTimeNs: 0)
         keyframeRecoveryState.reset()
