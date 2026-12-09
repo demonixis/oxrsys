@@ -261,6 +261,7 @@ final class AppModel {
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
     var statusText = "Looking for OXRSys on your Mac…"
+    private(set) var routeWarning: String?
     var directServerHost = UserDefaults.standard.string(
         forKey: AppModel.directServerHostPreferenceKey
     ) ?? ""
@@ -362,6 +363,7 @@ final class AppModel {
     private var peerLinkInterfaceName: String?
     /// A runtime advertises the direct link, which may not be ready yet.
     private var peerLinkAdvertised = false
+    private var peerLinkUnavailable = false
     /// The current session goes through the direct link's loopback relay.
     private var streamsOverPeerLink = false
     /// Connects to a server found over Wi-Fi unless the direct link finds the runtime first.
@@ -555,6 +557,7 @@ final class AppModel {
         guard connectionState == .disconnected else { return }
         shouldAutoReconnect = true
         usesDirectServerAddress = false
+        if reconnectReason == nil { routeWarning = nil }
         connectionState = .discovering
         discoveredServer = nil
         statusText = reconnectReason.map { "\($0). Looking for the runtime again…" }
@@ -589,15 +592,24 @@ final class AppModel {
     /// Prefers the direct link: a server found over it connects at once, and while a runtime
     /// advertises the link, one found over Wi-Fi waits a short window for the link to find it too.
     private func serverFound(_ server: DiscoveredServer) {
-        guard peerLinkAdvertised, server.address != PeerToPeerLink.relayHost else {
+        if Self.usesPeerLink, server.address == PeerToPeerLink.relayHost {
+            guard !peerLinkUnavailable else { return }
+            connect(to: server)
+            return
+        }
+        guard Self.usesPeerLink, !peerLinkUnavailable else {
             connect(to: server)
             return
         }
         guard pendingWiFiConnect == nil else { return }
-        statusText = "Found \(server.name). Checking for Direct Wi-Fi…"
         pendingWiFiConnect = Task { [weak self] in
-            try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
+            try? await Task.sleep(for: .milliseconds(500))
             guard let self, !Task.isCancelled, self.connectionState == .discovering else { return }
+            if self.peerLinkAdvertised && !self.peerLinkUnavailable {
+                self.statusText = "Found \(server.name). Checking for AWDL…"
+                try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
+            }
+            guard !Task.isCancelled, self.connectionState == .discovering else { return }
             self.connect(to: server)
         }
     }
@@ -622,21 +634,32 @@ final class AppModel {
     }
 
     private func handlePeerLinkEvent(_ event: PeerToPeerLink.Event) {
+        guard !usesDirectServerAddress, connectionState == .discovering || streamsOverPeerLink else { return }
         switch event {
         case let .ready(serviceName, interfaceName):
             peerLinkServiceName = serviceName
             peerLinkInterfaceName = interfaceName
+            peerLinkUnavailable = false
+            routeWarning = nil
             if streamsOverPeerLink {
                 streamingStatusText = peerLinkStreamingStatus
             }
+        case .directUnavailable:
+            peerLinkUnavailable = true
+            routeWarning = Self.awdlFallbackWarning
+        case let .localAddress(address):
+            guard connectionState == .discovering else { return }
+            discovery.addProbeHost(address)
         case .lost:
             peerLinkServiceName = nil
             peerLinkInterfaceName = nil
             if streamsOverPeerLink {
-                handleConnectionLost(reason: "The network relay was lost")
+                routeWarning = Self.awdlFallbackWarning
+                handleConnectionLost(reason: "The AWDL connection was lost")
             }
         case let .advertised(advertised):
             peerLinkAdvertised = advertised
+            if !advertised { peerLinkUnavailable = false }
         }
     }
 
@@ -645,6 +668,7 @@ final class AppModel {
         peerLinkServiceName = nil
         peerLinkInterfaceName = nil
         peerLinkAdvertised = false
+        peerLinkUnavailable = false
     }
 
     func connectDirect() {
@@ -657,6 +681,7 @@ final class AppModel {
         directServerHost = host
         UserDefaults.standard.set(host, forKey: Self.directServerHostPreferenceKey)
         usesDirectServerAddress = true
+        routeWarning = nil
         connectionState = .discovering
         discoveredServer = nil
         statusText = "Contacting \(host)..."
@@ -791,6 +816,10 @@ final class AppModel {
         pendingClientConnect = clientConnect
         lastClientConnectSentNs = VideoReceiver.monotonicNs()
         streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
+        if Self.usesPeerLink && !streamsOverPeerLink && !usesDirectServerAddress {
+            routeWarning = Self.awdlFallbackWarning
+            stopPeerLink()
+        }
         connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
         trackingSender.connect(serverIP: serverAddress)
         connectedServerAddress = serverAddress
@@ -804,16 +833,19 @@ final class AppModel {
         wantsImmersiveSpace = autoEnterImmersiveOnConnect
         streamingStatusText = streamsOverPeerLink
             ? peerLinkStreamingStatus
-            : "Streaming from \(server.name) via \(serverAddress)"
+            : "Streaming from \(server.name) via local network (\(serverAddress))"
         statusText = "Waiting for video from \(connectedServerName)…"
     }
 
     private var peerLinkStreamingStatus: String {
         if let peerLinkInterfaceName {
-            return "Streaming from \(connectedServerName) via Direct Wi-Fi (\(peerLinkInterfaceName))"
+            return "Streaming from \(connectedServerName) via AWDL (\(peerLinkInterfaceName))"
         }
-        return "Streaming from \(connectedServerName) via network relay"
+        return "Streaming from \(connectedServerName) via AWDL"
     }
+
+    private static let awdlFallbackWarning =
+        "AWDL unavailable. If you use Mac Virtual Display, check that it’s connected. OXRSys can connect over your local network."
 
     /// Re-enter the immersive view from the menu while already connected (server already found).
     func enterImmersiveSpace() {
@@ -827,6 +859,7 @@ final class AppModel {
     func disconnect(userInitiated: Bool = true) {
         if userInitiated {
             shouldAutoReconnect = false
+            routeWarning = nil
         }
         connectedAtNs = 0
         pendingClientConnect = nil

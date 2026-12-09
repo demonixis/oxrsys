@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Foundation
+import Network
 import os
 import XCTest
 @testable import OXRSysStreaming
@@ -12,6 +13,21 @@ final class PeerToPeerLinkTests: XCTestCase {
         XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["awdl0", "en0"]))
         XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["en5"]))
         XCTAssertNil(PeerToPeerLink.directInterfaceName(in: []))
+        XCTAssertEqual(PeerToPeerLink.directInterfaceName(in: ["awdl0", "en0"], endpoint: "awdl0"), "awdl0")
+        XCTAssertEqual(PeerToPeerLink.directInterfaceName(in: ["awdl0", "en0"], required: "awdl0"), "awdl0")
+        XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["awdl0"], endpoint: "en0"))
+        XCTAssertNil(PeerToPeerLink.directInterfaceName(in: ["awdl0"], required: "awdl0", endpoint: "en0"))
+    }
+
+    func testFallbackUsesTheRuntimesIPv4Address() {
+        func address(_ host: NWEndpoint.Host) -> String? {
+            PeerToPeerLink.localIPv4Address(for: .hostPort(host: host, port: 9946))
+        }
+        XCTAssertEqual(address("192.168.1.42"), "192.168.1.42")
+        XCTAssertNil(address("127.0.0.1"))
+        XCTAssertNil(address("0.0.0.0"))
+        XCTAssertNil(address("255.255.255.255"))
+        XCTAssertNil(address("fe80::1234"))
     }
 
     func testFrameTagsTheUnmodifiedDatagram() {

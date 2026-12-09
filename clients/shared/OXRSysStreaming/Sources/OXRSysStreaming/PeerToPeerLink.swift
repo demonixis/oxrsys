@@ -236,7 +236,10 @@ public final class PeerToPeerLink: @unchecked Sendable {
 
     public enum Event: Sendable {
         /// Datagrams to `relayHost` now reach the runtime advertised as `serviceName`.
-        case ready(serviceName: String, directInterfaceName: String?)
+        case ready(serviceName: String, directInterfaceName: String)
+        /// The direct attempt failed. Resolve the advertised Mac over infrastructure IPv4.
+        case directUnavailable
+        case localAddress(String)
         /// A ready connection failed or was cancelled.
         case lost
         /// Whether the browser currently lists a runtime advertising the service.
@@ -259,6 +262,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
     /// Infrastructure interfaces excluded so the connection has to use the peer-to-peer radio
     /// (awdl). Network.framework picks the shared Wi-Fi network whenever both devices are on it.
     private var prohibitedInterfaces: [NWInterface] = []
+    private var requiredDirectInterface: NWInterface?
     private var directAttemptFailed = false
     private var counterTimer: DispatchSourceTimer?
 
@@ -277,15 +281,14 @@ public final class PeerToPeerLink: @unchecked Sendable {
             browser.stateUpdateHandler = { state in
                 print("[P2P] Browser \(state)")
             }
-            browser.browseResultsChangedHandler = { [weak self] results, changes in
+            browser.browseResultsChangedHandler = { [weak self] results, _ in
                 print("[P2P] Browse results: \(results.map { "\($0.endpoint)" })")
                 guard let self else { return }
-                let serviceRemoved = changes.contains { change in
-                    if case .removed = change { return true }
-                    return false
-                }
-                if serviceRemoved {
+                if let connection, !results.contains(where: { $0.endpoint == connection.endpoint }) {
                     dropConnectionToStoppedRuntime()
+                }
+                if connection == nil && results.isEmpty {
+                    resetRouteAttempt()
                 }
                 self.onEvent?(.advertised(!results.isEmpty))
                 connectIfIdle()
@@ -305,32 +308,44 @@ public final class PeerToPeerLink: @unchecked Sendable {
             browser?.cancel()
             browser = nil
             closeConnection()
+            resetRouteAttempt()
             print("[P2P] Stopped")
         }
     }
 
-    private func connectIfIdle() {
+    private func connectIfIdle(to endpoint: NWEndpoint? = nil) {
         guard running, connection == nil,
-              let result = browser?.browseResults.first,
+              let result = browser?.browseResults.first(where: { endpoint == nil || $0.endpoint == endpoint }),
               case let .service(name, _, _, _) = result.endpoint else { return }
 
         let parameters = NWParameters.udp
-        parameters.includePeerToPeer = true
+        parameters.includePeerToPeer = !directAttemptFailed
         // Wi-Fi video access category: the link is dominated by real-time video, and tracking and
         // control share its latency needs. Voice is meant for small low-rate flows.
         parameters.serviceClass = .interactiveVideo
-        parameters.prohibitedInterfaces = prohibitedInterfaces
+        if directAttemptFailed {
+            (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+        } else {
+            parameters.requiredInterface = requiredDirectInterface ?? result.interfaces.first(where: Self.isPeerToPeer)
+            parameters.prohibitedInterfaces = prohibitedInterfaces
+        }
         let connection = NWConnection(to: result.endpoint, using: parameters)
         self.connection = connection
         connection.stateUpdateHandler = { [weak self] state in
             self?.handle(state, of: connection, serviceName: name)
         }
         connection.pathUpdateHandler = { [weak self] path in
-            guard let self, connection === self.connection, self.relay != nil else { return }
-            self.reportRoute(serviceName: name, path: path)
+            guard let self, connection === self.connection, case .ready = connection.state else { return }
+            self.handleReadyPath(path, connection: connection, serviceName: name)
         }
         print("[P2P] Connecting to \(name)")
         connection.start(queue: queue)
+        if !directAttemptFailed {
+            queue.asyncAfter(deadline: .now() + .seconds(Self.directAttemptTimeoutSeconds)) { [weak self] in
+                guard let self, connection === self.connection, self.relay == nil else { return }
+                self.useLocalNetwork()
+            }
+        }
     }
 
     private func handle(_ state: NWConnection.State, of connection: NWConnection, serviceName: String) {
@@ -338,37 +353,61 @@ public final class PeerToPeerLink: @unchecked Sendable {
         let interfaces = connection.currentPath?.availableInterfaces.map { "\($0.name) (\($0.type))" } ?? []
         print("[P2P] Connection \(state) via \(interfaces)")
 
-        let directOnly = !prohibitedInterfaces.isEmpty
         switch state {
-        case .ready where relay != nil:
-            reportRoute(serviceName: serviceName, path: connection.currentPath)
-        case .ready where !directOnly && !directAttemptFailed:
-            let infrastructure = connection.currentPath?.availableInterfaces.filter { !Self.isPeerToPeer($0) } ?? []
-            if !infrastructure.isEmpty {
-                print("[P2P] Ready over the shared network; retrying on the peer-to-peer radio only")
-                prohibitedInterfaces = infrastructure
-                closeConnection()
-                connectIfIdle()
-                queue.asyncAfter(deadline: .now() + .seconds(Self.directAttemptTimeoutSeconds)) { [weak self] in
-                    self?.giveUpDirectAttemptIfNotReady()
-                }
+        case .ready:
+            handleReadyPath(connection.currentPath, connection: connection, serviceName: serviceName)
+        case .waiting where relay != nil:
+            useLocalNetwork()
+        case .failed, .cancelled:
+            if !directAttemptFailed {
+                useLocalNetwork()
                 return
             }
-            startRelay(on: connection, serviceName: serviceName)
-        case .ready:
-            startRelay(on: connection, serviceName: serviceName)
-        case .failed where directOnly && relay == nil, .cancelled where directOnly && relay == nil:
-            giveUpDirectAttemptIfNotReady()
-        case .failed, .cancelled:
-            let wasReady = relay != nil
             closeConnection()
-            if wasReady {
-                onEvent?(.lost)
-            }
             queue.asyncAfter(deadline: .now() + Self.retryDelay) { [weak self] in self?.connectIfIdle() }
         default:
             break
         }
+    }
+
+    private func handleReadyPath(_ path: NWPath?, connection: NWConnection, serviceName: String) {
+        guard let path, path.status == .satisfied else { return }
+        if directAttemptFailed {
+            if let address = Self.localIPv4Address(for: path.remoteEndpoint) {
+                onEvent?(.localAddress(address))
+            }
+            return
+        }
+
+        let interfaces = path.availableInterfaces
+        let required = connection.parameters.requiredInterface?.name
+        let endpointInterface: String? = if case let .hostPort(host, _) = path.remoteEndpoint {
+            host.interface?.name
+        } else {
+            nil
+        }
+        if let name = Self.directInterfaceName(in: interfaces.map(\.name),
+                                               required: required, endpoint: endpointInterface) {
+            if relay == nil {
+                startRelay(on: connection)
+            }
+            if relay != nil {
+                onEvent?(.ready(serviceName: serviceName, directInterfaceName: name))
+            }
+            return
+        }
+        guard relay == nil, required == nil, prohibitedInterfaces.isEmpty else {
+            useLocalNetwork()
+            return
+        }
+        requiredDirectInterface = interfaces.first(where: Self.isPeerToPeer)
+        prohibitedInterfaces = interfaces.filter { !Self.isPeerToPeer($0) }
+        guard requiredDirectInterface != nil || !prohibitedInterfaces.isEmpty else {
+            useLocalNetwork()
+            return
+        }
+        closeConnection()
+        connectIfIdle(to: connection.endpoint)
     }
 
     /// A removed service is a runtime that stopped its listener. A UDP connection to it stays
@@ -379,8 +418,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
         print("[P2P] Runtime stopped advertising; dropping its connection")
         let wasReady = relay != nil
         closeConnection()
-        prohibitedInterfaces = []
-        directAttemptFailed = false
+        resetRouteAttempt()
         if wasReady {
             onEvent?(.lost)
         }
@@ -394,22 +432,44 @@ public final class PeerToPeerLink: @unchecked Sendable {
         name.hasPrefix("awdl") || name.hasPrefix("llw")
     }
 
-    static func directInterfaceName(in names: [String]) -> String? {
+    static func directInterfaceName(in names: [String], required: String? = nil,
+                                    endpoint: String? = nil) -> String? {
+        if let endpoint {
+            return isPeerToPeerInterfaceName(endpoint) ? endpoint : nil
+        }
+        if let required {
+            return isPeerToPeerInterfaceName(required) ? required : nil
+        }
         guard names.allSatisfy(isPeerToPeerInterfaceName) else { return nil }
         return names.first
     }
 
-    /// The peer-to-peer-only attempt did not become ready: use the shared Wi-Fi network.
-    private func giveUpDirectAttemptIfNotReady() {
-        guard !prohibitedInterfaces.isEmpty, relay == nil else { return }
-        print("[P2P] Peer-to-peer radio unavailable; using the shared network")
-        prohibitedInterfaces = []
-        directAttemptFailed = true
-        closeConnection()
-        connectIfIdle()
+    static func localIPv4Address(for endpoint: NWEndpoint?) -> String? {
+        guard case let .hostPort(.ipv4(address), _) = endpoint, !address.isLoopback,
+              !address.isMulticast, address != .any, address != .broadcast else { return nil }
+        return IPv4Address(address.rawValue)?.debugDescription
     }
 
-    private func startRelay(on connection: NWConnection, serviceName: String) {
+    private func resetRouteAttempt() {
+        directAttemptFailed = false
+        prohibitedInterfaces = []
+        requiredDirectInterface = nil
+    }
+
+    private func useLocalNetwork() {
+        print("[P2P] AWDL unavailable; resolving the runtime on the local network")
+        let wasReady = relay != nil
+        let endpoint = connection?.endpoint
+        directAttemptFailed = true
+        closeConnection()
+        onEvent?(.directUnavailable)
+        if wasReady {
+            onEvent?(.lost)
+        }
+        connectIfIdle(to: endpoint)
+    }
+
+    private func startRelay(on connection: NWConnection) {
         let relay = PeerToPeerRelay(queue: queue) { framed in
             connection.send(content: framed, completion: .idempotent)
         }
@@ -420,12 +480,6 @@ public final class PeerToPeerLink: @unchecked Sendable {
         self.relay = relay
         receive(on: connection, relay: relay)
         startCounterLog()
-        reportRoute(serviceName: serviceName, path: connection.currentPath)
-    }
-
-    private func reportRoute(serviceName: String, path: NWPath?) {
-        let interfaces = path?.availableInterfaces.map(\.name) ?? []
-        onEvent?(.ready(serviceName: serviceName, directInterfaceName: Self.directInterfaceName(in: interfaces)))
     }
 
     private func receive(on connection: NWConnection, relay: PeerToPeerRelay) {

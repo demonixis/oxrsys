@@ -143,6 +143,14 @@ final class ProtocolLayoutTests: XCTestCase {
     }
 
     func testDiscoveryKeepsProbingKnownHostsUntilOneAnswers() throws {
+        try checkDiscoveryProbeRetries(addAfterStarting: false)
+    }
+
+    func testDiscoveryProbesAHostResolvedWhileSearching() throws {
+        try checkDiscoveryProbeRetries(addAfterStarting: true)
+    }
+
+    private func checkDiscoveryProbeRetries(addAfterStarting: Bool) throws {
         let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         XCTAssertGreaterThanOrEqual(socket, 0)
         guard socket >= 0 else { return }
@@ -198,10 +206,13 @@ final class ProtocolLayoutTests: XCTestCase {
 
         let clientFinished = expectation(description: "client found the probed server")
         let client = DiscoveryClient()
-        client.start(probeHosts: ["127.0.0.1"]) { server in
+        client.start(probeHosts: addAfterStarting ? [] : ["127.0.0.1"]) { server in
             guard server.announce.refreshRateHz == 96 else { return }
             XCTAssertEqual(server.address, "127.0.0.1")
             clientFinished.fulfill()
+        }
+        if addAfterStarting {
+            client.addProbeHost("127.0.0.1")
         }
 
         wait(for: [serverFinished, clientFinished], timeout: 5)

@@ -43,11 +43,20 @@ public final class DiscoveryClient: @unchecked Sendable {
     private struct State {
         var socket: Int32 = -1
         var running = false
+        var additionalProbeHosts: Set<String> = []
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     public init() {}
+
+    public func addProbeHost(_ host: String) {
+        guard let host = Self.normalizedDirectHost(host) else { return }
+        state.withLock { state in
+            guard state.running else { return }
+            state.additionalProbeHosts.insert(host)
+        }
+    }
 
     /// Returns a canonical IPv4 address or DNS hostname suitable for direct discovery.
     /// Ports and URL syntax are rejected because the runtime control port is fixed by protocol.
@@ -91,6 +100,7 @@ public final class DiscoveryClient: @unchecked Sendable {
                 return false
             }
             state.running = true
+            state.additionalProbeHosts.removeAll()
             return true
         }
         guard shouldStart else { return }
@@ -148,9 +158,10 @@ public final class DiscoveryClient: @unchecked Sendable {
 
             while isRunning() {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
-                if !probeHosts.isEmpty, lastProbeNs == 0 || nowNs - lastProbeNs >= Self.probeIntervalNs {
+                if lastProbeNs == 0 || nowNs - lastProbeNs >= Self.probeIntervalNs {
                     lastProbeNs = nowNs
-                    for host in probeHosts {
+                    let additionalHosts = state.withLock { $0.additionalProbeHosts }
+                    for host in probeHosts + additionalHosts.filter({ !probeHosts.contains($0) }) {
                         if probeTargets[host] == nil, var resolved = Self.resolveIPv4Address(host) {
                             resolved.sin_port = OXRProtocol.controlPort.bigEndian
                             probeTargets[host] = resolved

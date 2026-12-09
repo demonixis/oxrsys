@@ -24,6 +24,13 @@ struct ContentView: View {
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if let warning = appModel.routeWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.yellow)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 14) {
                     controllerIndicator("L", appModel.leftControllerIndicator)
                     controllerIndicator("R", appModel.rightControllerIndicator)
