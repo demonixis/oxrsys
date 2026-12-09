@@ -41,15 +41,16 @@ struct ContentView: View {
                 .font(.callout)
             }
 
-            // Only keep the focus recovery control beside the status while immersed.
-            if appModel.immersiveSpaceState == .open {
-                controllerFocusControl
-            } else {
+            // Keep the immersive panel read-only so gameplay presses have no button to target.
+            if appModel.immersiveSpaceState == .closed {
                 menu
+            } else {
+                controllerFocusStatus
             }
         }
         .padding(20)
         .frame(width: 360)
+        .allowsHitTesting(appModel.immersiveSpaceState == .closed)
         .background {
             ControlWindowFocusAdapter(requestID: focusRequestID) {
                 if focusRequestedAt != nil {
@@ -64,8 +65,7 @@ struct ContentView: View {
         }
         .onDisappear {
             print("[Window] Control window closed")
-            // Keep the focus recovery control available during streaming unless the user
-            // chose to hide the window in the immersive view.
+            // Keep the status visible during streaming unless the user chose to hide it.
             guard appModel.connectionState == .streaming,
                   appModel.keepControlWindowVisibleInImmersive else { return }
             openWindow(id: appModel.controlWindowID)
@@ -92,37 +92,28 @@ struct ContentView: View {
         }
     }
 
-    private var controllerFocusControl: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button("Reclaim VR Focus", systemImage: "gamecontroller") {
-                focusRequestedAt = .now
-                focusRequestFailed = false
-                focusRequestID += 1
-            }
-            .buttonStyle(.bordered)
+    private var controllerFocusStatus: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let receivedInput = appModel.lastControllerPressAt.map { lastPress in
+                context.date.timeIntervalSince(lastPress) < 3 &&
+                    lastPress >= (focusRequestedAt ?? .distantPast)
+            } ?? false
 
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let receivedInput = appModel.lastControllerPressAt.map { lastPress in
-                    context.date.timeIntervalSince(lastPress) < 3 &&
-                        lastPress >= (focusRequestedAt ?? .distantPast)
-                } ?? false
-
-                if receivedInput {
-                    Label("Controller input received", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else if focusRequestFailed {
-                    Text("Select the OXRSys window, then press a face button or click a stick.")
-                        .foregroundStyle(.secondary)
-                } else if focusRequestedAt != nil {
-                    Text("Press a face button or click a stick to check focus.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("No recent controller input")
-                        .foregroundStyle(.secondary)
-                }
+            if receivedInput {
+                Label("Controller input received", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if focusRequestFailed && appModel.immersiveSpaceState == .closed {
+                Text("Select the OXRSys window, then press a face button or click a stick.")
+                    .foregroundStyle(.secondary)
+            } else if focusRequestedAt != nil && appModel.immersiveSpaceState == .closed {
+                Text("Press a face button or click a stick to check focus.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No recent controller input")
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption)
         }
+        .font(.caption)
     }
 
     /// Gray: not paired. Orange: paired, not tracked yet. Yellow: tracked, no button or axis seen
@@ -284,6 +275,14 @@ struct ContentView: View {
                     }
                 }
             }
+
+            Button("Reclaim VR Focus", systemImage: "gamecontroller") {
+                focusRequestedAt = .now
+                focusRequestFailed = false
+                focusRequestID += 1
+            }
+            .buttonStyle(.bordered)
+            controllerFocusStatus
         }
     }
 
