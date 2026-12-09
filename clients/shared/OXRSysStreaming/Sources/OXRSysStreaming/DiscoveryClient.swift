@@ -43,6 +43,7 @@ public final class DiscoveryClient: @unchecked Sendable {
     private struct State {
         var socket: Int32 = -1
         var running = false
+        var generation: UInt64 = 0
         var additionalProbeHosts: Set<String> = []
     }
 
@@ -55,6 +56,10 @@ public final class DiscoveryClient: @unchecked Sendable {
         state.withLock { state in
             guard state.running else { return }
             state.additionalProbeHosts.insert(host)
+            // A newly ready AWDL relay or resolved LAN address need not wait for the next sweep.
+            if state.socket >= 0, let address = Self.numericIPv4Address(host) {
+                Self.sendProbe(to: address, from: state.socket)
+            }
         }
     }
 
@@ -95,20 +100,12 @@ public final class DiscoveryClient: @unchecked Sendable {
     /// only while it is waiting for a client, so probing continues until one does.
     public func start(probeHosts: [String] = [],
                       onServerFound: @escaping @Sendable (DiscoveredServer) -> Void) {
-        let shouldStart = state.withLock { state in
-            if state.running {
-                return false
-            }
-            state.running = true
-            state.additionalProbeHosts.removeAll()
-            return true
-        }
-        guard shouldStart else { return }
+        guard let generation = beginSearch() else { return }
 
         let thread = Thread { [self] in
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else {
-                state.withLock { $0.running = false }
+                _ = finishPendingStart(generation: generation)
                 print("[Discovery] Failed to create socket: \(errno)")
                 return
             }
@@ -131,7 +128,7 @@ public final class DiscoveryClient: @unchecked Sendable {
             guard bindResult == 0 else {
                 print("[Discovery] Bind failed: \(errno)")
                 close(fd)
-                state.withLock { $0.running = false }
+                _ = finishPendingStart(generation: generation)
                 return
             }
 
@@ -140,7 +137,7 @@ public final class DiscoveryClient: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
             let shouldContinue = state.withLock { state in
-                guard state.running else { return false }
+                guard state.running, state.generation == generation else { return false }
                 state.socket = fd
                 return true
             }
@@ -154,24 +151,32 @@ public final class DiscoveryClient: @unchecked Sendable {
             var senderAddr = sockaddr_in()
             var senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             var probeTargets: [String: sockaddr_in] = [:]
+            var resolvingHosts: [String: IPv4Resolution] = [:]
             var lastProbeNs: UInt64 = 0
 
-            while isRunning() {
+            while isRunning(generation: generation) {
+                for (host, lookup) in resolvingHosts where lookup.completed.wait(timeout: .now()) == .success {
+                    resolvingHosts.removeValue(forKey: host)
+                    if let address = lookup.address() {
+                        probeTargets[host] = address
+                        Self.sendProbe(to: address, from: fd)
+                    }
+                }
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 if lastProbeNs == 0 || nowNs - lastProbeNs >= Self.probeIntervalNs {
                     lastProbeNs = nowNs
                     let additionalHosts = state.withLock { $0.additionalProbeHosts }
                     for host in probeHosts + additionalHosts.filter({ !probeHosts.contains($0) }) {
-                        if probeTargets[host] == nil, var resolved = Self.resolveIPv4Address(host) {
-                            resolved.sin_port = OXRProtocol.controlPort.bigEndian
-                            probeTargets[host] = resolved
-                        }
-                        guard var target = probeTargets[host] else { continue }
-                        var request = MessageType.discoveryRequest.rawValue
-                        _ = withUnsafePointer(to: &target) { pointer in
-                            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                                sendto(fd, &request, MemoryLayout<UInt8>.size, 0, socketAddress,
-                                       socklen_t(MemoryLayout<sockaddr_in>.size))
+                        if let target = probeTargets[host] {
+                            Self.sendProbe(to: target, from: fd)
+                        } else if let address = Self.numericIPv4Address(host) {
+                            probeTargets[host] = address
+                            Self.sendProbe(to: address, from: fd)
+                        } else if resolvingHosts[host] == nil {
+                            let lookup = IPv4Resolution()
+                            resolvingHosts[host] = lookup
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                lookup.finish(with: Self.resolveIPv4Address(host))
                             }
                         }
                     }
@@ -184,7 +189,7 @@ public final class DiscoveryClient: @unchecked Sendable {
                     }
                 }
 
-                guard n > 0 else { continue }
+                guard n > 0, isRunning(generation: generation) else { continue }
                 guard buf[0] == MessageType.serverAnnounce.rawValue else { continue }
                 guard n >= OXRProtocol.serverAnnounceBaseSize else { continue }
 
@@ -206,17 +211,7 @@ public final class DiscoveryClient: @unchecked Sendable {
                 onServerFound(server)
             }
 
-            let shouldClose = state.withLock { state in
-                state.running = false
-                if state.socket == fd {
-                    state.socket = -1
-                    return true
-                }
-                return false
-            }
-            if shouldClose {
-                close(fd)
-            }
+            _ = finish(socket: fd, generation: generation)
             print("[Discovery] Stopped")
         }
         thread.qualityOfService = .userInitiated
@@ -237,14 +232,7 @@ public final class DiscoveryClient: @unchecked Sendable {
             return
         }
 
-        let shouldStart = state.withLock { state in
-            if state.running {
-                return false
-            }
-            state.running = true
-            return true
-        }
-        guard shouldStart else {
+        guard let generation = beginSearch() else {
             onError("A server search is already in progress.")
             return
         }
@@ -259,13 +247,13 @@ public final class DiscoveryClient: @unchecked Sendable {
                 timeout: .now() + Self.directDiscoveryResolutionTimeout
             )
             guard resolutionResult == .success else {
-                if finishPendingStart() {
+                if finishPendingStart(generation: generation) {
                     onError("Timed out resolving \(host) to an IPv4 address.")
                 }
                 return
             }
             guard var targetAddress = resolution.address() else {
-                if finishPendingStart() {
+                if finishPendingStart(generation: generation) {
                     onError("Could not resolve \(host) to an IPv4 address.")
                 }
                 return
@@ -274,7 +262,7 @@ public final class DiscoveryClient: @unchecked Sendable {
 
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else {
-                if finishPendingStart() {
+                if finishPendingStart(generation: generation) {
                     onError("Could not create the direct discovery socket.")
                 }
                 return
@@ -285,7 +273,7 @@ public final class DiscoveryClient: @unchecked Sendable {
                        socklen_t(MemoryLayout<timeval>.size))
 
             let shouldContinue = state.withLock { state in
-                guard state.running else { return false }
+                guard state.running, state.generation == generation else { return false }
                 state.socket = fd
                 return true
             }
@@ -297,7 +285,7 @@ public final class DiscoveryClient: @unchecked Sendable {
             var request = MessageType.discoveryRequest.rawValue
             var buffer = [UInt8](repeating: 0, count: 2048)
 
-            for _ in 0..<Self.directDiscoveryAttempts where isRunning() {
+            for _ in 0..<Self.directDiscoveryAttempts where isRunning(generation: generation) {
                 let sent = withUnsafePointer(to: &targetAddress) { pointer in
                     pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
                         sendto(fd, &request, MemoryLayout<UInt8>.size, 0, socketAddress,
@@ -331,13 +319,13 @@ public final class DiscoveryClient: @unchecked Sendable {
 
                 guard let address = Self.ipv4String(senderAddress.sin_addr) else { continue }
                 let server = DiscoveredServer(announce: announce, address: address)
-                guard finish(socket: fd) else { return }
+                guard finish(socket: fd, generation: generation) else { return }
                 print("[Discovery] Directly found server: \(server.name) at \(address)")
                 onServerFound(server)
                 return
             }
 
-            guard finish(socket: fd) else { return }
+            guard finish(socket: fd, generation: generation) else { return }
             onError(
                 "No OXRSys runtime responded at \(host):\(OXRProtocol.controlPort). " +
                 "Check the address, runtime state, and local network."
@@ -425,13 +413,23 @@ public final class DiscoveryClient: @unchecked Sendable {
         stop()
     }
 
-    private func isRunning() -> Bool {
-        state.withLock { $0.running }
+    private func beginSearch() -> UInt64? {
+        state.withLock { state in
+            guard !state.running else { return nil }
+            state.running = true
+            state.generation &+= 1
+            state.additionalProbeHosts.removeAll()
+            return state.generation
+        }
     }
 
-    private func finishPendingStart() -> Bool {
+    private func isRunning(generation: UInt64) -> Bool {
+        state.withLock { $0.running && $0.generation == generation }
+    }
+
+    private func finishPendingStart(generation: UInt64) -> Bool {
         state.withLock { state in
-            guard state.running, state.socket < 0 else { return false }
+            guard state.running, state.generation == generation, state.socket < 0 else { return false }
             state.running = false
             return true
         }
@@ -439,9 +437,9 @@ public final class DiscoveryClient: @unchecked Sendable {
 
     /// Clears and closes a socket only when this worker still owns it. Returns false when stop()
     /// already cancelled and closed it, which also suppresses stale callbacks.
-    private func finish(socket fd: Int32) -> Bool {
+    private func finish(socket fd: Int32, generation: UInt64) -> Bool {
         let shouldClose = state.withLock { state in
-            guard state.running, state.socket == fd else { return false }
+            guard state.running, state.generation == generation, state.socket == fd else { return false }
             state.running = false
             state.socket = -1
             return true
@@ -450,6 +448,25 @@ public final class DiscoveryClient: @unchecked Sendable {
             close(fd)
         }
         return shouldClose
+    }
+
+    private static func sendProbe(to address: sockaddr_in, from fd: Int32) {
+        var target = address
+        target.sin_port = OXRProtocol.controlPort.bigEndian
+        var request = MessageType.discoveryRequest.rawValue
+        withUnsafePointer(to: &target) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                _ = sendto(fd, &request, MemoryLayout<UInt8>.size, MSG_DONTWAIT, socketAddress,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+
+    private static func numericIPv4Address(_ host: String) -> sockaddr_in? {
+        var result = sockaddr_in()
+        result.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        result.sin_family = sa_family_t(AF_INET)
+        return inet_pton(AF_INET, host, &result.sin_addr) == 1 ? result : nil
     }
 
     private static func resolveIPv4Address(_ host: String) -> sockaddr_in? {

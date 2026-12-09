@@ -150,7 +150,11 @@ final class ProtocolLayoutTests: XCTestCase {
         try checkDiscoveryProbeRetries(addAfterStarting: true)
     }
 
-    private func checkDiscoveryProbeRetries(addAfterStarting: Bool) throws {
+    func testDiscoveryProbesImmediatelyWhenARouteBecomesReady() throws {
+        try checkDiscoveryProbeRetries(addAfterStarting: false, announceReadyAfterFirstProbe: true)
+    }
+
+    private func checkDiscoveryProbeRetries(addAfterStarting: Bool, announceReadyAfterFirstProbe: Bool = false) throws {
         let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         XCTAssertGreaterThanOrEqual(socket, 0)
         guard socket >= 0 else { return }
@@ -175,7 +179,10 @@ final class ProtocolLayoutTests: XCTestCase {
         // Like a runtime that is still busy with a previous client, ignore the first request and
         // answer the next one.
         let serverFinished = expectation(description: "mock server answered the second probe")
+        let client = DiscoveryClient()
+        defer { client.stop() }
         DispatchQueue.global(qos: .userInitiated).async {
+            var firstProbeAt = DispatchTime.now()
             for attempt in 0..<2 {
                 var request: UInt8 = 0
                 var sender = sockaddr_in()
@@ -188,7 +195,17 @@ final class ProtocolLayoutTests: XCTestCase {
                 }
                 guard received == MemoryLayout<UInt8>.size,
                       request == MessageType.discoveryRequest.rawValue else { return }
-                guard attempt == 1 else { continue }
+                if attempt == 0 {
+                    firstProbeAt = .now()
+                    if announceReadyAfterFirstProbe {
+                        client.addProbeHost("127.0.0.1")
+                    }
+                    continue
+                }
+                if announceReadyAfterFirstProbe {
+                    XCTAssertLessThan(DispatchTime.now().uptimeNanoseconds - firstProbeAt.uptimeNanoseconds,
+                                      800_000_000)
+                }
 
                 var announce = ServerAnnounce()
                 announce.refreshRateHz = 96
@@ -205,7 +222,6 @@ final class ProtocolLayoutTests: XCTestCase {
         }
 
         let clientFinished = expectation(description: "client found the probed server")
-        let client = DiscoveryClient()
         client.start(probeHosts: addAfterStarting ? [] : ["127.0.0.1"]) { server in
             guard server.announce.refreshRateHz == 96 else { return }
             XCTAssertEqual(server.address, "127.0.0.1")
@@ -216,7 +232,6 @@ final class ProtocolLayoutTests: XCTestCase {
         }
 
         wait(for: [serverFinished, clientFinished], timeout: 5)
-        client.stop()
     }
 
     func testVideoAndControlLayoutsMatchCppWireFormat() {

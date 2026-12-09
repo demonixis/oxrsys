@@ -377,6 +377,7 @@ final class AppModel {
     private var streamsOverPeerLink = false
     /// Connects to a server found over Wi-Fi unless the direct link finds the runtime first.
     private var pendingWiFiConnect: Task<Void, Never>?
+    private var pendingWiFiServer: DiscoveredServer?
 
     init() {
         // didSet does not run for the stored initial value.
@@ -581,20 +582,17 @@ final class AppModel {
         if let direct = DiscoveryClient.normalizedDirectHost(directServerHost), !probeHosts.contains(direct) {
             probeHosts.append(direct)
         }
-        // Once the direct link is ready its relay answers on the loopback control port, so the
-        // same probe gets the runtime's real ServerAnnounce through the link.
-        if Self.usesPeerLink {
-            startPeerLink()
-            if !probeHosts.contains(PeerToPeerLink.relayHost) {
-                probeHosts.append(PeerToPeerLink.relayHost)
-            }
-        }
-
         discovery.start(probeHosts: probeHosts) { [weak self] server in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionState == .discovering else { return }
                 self.serverFound(server)
             }
+        }
+        if Self.usesPeerLink {
+            if peerLinkInterfaceName != nil {
+                discovery.addProbeHost(PeerToPeerLink.relayHost)
+            }
+            startPeerLink()
         }
     }
 
@@ -611,9 +609,13 @@ final class AppModel {
             return
         }
         guard pendingWiFiConnect == nil else { return }
+        pendingWiFiServer = server
         pendingWiFiConnect = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard let self, !Task.isCancelled, self.connectionState == .discovering else { return }
+            guard let self else { return }
+            if !self.peerLinkAdvertised {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard !Task.isCancelled, self.connectionState == .discovering else { return }
             if self.peerLinkAdvertised && !self.peerLinkUnavailable {
                 self.statusText = "Found \(server.name). Checking for AWDL…"
                 try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
@@ -626,6 +628,7 @@ final class AppModel {
     private func connect(to server: DiscoveredServer) {
         pendingWiFiConnect?.cancel()
         pendingWiFiConnect = nil
+        pendingWiFiServer = nil
         discoveredServer = server
         discovery.stop()
         // Connect as soon as a server appears, like the Android client. Whether we then
@@ -652,10 +655,15 @@ final class AppModel {
             routeWarning = nil
             if streamsOverPeerLink {
                 streamingStatusText = peerLinkStreamingStatus
+            } else if connectionState == .discovering {
+                discovery.addProbeHost(PeerToPeerLink.relayHost)
             }
         case .directUnavailable:
             peerLinkUnavailable = true
             routeWarning = Self.awdlFallbackWarning
+            if let pendingWiFiServer, connectionState == .discovering {
+                connect(to: pendingWiFiServer)
+            }
         case let .localAddress(address):
             guard connectionState == .discovering else { return }
             discovery.addProbeHost(address)
@@ -663,8 +671,7 @@ final class AppModel {
             peerLinkServiceName = nil
             peerLinkInterfaceName = nil
             if streamsOverPeerLink {
-                routeWarning = Self.awdlFallbackWarning
-                handleConnectionLost(reason: "The AWDL connection was lost")
+                handleConnectionLost(reason: "AWDL connection interrupted")
             }
         case let .advertised(advertised):
             peerLinkAdvertised = advertised
@@ -889,6 +896,7 @@ final class AppModel {
         discovery.stop()
         pendingWiFiConnect?.cancel()
         pendingWiFiConnect = nil
+        pendingWiFiServer = nil
         streamsOverPeerLink = false
         // After the goodbye, which the link forwards before it closes. A lost connection keeps the
         // link, which reconnects on its own while discovery runs again.

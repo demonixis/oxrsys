@@ -250,6 +250,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
     /// How long a connection limited to the peer-to-peer radio may take before the link settles
     /// for the shared Wi-Fi network instead.
     private static let directAttemptTimeoutSeconds = 3
+    private static let interruptionGrace = DispatchTimeInterval.milliseconds(750)
     private static let counterLogInterval = DispatchTimeInterval.seconds(5)
 
     // All state below is used only on `queue`.
@@ -265,6 +266,7 @@ public final class PeerToPeerLink: @unchecked Sendable {
     private var requiredDirectInterface: NWInterface?
     private var directAttemptFailed = false
     private var counterTimer: DispatchSourceTimer?
+    private var interruptionCheck: DispatchWorkItem?
 
     public init() {}
 
@@ -281,9 +283,9 @@ public final class PeerToPeerLink: @unchecked Sendable {
             browser.stateUpdateHandler = { state in
                 print("[P2P] Browser \(state)")
             }
-            browser.browseResultsChangedHandler = { [weak self] results, _ in
+            browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
                 print("[P2P] Browse results: \(results.map { "\($0.endpoint)" })")
-                guard let self else { return }
+                guard let self, let browser, self.browser === browser else { return }
                 if let connection, !results.contains(where: { $0.endpoint == connection.endpoint }) {
                     dropConnectionToStoppedRuntime()
                 }
@@ -355,10 +357,22 @@ public final class PeerToPeerLink: @unchecked Sendable {
 
         switch state {
         case .ready:
+            interruptionCheck?.cancel()
+            interruptionCheck = nil
             handleReadyPath(connection.currentPath, connection: connection, serviceName: serviceName)
         case .waiting where relay != nil:
-            useLocalNetwork()
+            guard interruptionCheck == nil else { return }
+            let check = DispatchWorkItem { [weak self] in
+                guard let self, connection === self.connection, case .waiting = connection.state else { return }
+                self.retryDirectLink(on: connection)
+            }
+            interruptionCheck = check
+            queue.asyncAfter(deadline: .now() + Self.interruptionGrace, execute: check)
         case .failed, .cancelled:
+            if relay != nil {
+                retryDirectLink(on: connection)
+                return
+            }
             if !directAttemptFailed {
                 useLocalNetwork()
                 return
@@ -396,7 +410,16 @@ public final class PeerToPeerLink: @unchecked Sendable {
             }
             return
         }
-        guard relay == nil, required == nil, prohibitedInterfaces.isEmpty else {
+        if relay != nil {
+            // A path update can briefly omit its effective interface. Recover only when the
+            // replacement path actually reports infrastructure.
+            if endpointInterface != nil ||
+                (!interfaces.isEmpty && !interfaces.contains(where: Self.isPeerToPeer)) {
+                retryDirectLink(on: connection)
+            }
+            return
+        }
+        guard required == nil, prohibitedInterfaces.isEmpty else {
             useLocalNetwork()
             return
         }
@@ -408,6 +431,15 @@ public final class PeerToPeerLink: @unchecked Sendable {
         }
         closeConnection()
         connectIfIdle(to: connection.endpoint)
+    }
+
+    private func retryDirectLink(on connection: NWConnection) {
+        print("[P2P] AWDL link interrupted; trying the same Mac again")
+        let endpoint = connection.endpoint
+        closeConnection()
+        resetRouteAttempt()
+        onEvent?(.lost)
+        connectIfIdle(to: endpoint)
     }
 
     /// A removed service is a runtime that stopped its listener. A UDP connection to it stays
@@ -458,14 +490,10 @@ public final class PeerToPeerLink: @unchecked Sendable {
 
     private func useLocalNetwork() {
         print("[P2P] AWDL unavailable; resolving the runtime on the local network")
-        let wasReady = relay != nil
         let endpoint = connection?.endpoint
         directAttemptFailed = true
         closeConnection()
         onEvent?(.directUnavailable)
-        if wasReady {
-            onEvent?(.lost)
-        }
         connectIfIdle(to: endpoint)
     }
 
@@ -504,6 +532,8 @@ public final class PeerToPeerLink: @unchecked Sendable {
     }
 
     private func closeConnection() {
+        interruptionCheck?.cancel()
+        interruptionCheck = nil
         counterTimer?.cancel()
         counterTimer = nil
         relay?.stop()
