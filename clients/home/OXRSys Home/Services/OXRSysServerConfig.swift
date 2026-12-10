@@ -2,10 +2,14 @@
 
 import Foundation
 
-struct OXRSysServerConfig: Equatable {
+nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     static let minBitrateMbps = 1
     static let maxBitrateMbps = 200
     static let supportedRefreshRates = [60, 72, 80, 90, 120]
+    static let minCustomRenderDimension = 512
+    static let maxCustomRenderDimension = 4096
+    static let defaultCustomRenderWidth = 1512
+    static let defaultCustomRenderHeight = 1680
 
     var runtimeEnabled = true
     var bitrateMbps = 50
@@ -13,6 +17,8 @@ struct OXRSysServerConfig: Equatable {
     var resolutionScale = 0.75
     var dynamicResolutionMinScale = 0.50
     var renderDevice: RenderDeviceSetting = .quest3
+    var customRenderWidth = OXRSysServerConfig.defaultCustomRenderWidth
+    var customRenderHeight = OXRSysServerConfig.defaultCustomRenderHeight
     var keyframeIntervalSec = 2
     var videoCodec: VideoCodecSetting = .h265
     var encoderPreset: EncoderPreset = .balanced
@@ -66,10 +72,16 @@ struct OXRSysServerConfig: Equatable {
     # and a reliable USB TCP headset client supports live stream reconfiguration.
     dynamic_resolution_min_scale = 0.50
 
-    # Target headset for the per-eye render resolution: "quest2", "quest3", "quest3_native", or "avp".
-    # Sets the resolution the runtime renders at (quest2=1440x1584, quest3=1512x1680,
-    # quest3_native=2064x2208, the Quest 3 panel resolution, avp=3024x3360 per eye). Use resolution_scale to trim how much of it is streamed.
+    # Target headset for the per-eye render resolution:
+    # "quest1" (1440x1600), "quest2" (1440x1584), "quest3" (1512x1680), "quest3s" (1440x1584),
+    # "quest_pro" (1800x1920), "pico4" (1512x1512), "avp" (3024x3360), or "custom".
+    # Use resolution_scale to trim how much of it is streamed.
     render_device = "quest3"
+
+    # Per-eye render dimensions used when render_device = "custom".
+    # Clamped to 512-4096 and aligned to the nearest multiple of 8 pixels.
+    custom_render_width = 1512
+    custom_render_height = 1680
 
     # Keyframe interval in seconds (1-10). Higher = less bandwidth spikes, slower recovery.
     # Default 2 is a good balance. Use 1 for lossy WiFi, 5+ for USB.
@@ -159,9 +171,44 @@ struct OXRSysServerConfig: Equatable {
     quest_logcat = false
     """
 
+    static func normalizedCustomDimension(_ value: Int) -> Int {
+        let clamped = min(max(value, minCustomRenderDimension), maxCustomRenderDimension)
+        return ((clamped + 4) / 8) * 8
+    }
+
+    var effectiveEyeResolution: (width: Int, height: Int) {
+        if renderDevice == .custom {
+            return (
+                Self.normalizedCustomDimension(customRenderWidth),
+                Self.normalizedCustomDimension(customRenderHeight)
+            )
+        }
+        return renderDevice.baseEyeResolution
+    }
+
+    /// Matches runtime BuildStreamLayout() 16-pixel alignment per eye.
+    func encodedEyeResolution(at scale: Double) -> (width: Int, height: Int) {
+        let clamped = min(max(scale, 0.25), 1.0)
+        let base = effectiveEyeResolution
+        let rawWidth = Int(Double(base.width) * clamped)
+        let rawHeight = Int(Double(base.height) * clamped)
+        let alignedWidth = max((rawWidth + 15) & ~15, 16)
+        let alignedHeight = max((rawHeight + 15) & ~15, 16)
+        return (alignedWidth, alignedHeight)
+    }
+
+    func formattedScaleReadout(_ scale: Double) -> String {
+        let clamped = min(max(scale, 0.25), 1.0)
+        let percent = Int((clamped * 100.0).rounded())
+        let eye = encodedEyeResolution(at: clamped)
+        return "\(percent)% (\(eye.width)×\(eye.height) / eye)"
+    }
+
     mutating func clampScaleInvariants() {
         resolutionScale = min(max(resolutionScale, 0.25), 1.0)
         dynamicResolutionMinScale = min(max(dynamicResolutionMinScale, 0.25), resolutionScale)
+        customRenderWidth = Self.normalizedCustomDimension(customRenderWidth)
+        customRenderHeight = Self.normalizedCustomDimension(customRenderHeight)
     }
 
     static func parse(from text: String) -> OXRSysServerConfig {
@@ -185,6 +232,12 @@ struct OXRSysServerConfig: Equatable {
         }
         if let value = stringValue("render_device", in: text), let device = RenderDeviceSetting(rawValue: value) {
             config.renderDevice = device
+        }
+        if let value = intValue("custom_render_width", in: text) {
+            config.customRenderWidth = normalizedCustomDimension(value)
+        }
+        if let value = intValue("custom_render_height", in: text) {
+            config.customRenderHeight = normalizedCustomDimension(value)
         }
         if let value = intValue("keyframe_interval_sec", in: text), (1...10).contains(value) {
             config.keyframeIntervalSec = value
@@ -295,6 +348,8 @@ struct OXRSysServerConfig: Equatable {
                 ("resolution_scale", decimalString(normalized.resolutionScale)),
                 ("dynamic_resolution_min_scale", decimalString(normalized.dynamicResolutionMinScale)),
                 ("render_device", "\"\(normalized.renderDevice.rawValue)\""),
+                ("custom_render_width", "\(normalized.customRenderWidth)"),
+                ("custom_render_height", "\(normalized.customRenderHeight)"),
                 ("keyframe_interval_sec", "\(normalized.keyframeIntervalSec)"),
                 ("video_codec", "\"\(normalized.videoCodec.rawValue)\""),
                 ("encoder_preset", "\"\(normalized.encoderPreset.rawValue)\""),
@@ -337,14 +392,14 @@ struct OXRSysServerConfig: Equatable {
     }
 }
 
-private func strippingInlineComment(_ value: String) -> String {
+nonisolated private func strippingInlineComment(_ value: String) -> String {
     if let commentIndex = value.firstIndex(of: "#") {
         return String(value[..<commentIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
     return value.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-private func boolValue(_ key: String, in text: String) -> Bool? {
+nonisolated private func boolValue(_ key: String, in text: String) -> Bool? {
     guard let raw = rawValue(key, in: text) else {
         return nil
     }
@@ -358,21 +413,21 @@ private func boolValue(_ key: String, in text: String) -> Bool? {
     return nil
 }
 
-private func intValue(_ key: String, in text: String) -> Int? {
+nonisolated private func intValue(_ key: String, in text: String) -> Int? {
     guard let raw = rawValue(key, in: text) else {
         return nil
     }
     return Int(strippingInlineComment(raw))
 }
 
-private func doubleValue(_ key: String, in text: String) -> Double? {
+nonisolated private func doubleValue(_ key: String, in text: String) -> Double? {
     guard let raw = rawValue(key, in: text) else {
         return nil
     }
     return Double(strippingInlineComment(raw))
 }
 
-private func stringValue(_ key: String, in text: String) -> String? {
+nonisolated private func stringValue(_ key: String, in text: String) -> String? {
     guard let value = rawValue(key, in: text) else {
         return nil
     }
@@ -385,7 +440,7 @@ private func stringValue(_ key: String, in text: String) -> String? {
     return strippingInlineComment(value)
 }
 
-private func rawValue(_ key: String, in text: String) -> String? {
+nonisolated private func rawValue(_ key: String, in text: String) -> String? {
     let pattern = "(?m)^\\s*\(NSRegularExpression.escapedPattern(for: key))\\s*=\\s*(.+?)\\s*$"
     guard let regex = try? NSRegularExpression(pattern: pattern) else {
         return nil
@@ -398,16 +453,16 @@ private func rawValue(_ key: String, in text: String) -> String? {
     return String(text[valueRange]).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-private func decimalString(_ value: Double) -> String {
+nonisolated private func decimalString(_ value: Double) -> String {
     let normalized = abs(value) < 0.0005 ? 0.0 : value
     return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), normalized)
 }
 
-private func boolString(_ value: Bool) -> String {
+nonisolated private func boolString(_ value: Bool) -> String {
     value ? "true" : "false"
 }
 
-private func upsertingSection(_ sectionName: String, keys: [(key: String, value: String)], in text: String) -> String {
+nonisolated private func upsertingSection(_ sectionName: String, keys: [(key: String, value: String)], in text: String) -> String {
     var lines = text.components(separatedBy: .newlines)
     let sectionHeader = "[\(sectionName)]"
 
@@ -446,7 +501,7 @@ private func upsertingSection(_ sectionName: String, keys: [(key: String, value:
     return lines.joined(separator: "\n")
 }
 
-private func removingKeys(_ keys: Set<String>, fromSection sectionName: String, in text: String) -> String {
+nonisolated private func removingKeys(_ keys: Set<String>, fromSection sectionName: String, in text: String) -> String {
     let lines = text.components(separatedBy: .newlines)
     let sectionHeader = "[\(sectionName)]"
     guard let sectionIndex = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == sectionHeader }) else {
@@ -474,12 +529,12 @@ private func removingKeys(_ keys: Set<String>, fromSection sectionName: String, 
     return filtered.joined(separator: "\n")
 }
 
-private func isSectionHeader(_ line: String) -> Bool {
+nonisolated private func isSectionHeader(_ line: String) -> Bool {
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     return trimmed.hasPrefix("[") && trimmed.hasSuffix("]")
 }
 
-private func matchesKey(_ key: String, line: String) -> Bool {
+nonisolated private func matchesKey(_ key: String, line: String) -> Bool {
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     guard let equalsIndex = trimmed.firstIndex(of: "=") else {
         return false

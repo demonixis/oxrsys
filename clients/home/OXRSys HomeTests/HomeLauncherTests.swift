@@ -1670,6 +1670,582 @@ final class HomeLauncherTests: XCTestCase {
         try expect(diskAfterReset.transport == .auto, "Expected reset defaults to remain Auto on disk")
     }
 
+    func testRenderDevicePresetsAndCustomDimensionsRoundTrip() throws {
+        // Exact 8 supported headsets, no legacy quest3_native.
+        let expected: [(RenderDeviceSetting, String, Int, Int, [Int])] = [
+            (.quest1, "quest1", 1440, 1600, [72]),
+            (.quest2, "quest2", 1440, 1584, [72, 80, 90, 120]),
+            (.quest3, "quest3", 1512, 1680, [72, 80, 90, 120]),
+            (.quest3s, "quest3s", 1440, 1584, [72, 80, 90, 120]),
+            (.questPro, "quest_pro", 1800, 1920, [72, 90]),
+            (.pico4, "pico4", 1512, 1512, [72, 90]),
+            (.avp, "avp", 3024, 3360, [90]),
+            (.custom, "custom", 1512, 1680, [60, 72, 80, 90, 120]),
+        ]
+        try expect(RenderDeviceSetting.allCases.count == 8, "Expected exactly 8 RenderDeviceSetting cases")
+        try expect(RenderDeviceSetting(rawValue: "quest3_native") == nil, "Expected legacy quest3_native to be removed")
+
+        for (device, raw, width, height, rates) in expected {
+            try expect(device.rawValue == raw, "Expected raw value \(raw)")
+            try expect(device.baseEyeResolution.width == width && device.baseEyeResolution.height == height,
+                       "Expected \(width)x\(height) for \(raw)")
+            try expect(device.supportedRefreshRates == rates, "Expected refresh rates \(rates) for \(raw)")
+
+            let parsed = OXRSysServerConfig.parse(from: "[streaming]\nrender_device = \"\(raw)\"\n")
+            try expect(parsed.renderDevice == device, "Expected render_device \(raw) to parse")
+            let merged = parsed.merged(into: OXRSysServerConfig.defaultText)
+            try expect(merged.contains("render_device = \"\(raw)\""), "Expected render_device \(raw) serialization")
+        }
+
+        // Unknown / removed render_device falls back cleanly to quest3.
+        let fallback = OXRSysServerConfig.parse(from: "[streaming]\nrender_device = \"quest3_native\"\n")
+        try expect(fallback.renderDevice == .quest3, "Expected unknown render_device to fall back to quest3")
+
+        // Custom render dimensions: defaultText, clamping [512, 4096], nearest 8-px alignment, round-trip.
+        try expect(OXRSysServerConfig.defaultText.contains("custom_render_width = 1512"), "Expected custom_render_width in defaultText")
+        try expect(OXRSysServerConfig.defaultText.contains("custom_render_height = 1680"), "Expected custom_render_height in defaultText")
+        try expect(OXRSysServerConfig.normalizedCustomDimension(1512) == 1512, "Expected 1512 to stay 1512 (8-px aligned)")
+        try expect(OXRSysServerConfig.normalizedCustomDimension(1515) == 1512, "Expected 1515 to round to 1512")
+        try expect(OXRSysServerConfig.normalizedCustomDimension(1516) == 1520, "Expected 1516 to round to 1520")
+        try expect(OXRSysServerConfig.normalizedCustomDimension(100) == 512, "Expected low dimension clamped to 512")
+        try expect(OXRSysServerConfig.normalizedCustomDimension(9000) == 4096, "Expected high dimension clamped to 4096")
+
+        let customParsed = OXRSysServerConfig.parse(from: """
+        [streaming]
+        render_device = "custom"
+        custom_render_width = 2003
+        custom_render_height = 5000
+        resolution_scale = 0.50
+        """)
+        try expect(customParsed.renderDevice == .custom, "Expected custom render device")
+        try expect(customParsed.customRenderWidth == 2000, "Expected 2003 aligned to 2000")
+        try expect(customParsed.customRenderHeight == 4096, "Expected 5000 clamped to 4096")
+        try expect(customParsed.effectiveEyeResolution.width == 2000 && customParsed.effectiveEyeResolution.height == 4096,
+                   "Expected effectiveEyeResolution to use custom dimensions")
+        try expect(customParsed.formattedScaleReadout(0.50) == "50% (1008×2048 / eye)",
+                   "Expected formattedScaleReadout to use custom dimensions with 16-px encode alignment")
+
+        let customSerialized = customParsed.merged(into: OXRSysServerConfig.defaultText)
+        try expect(customSerialized.contains("custom_render_width = 2000"), "Expected custom_render_width serialization")
+        try expect(customSerialized.contains("custom_render_height = 4096"), "Expected custom_render_height serialization")
+        try expect(OXRSysServerConfig.parse(from: customSerialized) == customParsed, "Expected lossless custom dimension round-trip")
+    }
+
+    func testHeadsetDetectorAllSignalsAndPriority() throws {
+        // ADB details / banners: Quest 3S MUST NOT be misclassified as Quest 3.
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:panther model:Quest_3S device:panther") == .quest3s,
+            "Expected panther / Quest_3S to detect as quest3s"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "ro.product.model=Meta Quest 3S;ro.product.device=panther") == .quest3s,
+            "Expected Meta Quest 3S banner to detect as quest3s"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "model:Quest3S") == .quest3s,
+            "Expected Quest3S without space to detect as quest3s"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:eureka model:Quest_3 device:eureka") == .quest3,
+            "Expected eureka / Quest_3 to detect as quest3"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:seacliff model:Quest_Pro device:seacliff") == .questPro,
+            "Expected seacliff / Quest_Pro to detect as questPro"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:hollywood model:Quest_2 device:hollywood") == .quest2,
+            "Expected hollywood / Quest_2 to detect as quest2"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "ro.product.model=Oculus Quest 2") == .quest2,
+            "Expected Oculus Quest 2 to detect as quest2 rather than quest1"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:monterey model:Quest device:monterey") == .quest1,
+            "Expected monterey to detect as quest1"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "ro.product.model=Oculus Quest") == .quest1,
+            "Expected Oculus Quest to detect as quest1"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "usb:1-1 product:PICO_4 model:A8110 device:phoenix") == .pico4,
+            "Expected PICO_4 / phoenix / A8110 to detect as pico4"
+        )
+        try expect(
+            HeadsetDetector.detect(fromAdbDetails: "model:A8150") == .pico4,
+            "Expected Pico 4 model A8150 to detect as pico4"
+        )
+
+        // QuestUsbDevice.isQuest3 must be true for Quest 3 (eureka) and FALSE for Quest 3S (panther).
+        let quest3Device = QuestUsbDevice(serial: "Q3", state: "device", details: "product:eureka model:Quest_3 device:eureka")
+        let quest3sDevice = QuestUsbDevice(serial: "Q3S", state: "device", details: "product:panther model:Quest_3S device:panther")
+        try expect(quest3Device.detectedHeadset == .quest3 && quest3Device.isQuest3, "Expected Quest 3 isQuest3 == true")
+        try expect(quest3sDevice.detectedHeadset == .quest3s && !quest3sDevice.isQuest3, "Expected Quest 3S isQuest3 == false")
+
+        // Passive IOKit USB descriptors (pre-ADB authorization).
+        try expect(
+            HeadsetDetector.detect(fromPassiveUsbDescriptor: PassiveUsbDeviceDescriptor(
+                vendorID: HeadsetDetector.metaVendorID, productID: nil, productName: "Quest 3S", serialNumber: "S1"
+            )) == .quest3s,
+            "Expected passive Meta Quest 3S descriptor"
+        )
+        try expect(
+            HeadsetDetector.detect(fromPassiveUsbDescriptor: PassiveUsbDeviceDescriptor(
+                vendorID: HeadsetDetector.metaVendorID, productID: nil, productName: "Quest 3", serialNumber: "S2"
+            )) == .quest3,
+            "Expected passive Meta Quest 3 descriptor"
+        )
+        try expect(
+            HeadsetDetector.detect(fromPassiveUsbDescriptor: PassiveUsbDeviceDescriptor(
+                vendorID: HeadsetDetector.metaVendorID, productID: nil, productName: "Quest", serialNumber: "S3"
+            )) == .quest1,
+            "Expected passive Meta Quest 1 descriptor"
+        )
+        try expect(
+            HeadsetDetector.detect(fromPassiveUsbDescriptor: PassiveUsbDeviceDescriptor(
+                vendorID: HeadsetDetector.picoVendorID, productID: nil, productName: "PICO 4", serialNumber: "S4"
+            )) == .pico4,
+            "Expected passive Pico 4 descriptor"
+        )
+        try expect(
+            HeadsetDetector.detect(fromPassiveUsbDescriptor: PassiveUsbDeviceDescriptor(
+                vendorID: 0x05ac, productID: nil, productName: "Quest 3", serialNumber: nil
+            )) == nil,
+            "Expected non-Meta/Pico vendor ID to be ignored"
+        )
+
+        // Combined USB detection including Vision Pro USB Ethernet.
+        let avpUsb = HeadsetDetector.detect(
+            adbDevices: [],
+            selectedSerial: nil,
+            passiveUsbDevices: [],
+            avpUsbDetected: true
+        )
+        try expect(avpUsb?.headset == .avp && avpUsb?.source == .avpUsbEthernet,
+                   "Expected Vision Pro USB Ethernet to detect as .avp")
+
+        // Live streaming mismatch classifier.
+        try expect(HeadsetDetector.detect(fromClientName: "Meta Quest 3S", deviceType: .quest) == .quest3s,
+                   "Expected live Meta Quest 3S classification")
+        try expect(HeadsetDetector.detect(fromClientName: "Meta Quest 3", deviceType: .quest) == .quest3,
+                   "Expected live Meta Quest 3 classification")
+        try expect(HeadsetDetector.detect(fromClientName: "Quest", deviceType: .quest) == nil,
+                   "Expected generic Quest client name not to cause false mismatch")
+        try expect(HeadsetDetector.detect(fromClientName: "OXRSys Simulator", deviceType: .simulator) == nil,
+                   "Expected simulator not to cause false mismatch")
+        try expect(HeadsetDetector.detect(fromClientName: "OXRSys visionOS", deviceType: .visionPro) == .avp,
+                   "Expected visionOS client to classify as .avp")
+        try expect(HeadsetDetector.detect(fromClientName: "PICO 4", deviceType: .pico) == .pico4,
+                   "Expected PICO 4 client to classify as .pico4")
+    }
+
+    func testUsbAutoDetectionNeverOverridesCustomAndLiveMismatchBanner() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-autodetect-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.wifiStatus = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+
+        // Start on Quest 2 -> plug in Quest 3S -> auto-selects Quest 3S and applies Quest 3S USB ADB preset.
+        model.selectHeadset(.quest2)
+        try expect(model.activeHeadset == .quest2, "Expected initial Quest 2 selection")
+
+        let quest3s = QuestUsbDevice(serial: "PANTHER1", state: "device", details: "product:panther model:Quest_3S device:panther")
+        model.applyDetectedUsbState(
+            adbDevices: [quest3s],
+            adbStatus: .nativeServer,
+            autoConfigureSmartUsb: false
+        )
+        try expect(model.activeHeadset == .quest3s, "Expected Quest 3S USB plug-in to auto-select .quest3s")
+        try expect(model.detectedUsbHeadset?.headset == .quest3s, "Expected detectedUsbHeadset == .quest3s")
+        try expect(model.effectiveTransport == .usbAdb, "Expected Quest 3S Smart transport to resolve to USB ADB")
+        try expect(model.serverConfig.renderDevice == .quest3s, "Expected renderDevice materialized to quest3s")
+        try expect(model.serverConfig.bitrateMbps == 120, "Expected Quest 3S USB ADB bitrate preset (120 Mbps)")
+        try expect(model.serverConfig.transport == .auto, "Expected Smart transport to keep transport = auto in TOML")
+
+        let diskQuest3s = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskQuest3s.renderDevice == .quest3s && diskQuest3s.transport == .auto && diskQuest3s.bitrateMbps == 120,
+                   "Expected Quest 3S profile materialized on disk with transport = auto")
+
+        // Unplug -> reverts to Wi-Fi preset while keeping transport = auto for Wi-Fi failover + USB auto-reconnect.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .quest3s, "Expected unplugging cable to keep active headset")
+        try expect(model.detectedUsbHeadset == nil, "Expected detectedUsbHeadset cleared on unplug")
+        try expect(model.effectiveTransport == .wifi, "Expected unplugged Smart mode to fall back to Wi-Fi")
+        try expect(model.mainTransportReadiness.isReady, "Expected Wi-Fi Ready on unplug")
+        try expect(model.serverConfig.bitrateMbps == 65, "Expected Quest 3S Wi-Fi bitrate preset (65 Mbps)")
+        try expect(model.serverConfig.transport == .auto, "Expected transport = auto preserved on unplug")
+
+        // Plug in Apple Vision Pro USB Ethernet -> auto-selects .avp and applies AVP USB preset.
+        model.applyDetectedUsbState(adbDevices: [], avpUsbDetected: true, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .avp, "Expected Vision Pro USB Ethernet to auto-select .avp")
+        try expect(model.effectiveTransport == .avpUsb, "Expected Vision Pro USB to resolve to .avpUsb")
+        try expect(model.serverConfig.bitrateMbps == 150 && model.serverConfig.encoder10Bit && abs(model.serverConfig.clientSharpening - 0.30) < 0.001,
+                   "Expected Vision Pro AVP USB preset applied")
+
+        // Switch to Custom -> plugging in Quest 3 or Pico 4 MUST NEVER overwrite .custom!
+        model.selectHeadset(.custom)
+        model.updateCustomRenderDimensions(width: 2048, height: 2048)
+        let quest3 = QuestUsbDevice(serial: "EUREKA1", state: "device", details: "product:eureka model:Quest_3 device:eureka")
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .custom, "Expected Custom headset NEVER to be overwritten by USB auto-detection")
+        try expect(model.serverConfig.renderDevice == .custom, "Expected renderDevice to stay .custom")
+        try expect(model.serverConfig.customRenderWidth == 2048 && model.serverConfig.customRenderHeight == 2048,
+                   "Expected custom dimensions preserved")
+        try expect(model.detectedUsbHeadset?.headset == .quest3,
+                   "Expected detected USB headset still displayed in status while Custom stays active")
+
+        // Live streaming mismatch warning: active when streaming headset != activeHeadset (and activeHeadset != .custom).
+        model.runtimeActivity = HomeRuntimeActivity(
+            state: .streaming,
+            transport: .wifi,
+            deviceType: .quest,
+            clientName: "Meta Quest 3"
+        )
+        try expect(model.streamingHeadsetMismatch == nil, "Expected no mismatch warning when activeHeadset == .custom")
+
+        model.selectHeadset(.quest2)
+        try expect(model.streamingHeadsetMismatch == .quest3, "Expected mismatch warning detecting Meta Quest 3 vs Quest 2 profile")
+
+        model.selectHeadset(.quest3)
+        try expect(model.streamingHeadsetMismatch == nil, "Expected mismatch warning cleared after switching to Meta Quest 3")
+    }
+
+    func testSmartTransportRoutingAllHeadsetsAndManualOverrideReset() async throws {
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let usbNetDisconnected = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not set up.")
+        let avpDisconnected = AVPUSBLinkStatus.disconnected("", message: AVPUSBEthernetLink.emptyAddressMessage)
+
+        // Quest 3 -> usb_ncm
+        let quest3 = QuestUsbDevice(serial: "Q3", state: "device", details: "product:eureka model:Quest_3 device:eureka")
+        let quest3Res = SmartTransportPolicy.resolve(
+            questUsbDevices: [quest3],
+            selectedQuestUsbSerial: quest3.serial,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .nativeUsb,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(quest3Res.preferredTransport == .usbNetwork && quest3Res.usbSetupTarget == .usbNetwork,
+                   "Expected Quest 3 USB to route to usb_ncm")
+
+        // Quest 1, 2, 3S, Pro, Pico 4 -> usb_adb
+        let adbHeadsets: [(String, String)] = [
+            ("Quest 1", "product:monterey model:Quest device:monterey"),
+            ("Quest 2", "product:hollywood model:Quest_2 device:hollywood"),
+            ("Quest 3S", "product:panther model:Quest_3S device:panther"),
+            ("Quest Pro", "product:seacliff model:Quest_Pro device:seacliff"),
+            ("Pico 4", "product:PICO_4 model:A8110 device:phoenix"),
+        ]
+        for (label, details) in adbHeadsets {
+            let device = QuestUsbDevice(serial: "SER-\(label)", state: "device", details: details)
+            let res = SmartTransportPolicy.resolve(
+                questUsbDevices: [device],
+                selectedQuestUsbSerial: device.serial,
+                selectedQuestUsbReversePorts: [],
+                adbStatus: .nativeServer,
+                isUsbSetupInProgress: false,
+                usbNetworkStatus: usbNetDisconnected,
+                isUsbNetworkSetupInProgress: false,
+                avpUsbDetected: false,
+                avpUsbLinkStatus: avpDisconnected,
+                wifiStatus: wifiOn,
+                runtimeActivity: .idle
+            )
+            try expect(res.preferredTransport == .usbAdb && res.usbSetupTarget == .usbAdb,
+                       "Expected \(label) USB to route to usb_adb, got \(res.preferredTransport)")
+            try expect(res.readiness.isReady, "Expected Wi-Fi failover Ready for \(label) before reverse setup")
+        }
+
+        // Vision Pro USB -> avp_usb
+        let avpRes = SmartTransportPolicy.resolve(
+            questUsbDevices: [],
+            selectedQuestUsbSerial: nil,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .missing,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: true,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(avpRes.preferredTransport == .avpUsb && avpRes.readiness.isReady, "Expected AVP USB to route to avp_usb")
+
+        // Unplugged -> Wi-Fi Ready (green)
+        let unpluggedRes = SmartTransportPolicy.resolve(
+            questUsbDevices: [],
+            selectedQuestUsbSerial: nil,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .missing,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(unpluggedRes.preferredTransport == .wifi && unpluggedRes.readiness.isReady,
+                   "Expected unplugged Smart mode to be Wi-Fi Ready")
+        try expect(unpluggedRes.readiness.pillTitle == "Wi-Fi Ready", "Expected Wi-Fi Ready pill when unplugged")
+
+        // Automatic Smart USB Network setup when Quest 3 attaches while keeping transport = auto,
+        // and clean manual transport reset when switching to a headset that disallows the override.
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-smart-routing-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        let usbNetSetupEntered = DispatchSemaphore(value: 0)
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        model.usbNetworkSetupOperation = { _, _ in
+            usbNetSetupEntered.signal()
+            return (readyNcm, true)
+        }
+
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: .nativeUsb,
+            usbNetworkStatus: usbNetDisconnected,
+            autoConfigureSmartUsb: true
+        )
+        try await waitForSemaphore(usbNetSetupEntered, message: "Expected Smart mode to auto-trigger Quest 3 USB Network setup")
+        try await waitUntil("Expected Smart USB Network setup to complete") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
+                   "Expected Smart auto-setup to preserve transport = auto for Wi-Fi failover + reconnect")
+
+        // Manual override reset when switching to a headset that does not allow it:
+        // AVP on AVP USB -> Quest 3 must reset to Smart (.auto).
+        model.selectHeadset(.avp)
+        model.setMainTransportSelection(.avpUsb)
+        try expect(model.mainTransportSelection == .avpUsb, "Expected AVP USB manual selection on AVP")
+        model.selectHeadset(.quest3)
+        try expect(model.mainTransportSelection == .auto && !model.avpUsbLink.isSelected,
+                   "Expected switching AVP (AVP USB) -> Quest 3 to reset transport back to Smart")
+
+        // Quest 3 on USB Net -> Pico 4 must reset to Smart (.auto).
+        model.serverConfig.transport = .usbNcm
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected Quest 3 on USB Network")
+        model.selectHeadset(.pico4)
+        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
+                   "Expected switching Quest 3 (USB Net) -> Pico 4 to reset transport back to Smart")
+    }
+
+    func testPerHeadsetTransportProfileDefaultsPersistenceAndReset() throws {
+        // Verify curated built-in defaults for all 8 headsets x transports.
+        let q1Wifi = HeadsetProfilePresets.defaults(for: .quest1, transport: .wifi)
+        try expect(q1Wifi.refreshRateHz == 72 && q1Wifi.bitrateMbps == 40 && q1Wifi.resolutionScale == 0.85
+            && q1Wifi.foveatedEncodingPreset == .off && q1Wifi.keyframeIntervalSec == 2
+            && q1Wifi.sendPacingMs == 3.0 && q1Wifi.sendPacingKeyframeMs == 6.0, "Expected Quest 1 Wi-Fi preset")
+        let q1Adb = HeadsetProfilePresets.defaults(for: .quest1, transport: .usbAdb)
+        try expect(q1Adb.refreshRateHz == 72 && q1Adb.bitrateMbps == 80 && q1Adb.resolutionScale == 1.0
+            && q1Adb.foveatedEncodingPreset == .off && q1Adb.keyframeIntervalSec == 5
+            && q1Adb.sendPacingMs == 0.0 && q1Adb.sendPacingKeyframeMs == 0.0, "Expected Quest 1 USB ADB preset")
+
+        let q2Wifi = HeadsetProfilePresets.defaults(for: .quest2, transport: .wifi)
+        try expect(q2Wifi.refreshRateHz == 72 && q2Wifi.bitrateMbps == 50 && q2Wifi.foveatedEncodingPreset == .medium, "Expected Quest 2 Wi-Fi preset")
+        let q2Adb = HeadsetProfilePresets.defaults(for: .quest2, transport: .usbAdb)
+        try expect(q2Adb.bitrateMbps == 100 && q2Adb.foveatedEncodingPreset == .light, "Expected Quest 2 USB ADB preset")
+        let q2Ncm = HeadsetProfilePresets.defaults(for: .quest2, transport: .usbNcm)
+        try expect(q2Ncm.bitrateMbps == 120 && q2Ncm.foveatedEncodingPreset == .light, "Expected Quest 2 USB Net preset")
+
+        let q3Wifi = HeadsetProfilePresets.defaults(for: .quest3, transport: .wifi)
+        try expect(q3Wifi.refreshRateHz == 90 && q3Wifi.bitrateMbps == 70 && q3Wifi.foveatedEncodingPreset == .medium, "Expected Quest 3 Wi-Fi preset")
+        let q3Adb = HeadsetProfilePresets.defaults(for: .quest3, transport: .usbAdb)
+        try expect(q3Adb.bitrateMbps == 120 && q3Adb.foveatedEncodingPreset == .light, "Expected Quest 3 USB ADB preset")
+        let q3Ncm = HeadsetProfilePresets.defaults(for: .quest3, transport: .usbNcm)
+        try expect(q3Ncm.bitrateMbps == 150 && q3Ncm.foveatedEncodingPreset == .light && q3Ncm.keyframeIntervalSec == 5 && q3Ncm.sendPacingMs == 0.0,
+                   "Expected Quest 3 USB Net preset")
+
+        let q3sWifi = HeadsetProfilePresets.defaults(for: .quest3s, transport: .wifi)
+        try expect(q3sWifi.refreshRateHz == 90 && q3sWifi.bitrateMbps == 65 && q3sWifi.foveatedEncodingPreset == .medium, "Expected Quest 3S Wi-Fi preset")
+        let q3sNcm = HeadsetProfilePresets.defaults(for: .quest3s, transport: .usbNcm)
+        try expect(q3sNcm.bitrateMbps == 150 && q3sNcm.foveatedEncodingPreset == .light, "Expected Quest 3S USB Net preset")
+
+        let qProWifi = HeadsetProfilePresets.defaults(for: .questPro, transport: .wifi)
+        try expect(qProWifi.refreshRateHz == 90 && qProWifi.bitrateMbps == 70 && qProWifi.foveatedEncodingPreset == .medium, "Expected Quest Pro Wi-Fi preset")
+        let picoWifi = HeadsetProfilePresets.defaults(for: .pico4, transport: .wifi)
+        try expect(picoWifi.refreshRateHz == 90 && picoWifi.bitrateMbps == 70 && picoWifi.foveatedEncodingPreset == .medium, "Expected Pico 4 Wi-Fi preset")
+        let picoAdb = HeadsetProfilePresets.defaults(for: .pico4, transport: .usbAdb)
+        try expect(picoAdb.bitrateMbps == 120 && picoAdb.foveatedEncodingPreset == .light, "Expected Pico 4 USB ADB preset")
+
+        let avpWifi = HeadsetProfilePresets.defaults(for: .avp, transport: .wifi)
+        try expect(avpWifi.refreshRateHz == 90 && avpWifi.bitrateMbps == 100 && avpWifi.foveatedEncodingPreset == .mediumPlus
+            && avpWifi.encoder10Bit && abs(avpWifi.clientSharpening - 0.30) < 0.001, "Expected AVP Wi-Fi preset")
+        let avpUsb = HeadsetProfilePresets.defaults(for: .avp, transport: .avpUsb)
+        try expect(avpUsb.refreshRateHz == 90 && avpUsb.bitrateMbps == 150 && avpUsb.foveatedEncodingPreset == .light
+            && avpUsb.encoder10Bit && abs(avpUsb.clientSharpening - 0.30) < 0.001 && avpUsb.keyframeIntervalSec == 5 && avpUsb.sendPacingMs == 0.0,
+            "Expected AVP USB preset")
+
+        let customWifi = HeadsetProfilePresets.defaults(for: .custom, transport: .wifi)
+        let customAdb = HeadsetProfilePresets.defaults(for: .custom, transport: .usbAdb)
+        let customNcm = HeadsetProfilePresets.defaults(for: .custom, transport: .usbNcm)
+        let customAvpUsb = HeadsetProfilePresets.defaults(for: .custom, transport: .avpUsb)
+        try expect(customWifi.bitrateMbps == 70 && customAdb.bitrateMbps == 120 && customNcm.bitrateMbps == 150 && customAvpUsb.bitrateMbps == 150,
+                   "Expected Custom per-transport bitrate presets")
+
+        // Test persistence, profile switching, TOML materialization, global settings isolation, and Reset Profile.
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-profiles-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+
+        // Set global settings that must remain isolated from per-headset profile switches and resets.
+        model.updateGlobalConfig {
+            $0.fileLogging = false
+            $0.questLogcat = true
+        }
+        try expect(!model.isActiveProfileCustomized, "Expected global edits not to mark headset profile as customized")
+
+        // Customize Quest 3 Wi-Fi profile.
+        model.selectHeadset(.quest3)
+        model.setMainTransportSelection(.wifi)
+        model.updateStreamingConfig {
+            $0.bitrateMbps = 88
+            $0.refreshRateHz = 120
+            $0.passthroughEnabled = true
+        }
+        model.saveStructuredConfig()
+        try expect(model.isActiveProfileCustomized, "Expected Quest 3 Wi-Fi to be customized")
+
+        // Switch to Vision Pro Wi-Fi, customize it separately.
+        model.selectHeadset(.avp)
+        try expect(model.serverConfig.bitrateMbps == 100 && model.serverConfig.refreshRateHz == 90
+            && model.serverConfig.encoder10Bit && !model.serverConfig.passthroughEnabled,
+            "Expected AVP Wi-Fi preset on switch")
+        model.updateStreamingConfig {
+            $0.bitrateMbps = 135
+            $0.clientSharpening = 0.45
+        }
+        model.saveStructuredConfig()
+
+        // Switch back to Quest 3 Wi-Fi -> custom overrides restored!
+        model.selectHeadset(.quest3)
+        try expect(model.serverConfig.bitrateMbps == 88 && model.serverConfig.refreshRateHz == 120 && model.serverConfig.passthroughEnabled,
+                   "Expected Quest 3 Wi-Fi overrides preserved across headset switch")
+        try expect(!model.serverConfig.fileLogging && model.serverConfig.questLogcat,
+                   "Expected global settings preserved across headset switches")
+
+        // Reload a fresh model from disk -> both headset profiles and activeHeadset survive!
+        let reloaded = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        try expect(reloaded.activeHeadset == .quest3, "Expected activeHeadset reloaded from headset_profiles.json")
+        try expect(reloaded.serverConfig.bitrateMbps == 88 && reloaded.serverConfig.refreshRateHz == 120,
+                   "Expected Quest 3 Wi-Fi overrides reloaded from headset_profiles.json")
+
+        // Reset ONLY active profile (Quest 3 Wi-Fi) -> AVP Wi-Fi override & global settings MUST remain untouched!
+        reloaded.resetActiveHeadsetProfile()
+        try expect(!reloaded.isActiveProfileCustomized, "Expected Quest 3 Wi-Fi reset back to preset")
+        try expect(reloaded.serverConfig.bitrateMbps == 70 && reloaded.serverConfig.refreshRateHz == 90 && !reloaded.serverConfig.passthroughEnabled,
+                   "Expected Quest 3 Wi-Fi values restored to built-in preset")
+        try expect(!reloaded.serverConfig.fileLogging && reloaded.serverConfig.questLogcat,
+                   "Expected Reset Profile not to alter global settings")
+
+        let tomlAfterReset = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(tomlAfterReset.bitrateMbps == 70 && tomlAfterReset.refreshRateHz == 90,
+                   "Expected Reset Profile materialized to oxrsys-runtime.toml")
+
+        reloaded.selectHeadset(.avp)
+        try expect(reloaded.serverConfig.bitrateMbps == 135 && abs(reloaded.serverConfig.clientSharpening - 0.45) < 0.001,
+                   "Expected Reset Profile on Quest 3 not to wipe Vision Pro Wi-Fi overrides")
+    }
+
+    func testHeadsetCapabilityFilteringAndScopedTransports() throws {
+        // Vision Pro hides all Quest / ADB / USB Net / Passthrough features and keeps AVP-only features.
+        let avp = RenderDeviceSetting.avp
+        try expect(avp.supportsTenBitHEVC && avp.supportsVisionProSharpening && avp.supportsAvpUsb,
+                   "Expected AVP to support 10-bit HEVC, sharpening, and AVP USB")
+        try expect(!avp.supportsUsbAdb && !avp.supportsUsbNetwork && !avp.supportsQuestPassthrough
+            && !avp.supportsAppAlphaBlendPassthrough && !avp.supportsClientFoveation
+            && !avp.supportsClientUpscaling && !avp.supportsPoseWarpReprojection
+            && !avp.hasQuestWifiBitrateCap,
+            "Expected AVP to hide all Quest/ADB/Passthrough capabilities")
+        try expect(avp.availableAbrModes == [.off, .bitrate], "Expected AVP ABR modes to exclude Quest USB ADB full mode")
+        try expect(avp.allowedPrimaryTransports == [.auto, .wifi, .avpUsb], "Expected AVP scoped transports")
+        try expect(avp.smartTransportDisplayName == "Smart (USB → Wi-Fi)", "Expected AVP Smart transport label")
+
+        // Quest family hides all AVP-only features.
+        for quest in [RenderDeviceSetting.quest1, .quest2, .quest3, .quest3s, .questPro] {
+            try expect(!quest.supportsTenBitHEVC && !quest.supportsVisionProSharpening && !quest.supportsAvpUsb,
+                       "Expected \(quest.rawValue) to hide AVP-only features")
+            try expect(quest.supportsQuestPassthrough && quest.supportsAppAlphaBlendPassthrough
+                && quest.supportsClientFoveation && quest.supportsClientUpscaling
+                && quest.supportsPoseWarpReprojection && quest.hasQuestWifiBitrateCap,
+                "Expected \(quest.rawValue) to expose Quest capabilities")
+        }
+        try expect(RenderDeviceSetting.quest3.allowedPrimaryTransports == [.auto, .wifi, .usbNetwork, .usbAdb],
+                   "Expected Quest 3 scoped transports")
+        try expect(RenderDeviceSetting.quest3.smartTransportDisplayName == "Smart (USB Net → Wi-Fi)",
+                   "Expected Quest 3 Smart label")
+        try expect(RenderDeviceSetting.quest1.allowedPrimaryTransports == [.auto, .wifi, .usbAdb],
+                   "Expected Quest 1 to omit USB Net")
+        try expect(!RenderDeviceSetting.quest1.supportsUsbNetwork, "Expected Quest 1 not to support USB Net")
+        try expect(RenderDeviceSetting.quest3s.allowedPrimaryTransports == [.auto, .wifi, .usbAdb, .usbNetwork],
+                   "Expected Quest 3S scoped transports")
+        try expect(RenderDeviceSetting.quest3s.smartTransportDisplayName == "Smart (USB ADB → Wi-Fi)",
+                   "Expected Quest 3S Smart label")
+
+        // Pico 4 hides USB Net, AVP, and Quest passthrough.
+        let pico = RenderDeviceSetting.pico4
+        try expect(!pico.supportsUsbNetwork && !pico.supportsAvpUsb && !pico.supportsTenBitHEVC
+            && !pico.supportsVisionProSharpening && !pico.supportsQuestPassthrough
+            && !pico.supportsAppAlphaBlendPassthrough && !pico.hasQuestWifiBitrateCap,
+            "Expected Pico 4 to hide USB Net, AVP, and Quest passthrough features")
+        try expect(pico.supportsUsbAdb && pico.supportsClientFoveation && pico.supportsClientUpscaling,
+                   "Expected Pico 4 to support USB ADB and client processing")
+        try expect(pico.allowedPrimaryTransports == [.auto, .wifi, .usbAdb], "Expected Pico 4 scoped transports")
+
+        // Custom exposes all transports and all refresh rates.
+        try expect(RenderDeviceSetting.custom.allowedPrimaryTransports == [.auto, .wifi, .usbAdb, .usbNetwork, .avpUsb],
+                   "Expected Custom to expose all transports")
+        try expect(RenderDeviceSetting.custom.supportedRefreshRates == [60, 72, 80, 90, 120],
+                   "Expected Custom to expose all refresh rates")
+    }
+
     private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {
         let signaled = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {

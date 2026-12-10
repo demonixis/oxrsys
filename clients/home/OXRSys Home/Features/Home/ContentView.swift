@@ -9,6 +9,9 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @State private var isErrorAlertPresented = false
     @State private var networkAddresses: [MacNetworkInterfaceAddress] = []
+    @State private var isAdvancedStreamingExpanded = false
+    @State private var customWidthText = ""
+    @State private var customHeightText = ""
     
     private var selectedLogApp: LauncherApp? {
         guard let selectedLogAppID = model.selectedLogAppID else {
@@ -28,7 +31,8 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
-            if model.mainTransportSelection == .avpUsb {
+            if model.mainTransportSelection == .avpUsb ||
+                (model.mainTransportSelection == .auto && model.effectiveTransport == .avpUsb) {
                 avpUsbHostAddressesSection
                     .padding(.horizontal, 20)
                     .padding(.bottom, 8)
@@ -68,12 +72,24 @@ struct ContentView: View {
         }
         .onAppear {
             refreshNetworkAddresses()
+            syncCustomDimensionFields()
             isErrorAlertPresented = model.errorMessage != nil
         }
         .onChange(of: model.mainTransportSelection) { _, selection in
-            if selection == .avpUsb {
+            if selection == .avpUsb || model.effectiveTransport == .avpUsb {
                 refreshNetworkAddresses()
             }
+        }
+        .onChange(of: model.effectiveTransport) { _, transport in
+            if transport == .avpUsb {
+                refreshNetworkAddresses()
+            }
+        }
+        .onChange(of: model.serverConfig.customRenderWidth) { _, _ in
+            syncCustomDimensionFields()
+        }
+        .onChange(of: model.serverConfig.customRenderHeight) { _, _ in
+            syncCustomDimensionFields()
         }
         .onChange(of: model.wifiStatus.interfaceName) { _, _ in
             refreshNetworkAddresses()
@@ -258,7 +274,13 @@ struct ContentView: View {
     }
 
     private func transportPillColor(readiness: HomeTransportReadiness) -> Color {
-        readiness.isReady ? .green : .red
+        if readiness.isReady {
+            return .green
+        }
+        if model.isUsbSetupInProgress || model.isUsbNetworkSetupInProgress {
+            return .orange
+        }
+        return .red
     }
 
     private func avpUsbLinkPillColor(_ phase: AVPUSBConnectionPhase) -> Color {
@@ -285,14 +307,14 @@ struct ContentView: View {
                 }
             }
         )) {
-            ForEach(HomePrimaryTransport.allCases) { transport in
-                Text(transport.displayName).tag(transport)
+            ForEach(model.allowedMainTransports) { transport in
+                Text(transport.displayName(for: model.activeHeadset)).tag(transport)
             }
         }
         .labelsHidden()
         .pickerStyle(.segmented)
-        .frame(width: 310)
-        .help("Auto prioritizes wired USB when a headset is connected and falls back to Wi-Fi automatically.")
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Smart prioritizes wired USB when a headset is connected and seamlessly falls back to Wi-Fi.")
     }
 
     private var transportHealthRow: some View {
@@ -302,7 +324,7 @@ struct ContentView: View {
                 avpUsbStatusPills
             } else {
                 StatusPill(
-                    title: readiness.isReady ? "Ready" : "Action needed",
+                    title: readiness.pillTitle ?? (readiness.isReady ? "Ready" : "Action needed"),
                     color: transportPillColor(readiness: readiness)
                 )
             }
@@ -486,50 +508,28 @@ struct ContentView: View {
     private var settingsTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                runtimeRegistrationSection
-                loggingSettingsSection
-                adbSettingsSection
-                developerSettingsSection
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Global Settings")
+                        .font(.headline)
+                    Text("Host-wide OpenXR runtime registration, logging, diagnostics, and USB/ADB tools shared across all headsets.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                openXRRuntimeSection
+                loggingDiagnosticsSection
+                usbAdbHostToolsSection
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 14)
         }
     }
 
-    private var developerSettingsSection: some View {
-        GroupBox("Developer") {
-            Toggle("Developer Mode", isOn: $preferences.developerModeEnabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 8)
-        }
-    }
-
-    private var loggingSettingsSection: some View {
-        GroupBox("Logging") {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("Write server log file", isOn: streamingBinding(\.fileLogging))
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Capture Quest logcat", isOn: streamingBinding(\.questLogcat))
-                    Text("Requires adb in PATH and a connected Android/Quest headset.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("Reveal Runtime Logs") {
-                        model.revealRuntimeLogsDirectory()
-                    }
-                    Spacer()
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-        }
-    }
-
-    private var runtimeRegistrationSection: some View {
-        GroupBox("Runtime Registration") {
+    private var openXRRuntimeSection: some View {
+        GroupBox("OpenXR Runtime") {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Runtime enabled", isOn: streamingBinding(\.runtimeEnabled))
+                    Toggle("Runtime enabled", isOn: globalBinding(\.runtimeEnabled))
                     Text("Disable to return XR_ERROR_RUNTIME_UNAVAILABLE without unregistering the manifest.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -551,6 +551,7 @@ struct ContentView: View {
                     LabeledContent("Current target", value: model.runtimeStatus.activeRuntimeTarget ?? "Not registered")
                     LabeledContent("Selected target active", value: model.isSelectedRuntimeRegistered ? "Yes" : "No")
                     LabeledContent("Launch target", value: model.activeLaunchRuntimeManifestPath)
+                    LabeledContent("LaunchAgent", value: HomePaths.launchAgentPath)
                 }
 
                 HStack {
@@ -568,9 +569,48 @@ struct ContentView: View {
         }
     }
 
-    private var adbSettingsSection: some View {
-        GroupBox("ADB") {
+    private var loggingDiagnosticsSection: some View {
+        GroupBox("Logging & Diagnostics") {
             VStack(alignment: .leading, spacing: 12) {
+                Toggle("Write server log file", isOn: globalBinding(\.fileLogging))
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Capture Quest logcat", isOn: globalBinding(\.questLogcat))
+                    Text("Requires adb in PATH and a connected Android/Quest headset.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                Toggle("Developer Mode", isOn: $preferences.developerModeEnabled)
+
+                HStack {
+                    Button("Reveal Runtime Logs") {
+                        model.revealRuntimeLogsDirectory()
+                    }
+                    Button("Reveal Config") {
+                        model.revealConfigFile()
+                    }
+                    Spacer()
+                }
+
+                if preferences.developerModeEnabled {
+                    Divider()
+                    unavailableFeaturesPreview
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+        }
+    }
+
+    private var usbAdbHostToolsSection: some View {
+        GroupBox("USB & ADB Host Tools") {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Host-level ADB backend and USB tools shared across connected Android headsets.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Picker("ADB mode", selection: Binding(
                     get: { model.adbMode },
                     set: { mode in
@@ -614,7 +654,7 @@ struct ContentView: View {
                     Text("No USB debugging device found.")
                         .foregroundStyle(.secondary)
                 } else {
-                    Picker("Quest device", selection: Binding(
+                    Picker("Detected USB device", selection: Binding(
                         get: { model.selectedQuestUsbSerial ?? "" },
                         set: { serial in
                             deferModelUpdate {
@@ -675,16 +715,11 @@ struct ContentView: View {
     private var streamingTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                displayResolutionSection
-                bitrateAdaptiveQualitySection
-                advancedVideoSection
-                headsetProcessingSection
-                mixedRealitySection
+                headsetProfileCard
+                headsetSimpleSection
+                headsetAdvancedSection
 
                 HStack {
-                    Button("Default") {
-                        model.resetStreamingConfigToDefaults()
-                    }
                     Button("Reload From Disk") {
                         model.resetToDisk()
                     }
@@ -702,35 +737,205 @@ struct ContentView: View {
         }
     }
 
-    private var displayResolutionSection: some View {
-        GroupBox("Display & Resolution") {
-            VStack(alignment: .leading, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Render device", selection: streamingBinding(\.renderDevice)) {
+    private var headsetProfileCard: some View {
+        let eye = model.serverConfig.effectiveEyeResolution
+        return GroupBox("Headset Profile") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
+                    Picker("Headset", selection: Binding(
+                        get: { model.activeHeadset },
+                        set: { headset in
+                            guard headset != model.activeHeadset else { return }
+                            deferModelUpdate {
+                                model.selectHeadset(headset)
+                            }
+                        }
+                    )) {
                         ForEach(RenderDeviceSetting.allCases) { device in
                             Text(device.displayName).tag(device)
                         }
                     }
-                    Text("App render resolution — requires app restart.")
+
+                    headsetDetectionBadges
+                }
+
+                if model.activeHeadset == .custom {
+                    customResolutionControls
+                } else {
+                    Text("Per-eye app render resolution: \(eye.width)×\(eye.height) — applies on next app launch.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("Refresh rate", selection: streamingBinding(\.refreshRateHz)) {
-                    ForEach(OXRSysServerConfig.supportedRefreshRates, id: \.self) { rate in
-                        Text("\(rate) Hz").tag(rate)
+                Divider()
+
+                HStack(spacing: 10) {
+                    Label(model.activeProfileSummary, systemImage: "slider.horizontal.3")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset Profile") {
+                        model.resetActiveHeadsetProfile()
                     }
+                    .disabled(!model.isActiveProfileCustomized)
+                    .help("Reset only the active headset and transport profile to its built-in preset.")
                 }
 
-                LabeledSlider(
-                    title: "Encode Resolution Scale",
-                    value: streamingBinding(\.resolutionScale),
-                    range: 0.25...1.0,
-                    step: 0.05,
-                    displayValue: model.serverConfig.renderDevice.formattedScaleReadout(
-                        model.serverConfig.resolutionScale
+                if let mismatch = model.streamingHeadsetMismatch {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Streaming to \(mismatch.shortName), while active profile is \(model.activeHeadset.shortName).")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Button("Switch to \(mismatch.compactName) (applies on next launch)") {
+                            model.selectHeadset(mismatch)
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.orange.opacity(0.35))
                     )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var headsetDetectionBadges: some View {
+        if model.activeHeadset == .custom {
+            StatusPill(title: "Manual custom resolution", color: .indigo)
+            if let detected = model.detectedUsbHeadset {
+                StatusPill(title: "USB: \(detected.headset.compactName)", color: .secondary)
+            }
+        } else if let detected = model.detectedUsbHeadset {
+            if detected.headset == model.activeHeadset {
+                StatusPill(title: "Detected via USB", color: .green)
+            } else {
+                StatusPill(title: "USB: \(detected.headset.compactName)", color: .orange)
+                Button("Use") {
+                    model.selectHeadset(detected.headset)
+                }
+                .controlSize(.small)
+            }
+        }
+    }
+
+    private var customResolutionControls: some View {
+        let eye = model.serverConfig.effectiveEyeResolution
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                HStack(spacing: 6) {
+                    Text("Width")
+                        .font(.subheadline)
+                    TextField("1512", text: $customWidthText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 78)
+                        .monospacedDigit()
+                        .onSubmit {
+                            commitCustomDimensions()
+                        }
+                    Stepper("", value: Binding(
+                        get: { model.serverConfig.customRenderWidth },
+                        set: { newValue in
+                            model.updateCustomRenderDimensions(
+                                width: newValue,
+                                height: model.serverConfig.customRenderHeight
+                            )
+                        }
+                    ), in: OXRSysServerConfig.minCustomRenderDimension...OXRSysServerConfig.maxCustomRenderDimension, step: 8)
+                    .labelsHidden()
+                }
+
+                Text("×")
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    Text("Height")
+                        .font(.subheadline)
+                    TextField("1680", text: $customHeightText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 78)
+                        .monospacedDigit()
+                        .onSubmit {
+                            commitCustomDimensions()
+                        }
+                    Stepper("", value: Binding(
+                        get: { model.serverConfig.customRenderHeight },
+                        set: { newValue in
+                            model.updateCustomRenderDimensions(
+                                width: model.serverConfig.customRenderWidth,
+                                height: newValue
+                            )
+                        }
+                    ), in: OXRSysServerConfig.minCustomRenderDimension...OXRSysServerConfig.maxCustomRenderDimension, step: 8)
+                    .labelsHidden()
+                }
+
+                Button("Apply") {
+                    commitCustomDimensions()
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Text("\(eye.width)×\(eye.height) / eye")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+
+            Text("Custom per-eye render resolution (\(OXRSysServerConfig.minCustomRenderDimension)–\(OXRSysServerConfig.maxCustomRenderDimension), aligned to 8 px) — applies on next app launch.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var headsetSimpleSection: some View {
+        let headset = model.activeHeadset
+        return GroupBox("Streaming") {
+            VStack(alignment: .leading, spacing: 16) {
+                LabeledSlider(
+                    title: model.serverConfig.abrMode == .off ? "Bitrate" : "Max Bitrate",
+                    value: Binding(
+                        get: { Double(model.serverConfig.bitrateMbps) },
+                        set: { value in
+                            deferModelUpdate {
+                                model.updateStreamingConfig {
+                                    $0.bitrateMbps = Int(value.rounded())
+                                }
+                            }
+                        }
+                    ),
+                    range: Double(OXRSysServerConfig.minBitrateMbps)...Double(OXRSysServerConfig.maxBitrateMbps),
+                    step: 1,
+                    displayValue: "\(model.serverConfig.bitrateMbps) Mbps",
+                    caption: model.isQuestWifiBitrateCapApplicable
+                        ? "Quest caps Wi-Fi streams at 100 Mbps (up to 200 Mbps over USB)."
+                        : nil
                 )
+
+                if headset.supportedRefreshRates.count == 1, let fixedRate = headset.supportedRefreshRates.first {
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("Refresh rate", value: "\(fixedRate) Hz")
+                        Text("Fixed display refresh rate for \(headset.shortName).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Picker("Refresh rate", selection: streamingBinding(\.refreshRateHz)) {
+                        ForEach(headset.supportedRefreshRates, id: \.self) { rate in
+                            Text("\(rate) Hz").tag(rate)
+                        }
+                    }
+                }
 
                 Picker("Foveated encoding", selection: streamingBinding(\.foveatedEncodingPreset)) {
                     ForEach(FoveationPresetSetting.allCases) { preset in
@@ -761,49 +966,71 @@ struct ContentView: View {
                             .stroke(Color.orange.opacity(0.35))
                     )
                 }
+
+                if headset.supportsTenBitHEVC {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("10-bit HEVC (SDR)", isOn: streamingBinding(\.encoder10Bit))
+                            .disabled(model.serverConfig.videoCodec == .h264)
+                        Text("Reduces dark-scene banding over H.265 (BT.709 SDR, not HDR).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if headset == .avp {
+                    LabeledSlider(
+                        title: "Vision Pro sharpening",
+                        value: streamingBinding(\.clientSharpening),
+                        range: 0.0...1.0,
+                        step: 0.05,
+                        displayValue: model.serverConfig.clientSharpening <= 0.0
+                            ? "Off"
+                            : String(format: "%.2f", model.serverConfig.clientSharpening)
+                    )
+                }
+
+                if headset.supportsQuestPassthrough {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Passthrough", isOn: streamingBinding(\.passthroughEnabled))
+                        Text("Enables Quest passthrough when supported by the headset.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 8)
         }
     }
 
-    private var bitrateAdaptiveQualitySection: some View {
+    private var headsetAdvancedSection: some View {
+        let headset = model.activeHeadset
         let upperScale = max(0.25, model.serverConfig.resolutionScale)
-        return GroupBox("Bitrate & Adaptive Quality") {
-            VStack(alignment: .leading, spacing: 16) {
-                LabeledSlider(
-                    title: model.serverConfig.abrMode == .off ? "Bitrate" : "Max Bitrate",
-                    value: Binding(
-                        get: { Double(model.serverConfig.bitrateMbps) },
-                        set: { value in
-                            deferModelUpdate {
-                                model.updateStreamingConfig {
-                                    $0.bitrateMbps = Int(value.rounded())
-                                }
+        return GroupBox {
+            DisclosureGroup(isExpanded: $isAdvancedStreamingExpanded) {
+                VStack(alignment: .leading, spacing: 16) {
+                    LabeledSlider(
+                        title: "Encode Resolution Scale",
+                        value: streamingBinding(\.resolutionScale),
+                        range: 0.25...1.0,
+                        step: 0.05,
+                        displayValue: model.serverConfig.formattedScaleReadout(
+                            model.serverConfig.resolutionScale
+                        )
+                    )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Adaptive Quality", selection: streamingBinding(\.abrMode)) {
+                            ForEach(headset.availableAbrModes) { mode in
+                                Text(mode.displayName).tag(mode)
                             }
                         }
-                    ),
-                    range: Double(OXRSysServerConfig.minBitrateMbps)...Double(OXRSysServerConfig.maxBitrateMbps),
-                    step: 1,
-                    displayValue: "\(model.serverConfig.bitrateMbps) Mbps",
-                    caption: model.isQuestWifiBitrateCapApplicable
-                        ? "Quest caps Wi-Fi streams at 100 Mbps (up to 200 Mbps over USB)."
-                        : nil
-                )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Adaptive Quality", selection: streamingBinding(\.abrMode)) {
-                        ForEach(AbrModeSetting.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
+                        Text(model.serverConfig.abrMode.descriptionText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text(model.serverConfig.abrMode.descriptionText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
 
-                if model.serverConfig.abrMode == .full {
-                    if model.isUsbAdbApplicableForDynamicResolution {
+                    if model.serverConfig.abrMode == .full && model.isUsbAdbApplicableForDynamicResolution {
                         if upperScale > 0.25 {
                             LabeledSlider(
                                 title: "Dynamic Resolution Floor",
@@ -819,17 +1046,17 @@ struct ContentView: View {
                                 ),
                                 range: 0.25...upperScale,
                                 step: (upperScale - 0.25) >= 0.05 ? 0.05 : nil,
-                                displayValue: model.serverConfig.renderDevice.formattedScaleReadout(
+                                displayValue: model.serverConfig.formattedScaleReadout(
                                     min(model.serverConfig.dynamicResolutionMinScale, upperScale)
                                 ),
-                                caption: "Lowest encode scale Adaptive Quality may step down to over Quest USB ADB."
+                                caption: "Lowest encode scale Adaptive Quality may step down to over USB ADB."
                             )
                         } else {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text("Dynamic Resolution Floor")
                                     Spacer()
-                                    Text(model.serverConfig.renderDevice.formattedScaleReadout(0.25))
+                                    Text(model.serverConfig.formattedScaleReadout(0.25))
                                         .foregroundStyle(.secondary)
                                         .monospacedDigit()
                                 }
@@ -838,110 +1065,172 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                    } else {
-                        Text("Dynamic resolution floor applies only over Quest USB ADB; the current transport/headset uses Adaptive Bitrate.")
+                    }
+
+                    Divider()
+
+                    Picker("Video codec", selection: streamingBinding(\.videoCodec)) {
+                        ForEach(VideoCodecSetting.allCases) { codec in
+                            Text(codec.displayName).tag(codec)
+                        }
+                    }
+
+                    Picker("Encoder preset", selection: streamingBinding(\.encoderPreset)) {
+                        ForEach(EncoderPreset.allCases) { preset in
+                            Text(preset.rawValue.capitalized).tag(preset)
+                        }
+                    }
+
+                    LabeledSlider(
+                        title: "Keyframe Interval",
+                        value: Binding(
+                            get: { Double(model.serverConfig.keyframeIntervalSec) },
+                            set: { value in
+                                deferModelUpdate {
+                                    model.updateStreamingConfig {
+                                        $0.keyframeIntervalSec = Int(value.rounded())
+                                    }
+                                }
+                            }
+                        ),
+                        range: 1...10,
+                        step: 1,
+                        displayValue: "\(model.serverConfig.keyframeIntervalSec) s"
+                    )
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("UDP Send Pacing")
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+
+                        LabeledSlider(
+                            title: "Frame pacing window",
+                            value: streamingBinding(\.sendPacingMs),
+                            range: 0.0...10.0,
+                            step: 0.5,
+                            displayValue: model.serverConfig.sendPacingMs <= 0.0
+                                ? "Off (burst)"
+                                : String(format: "%.1f ms", model.serverConfig.sendPacingMs),
+                            caption: "Spreads UDP video packets across the window to reduce Wi-Fi AP tail drops."
+                        )
+
+                        LabeledSlider(
+                            title: "Keyframe pacing window",
+                            value: streamingBinding(\.sendPacingKeyframeMs),
+                            range: 0.0...20.0,
+                            step: 0.5,
+                            displayValue: model.serverConfig.sendPacingKeyframeMs <= 0.0
+                                ? "Auto (2×)"
+                                : String(format: "%.1f ms", model.serverConfig.sendPacingKeyframeMs)
+                        )
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Realtime pacing thread", selection: streamingBinding(\.pacingThread)) {
+                            ForEach(PacingThreadSetting.allCases) { policy in
+                                Text(policy.displayName).tag(policy)
+                            }
+                        }
+                        Text("Uses Mach time-constraint scheduling for the app thread waiting in xrWaitFrame.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-        }
-    }
 
-    private var advancedVideoSection: some View {
-        GroupBox("Advanced Video") {
-            VStack(alignment: .leading, spacing: 16) {
-                Picker("Video codec", selection: streamingBinding(\.videoCodec)) {
-                    ForEach(VideoCodecSetting.allCases) { codec in
-                        Text(codec.displayName).tag(codec)
-                    }
-                }
+                    LabeledSlider(
+                        title: "Floor Height Offset",
+                        value: streamingBinding(\.stageHeightOffsetM),
+                        range: -1.0...1.0,
+                        step: 0.05,
+                        displayValue: String(format: "%+.2f m", model.serverConfig.stageHeightOffsetM),
+                        caption: "Manual floor adjustment for STAGE and LOCAL_FLOOR reference spaces."
+                    )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("10-bit HEVC", isOn: streamingBinding(\.encoder10Bit))
-                        .disabled(model.serverConfig.videoCodec == .h264)
-                    Text("10-bit SDR (Vision Pro + H.265 only — reduces dark-scene banding, not HDR).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    Divider()
 
-                Picker("Encoder preset", selection: streamingBinding(\.encoderPreset)) {
-                    ForEach(EncoderPreset.allCases) { preset in
-                        Text(preset.rawValue.capitalized).tag(preset)
-                    }
-                }
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Headset Processing")
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
 
-                LabeledSlider(
-                    title: "Keyframe Interval",
-                    value: Binding(
-                        get: { Double(model.serverConfig.keyframeIntervalSec) },
-                        set: { value in
-                            deferModelUpdate {
-                                model.updateStreamingConfig {
-                                    $0.keyframeIntervalSec = Int(value.rounded())
+                        if headset.supportsClientFoveation {
+                            Picker(
+                                headset == .pico4 ? "Client foveation" : "Quest client foveation",
+                                selection: streamingBinding(\.clientFoveationPreset)
+                            ) {
+                                ForEach(ClientFoveationPresetSetting.allCases) { preset in
+                                    Text(preset.displayName).tag(preset)
                                 }
                             }
                         }
-                    ),
-                    range: 1...10,
-                    step: 1,
-                    displayValue: "\(model.serverConfig.keyframeIntervalSec) s"
-                )
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-        }
-    }
 
-    private var headsetProcessingSection: some View {
-        GroupBox("Headset Processing") {
-            VStack(alignment: .leading, spacing: 16) {
-                Picker("Quest client foveation", selection: streamingBinding(\.clientFoveationPreset)) {
-                    ForEach(ClientFoveationPresetSetting.allCases) { preset in
-                        Text(preset.displayName).tag(preset)
-                    }
-                }
+                        if headset.supportsClientUpscaling {
+                            Toggle(
+                                headset == .pico4 ? "Shader upscaling" : "Quest shader upscaling",
+                                isOn: streamingBinding(\.clientUpscaling)
+                            )
+                        }
 
-                Toggle("Quest shader upscaling", isOn: streamingBinding(\.clientUpscaling))
+                        if headset == .custom {
+                            LabeledSlider(
+                                title: "Vision Pro sharpening",
+                                value: streamingBinding(\.clientSharpening),
+                                range: 0.0...1.0,
+                                step: 0.05,
+                                displayValue: model.serverConfig.clientSharpening <= 0.0
+                                    ? "Off"
+                                    : String(format: "%.2f", model.serverConfig.clientSharpening)
+                            )
+                        }
 
-                LabeledSlider(
-                    title: "Vision Pro sharpening",
-                    value: streamingBinding(\.clientSharpening),
-                    range: 0.0...1.0,
-                    step: 0.05,
-                    displayValue: model.serverConfig.clientSharpening <= 0.0
-                        ? "Off"
-                        : String(format: "%.2f", model.serverConfig.clientSharpening)
-                )
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker("Client reprojection", selection: streamingBinding(\.clientReprojection)) {
-                        ForEach(ClientReprojectionSetting.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
+                        if headset == .avp {
+                            Picker("Reprojection", selection: Binding(
+                                get: { model.serverConfig.clientReprojection != .off },
+                                set: { enabled in
+                                    deferModelUpdate {
+                                        model.updateStreamingConfig {
+                                            $0.clientReprojection = enabled ? .pose : .off
+                                        }
+                                    }
+                                }
+                            )) {
+                                Text("Off").tag(false)
+                                Text("On").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 220)
+                        } else {
+                            Picker("Client reprojection", selection: streamingBinding(\.clientReprojection)) {
+                                ForEach(ClientReprojectionSetting.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
+                            }
                         }
                     }
-                    Text("Quest supports Pose and Pose Warp; Vision Pro treats Pose and Pose Warp as On.")
+
+                    if headset.supportsAppAlphaBlendPassthrough {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("App alpha-blend passthrough", isOn: streamingBinding(\.appAlphaBlendPassthrough))
+                            Text("Restart-bound MR opt-in: advertises OpenXR alpha-blend modes to apps. Leave off for standard VR apps.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 12)
+            } label: {
+                HStack {
+                    Text("Advanced")
+                        .font(.headline)
+                    Spacer()
+                    Text("\(headset.compactName) · \(model.effectiveTransport.displayName)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-        }
-    }
-
-    private var mixedRealitySection: some View {
-        GroupBox("Mixed Reality") {
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Quest passthrough", isOn: streamingBinding(\.passthroughEnabled))
-                Text("Enables Quest passthrough when supported by the headset.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
         }
     }
 
@@ -972,39 +1261,38 @@ struct ContentView: View {
                 }
 
                 runtimeStatsSection
-
-                unavailableFeaturesSection
             }
             .padding(.top, 14)
         }
     }
 
-    private var unavailableFeaturesSection: some View {
-        GroupBox("Unavailable Runtime Features") {
-            VStack(alignment: .leading, spacing: 12) {
-                Picker("Occlusion (unavailable)", selection: streamingBinding(\.occlusionMode)) {
-                    ForEach(OcclusionModeSetting.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
-                    }
-                }
-                .disabled(true)
-                .help("Depth and scene mesh occlusion are not implemented.")
+    private var unavailableFeaturesPreview: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Unavailable Runtime Features (Developer Preview)")
+                .font(.subheadline)
+                .fontWeight(.semibold)
+                .foregroundStyle(.secondary)
 
-                Group {
-                    Toggle("Spatial features (unavailable)", isOn: streamingBinding(\.spatialEnabled))
-                    Toggle("Spatial anchors (unavailable)", isOn: streamingBinding(\.spatialAnchors))
-                    Toggle("Scene scan (unavailable)", isOn: streamingBinding(\.spatialScene))
-                    Toggle("Spatial persistence (unavailable)", isOn: streamingBinding(\.spatialPersistence))
+            Picker("Occlusion (unavailable)", selection: globalBinding(\.occlusionMode)) {
+                ForEach(OcclusionModeSetting.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
-                .disabled(true)
-                .help("Spatial data exchange and persistence are not implemented.")
-
-                Toggle("Headset audio (unavailable)", isOn: streamingBinding(\.headsetAudio))
-                    .disabled(true)
-                    .help("Audio capture and playback are not implemented.")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
+            .disabled(true)
+            .help("Depth and scene mesh occlusion are not implemented.")
+
+            Group {
+                Toggle("Spatial features (unavailable)", isOn: globalBinding(\.spatialEnabled))
+                Toggle("Spatial anchors (unavailable)", isOn: globalBinding(\.spatialAnchors))
+                Toggle("Scene scan (unavailable)", isOn: globalBinding(\.spatialScene))
+                Toggle("Spatial persistence (unavailable)", isOn: globalBinding(\.spatialPersistence))
+            }
+            .disabled(true)
+            .help("Spatial data exchange and persistence are not implemented.")
+
+            Toggle("Headset audio (unavailable)", isOn: globalBinding(\.headsetAudio))
+                .disabled(true)
+                .help("Audio capture and playback are not implemented.")
         }
     }
 
@@ -1222,6 +1510,33 @@ struct ContentView: View {
             return String(format: "%.0f ms", value)
         }
         return String(format: "%.1f ms", value)
+    }
+
+    private func syncCustomDimensionFields() {
+        customWidthText = "\(model.serverConfig.customRenderWidth)"
+        customHeightText = "\(model.serverConfig.customRenderHeight)"
+    }
+
+    private func commitCustomDimensions() {
+        let parsedWidth = Int(customWidthText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? model.serverConfig.customRenderWidth
+        let parsedHeight = Int(customHeightText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? model.serverConfig.customRenderHeight
+        model.updateCustomRenderDimensions(width: parsedWidth, height: parsedHeight)
+        syncCustomDimensionFields()
+    }
+
+    private func globalBinding<Value>(_ keyPath: WritableKeyPath<OXRSysServerConfig, Value>) -> Binding<Value> {
+        Binding(
+            get: { model.serverConfig[keyPath: keyPath] },
+            set: { value in
+                deferModelUpdate {
+                    model.updateGlobalConfig {
+                        $0[keyPath: keyPath] = value
+                    }
+                }
+            }
+        )
     }
 
     private func streamingBinding<Value>(_ keyPath: WritableKeyPath<OXRSysServerConfig, Value>) -> Binding<Value> {

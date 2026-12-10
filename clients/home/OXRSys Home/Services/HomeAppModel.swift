@@ -37,6 +37,7 @@ private struct UsbTransportRefreshResult: Sendable {
     var devices: [QuestUsbDevice]
     var selectedSerial: String?
     var reversePorts: Set<Int>
+    var passiveUsbDescriptors: [PassiveUsbDeviceDescriptor]
     var statusMessage: String
     var reverseReadErrorMessage: String?
 }
@@ -45,6 +46,10 @@ private struct UsbTransportRefreshResult: Sendable {
 final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var selectedTab: HomeTab = .apps
     @Published var runtimeManifestPath: String
+    @Published var activeHeadset: RenderDeviceSetting = .quest3
+    @Published private(set) var detectedUsbHeadset: DetectedUsbHeadset?
+    @Published private(set) var passiveUsbDescriptors: [PassiveUsbDeviceDescriptor] = []
+    @Published private(set) var profileStore = HeadsetProfileStore()
     @Published var serverConfig = OXRSysServerConfig()
     @Published var runtimeStatus = RuntimeRegistrationStatus()
     @Published var launcherApps: [LauncherApp] = []
@@ -75,6 +80,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private let fileManager = FileManager.default
     private let defaults: UserDefaults
     private let customConfigFilePath: String?
+    private let customProfilesFilePath: String?
     private let runtimeManifestPathKey = "runtimeManifestPath"
     private let adbModeKey = "adbMode"
     private let customAdbPathKey = "customAdbPath"
@@ -90,12 +96,16 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private var lastKnownConfigModificationDate: Date?
     private var lastTransportHealthRefreshDate = Date.distantPast
     private var mainTransportOverride: HomePrimaryTransport?
+    private var lastMaterializedProfileKey: HeadsetProfileKey?
+    private var lastAutoAppliedUsbDetection: DetectedUsbHeadset?
+    private var autoConfiguredUsbSignature: String?
     private var nextUsbRequestID = 0
     private var latestUsbRefreshRequestID = 0
     private var latestUsbSetupRequestID = 0
     private var isUsbRefreshInProgress = false
     private var latestUsbNetworkRequestID = 0
     var usbNetworkSetupOperation: @Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> (QuestUsbNetworkStatus, Bool) = HomeAppModel.runUsbNetworkSetup
+    var passiveUsbProbeOperation: @Sendable () -> [PassiveUsbDeviceDescriptor] = HeadsetDetector.connectedPassiveUsbDescriptors
     private var pollTask: Task<Void, Never>?
     private var runtimeStatsStreamIdentity: RuntimeStatsStreamIdentity?
     private var hasPresentedRuntimeSetupGuidanceThisLaunch = false
@@ -104,10 +114,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     init(
         defaults: UserDefaults = .standard,
         configFilePath: String? = nil,
+        profilesFilePath: String? = nil,
         startBackgroundTasks: Bool = true
     ) {
         self.defaults = defaults
         self.customConfigFilePath = configFilePath
+        self.customProfilesFilePath = profilesFilePath
         self.avpUsbLink = AVPUSBEthernetLinkModel(defaults: defaults)
         runtimeManifestPath = defaults.string(forKey: runtimeManifestPathKey) ?? SourceDefaults.defaultRuntimeManifestPath()
         customAdbPath = defaults.string(forKey: customAdbPathKey) ?? ""
@@ -142,6 +154,17 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     var configFilePath: String {
         customConfigFilePath ?? HomePaths.configFilePath
+    }
+
+    var profilesFilePath: String {
+        if let customProfilesFilePath {
+            return customProfilesFilePath
+        }
+        if let customConfigFilePath {
+            let directory = (customConfigFilePath as NSString).deletingLastPathComponent
+            return (directory as NSString).appendingPathComponent("headset_profiles.json")
+        }
+        return HomePaths.headsetProfilesPath
     }
 
     var activeRuntimePath: String {
@@ -199,6 +222,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         return "None"
     }
 
+    var allowedMainTransports: [HomePrimaryTransport] {
+        activeHeadset.allowedPrimaryTransports
+    }
+
     var mainTransportSelection: HomePrimaryTransport {
         if let mainTransportOverride {
             return mainTransportOverride
@@ -220,6 +247,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     var smartTransportResolution: SmartTransportResolution {
         SmartTransportPolicy.resolve(
+            detectedUsbHeadset: detectedUsbHeadset,
             questUsbDevices: questUsbDevices,
             selectedQuestUsbSerial: selectedQuestUsbSerial,
             selectedQuestUsbReversePorts: selectedQuestUsbReversePorts,
@@ -234,8 +262,63 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         )
     }
 
+    var effectiveTransport: EffectiveTransportKind {
+        let resolved: EffectiveTransportKind
+        switch mainTransportSelection {
+        case .wifi:
+            resolved = .wifi
+        case .usbAdb:
+            resolved = .usbAdb
+        case .usbNetwork:
+            resolved = .usbNcm
+        case .avpUsb:
+            resolved = .avpUsb
+        case .auto:
+            switch smartTransportResolution.preferredTransport {
+            case .usbNetwork:
+                resolved = .usbNcm
+            case .usbAdb:
+                resolved = .usbAdb
+            case .avpUsb:
+                resolved = .avpUsb
+            case .wifi, .auto:
+                resolved = .wifi
+            }
+        }
+        if activeHeadset.supportedEffectiveTransports.contains(resolved) {
+            return resolved
+        }
+        return .wifi
+    }
+
+    var activeProfileKey: HeadsetProfileKey {
+        HeadsetProfileKey(headset: activeHeadset, transport: effectiveTransport)
+    }
+
+    var isActiveProfileCustomized: Bool {
+        profileStore.hasCustomOverride(for: activeHeadset, transport: effectiveTransport)
+    }
+
+    var activeProfileSummary: String {
+        "\(activeHeadset.compactName) · \(effectiveTransport.displayName) \(isActiveProfileCustomized ? "custom" : "preset")"
+    }
+
+    var streamingHeadsetMismatch: RenderDeviceSetting? {
+        guard runtimeActivity.state == .streaming,
+              activeHeadset != .custom,
+              let detected = HeadsetDetector.detect(
+                  fromClientName: runtimeActivity.clientName,
+                  deviceType: runtimeActivity.deviceType
+              ),
+              detected != serverConfig.renderDevice else {
+            return nil
+        }
+        return detected
+    }
+
     var isUsbAdbApplicableForDynamicResolution: Bool {
-        guard serverConfig.renderDevice != .avp else {
+        guard serverConfig.renderDevice.supportsUsbAdb,
+              serverConfig.renderDevice.availableAbrModes.contains(.full) else {
             return false
         }
         switch mainTransportSelection {
@@ -250,7 +333,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     var isQuestWifiBitrateCapApplicable: Bool {
-        guard serverConfig.renderDevice != .avp,
+        guard serverConfig.renderDevice.hasQuestWifiBitrateCap,
               serverConfig.bitrateMbps > 100 else {
             return false
         }
@@ -439,6 +522,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private func resetUsbStateForAdbSourceChange() {
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
+        autoConfiguredUsbSignature = nil
         questUsbDevices = []
         selectedQuestUsbSerial = nil
         selectedQuestUsbReversePorts = []
@@ -446,19 +530,112 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         questUsbStatus = adbStatus.message
     }
 
-    func loadConfigFromDisk() {
+    func loadConfigFromDisk(adoptExternalTomlIntoProfiles: Bool = false) {
         do {
-            if fileManager.fileExists(atPath: configFilePath) {
+            let configExists = fileManager.fileExists(atPath: configFilePath)
+            if configExists {
                 currentConfigText = try String(contentsOfFile: configFilePath, encoding: .utf8)
                 lastKnownConfigModificationDate = configModificationDate()
             } else {
                 currentConfigText = OXRSysServerConfig.defaultText
                 lastKnownConfigModificationDate = nil
             }
-            serverConfig = OXRSysServerConfig.parse(from: currentConfigText)
+            let diskConfig = OXRSysServerConfig.parse(from: currentConfigText)
+            serverConfig = diskConfig
             syncTransportSelectionWithConfig()
+
+            if adoptExternalTomlIntoProfiles {
+                activeHeadset = diskConfig.renderDevice
+                profileStore.activeHeadset = activeHeadset
+                profileStore.setCustomDimensions(
+                    width: diskConfig.customRenderWidth,
+                    height: diskConfig.customRenderHeight
+                )
+                resetTransportToSmartIfUnsupported(for: activeHeadset)
+                profileStore.setOverride(
+                    HeadsetProfileSettings.extract(from: serverConfig),
+                    for: activeHeadset,
+                    transport: effectiveTransport
+                )
+                lastMaterializedProfileKey = activeProfileKey
+                saveProfileStoreIfPossible()
+                return
+            }
+
+            if let loadedStore = HeadsetProfilePersistence.load(from: profilesFilePath) {
+                profileStore = loadedStore
+                activeHeadset = loadedStore.activeHeadset
+                serverConfig.renderDevice = activeHeadset
+                serverConfig.customRenderWidth = loadedStore.customRenderWidth
+                serverConfig.customRenderHeight = loadedStore.customRenderHeight
+                resetTransportToSmartIfUnsupported(for: activeHeadset)
+                materializeActiveProfile(persist: false)
+            } else if configExists {
+                activeHeadset = diskConfig.renderDevice
+                var seededStore = HeadsetProfileStore(
+                    activeHeadset: activeHeadset,
+                    customRenderWidth: diskConfig.customRenderWidth,
+                    customRenderHeight: diskConfig.customRenderHeight
+                )
+                resetTransportToSmartIfUnsupported(for: activeHeadset)
+                seededStore.setOverride(
+                    HeadsetProfileSettings.extract(from: serverConfig),
+                    for: activeHeadset,
+                    transport: effectiveTransport
+                )
+                profileStore = seededStore
+                lastMaterializedProfileKey = activeProfileKey
+            } else {
+                activeHeadset = .quest3
+                profileStore = HeadsetProfileStore(activeHeadset: .quest3)
+                serverConfig.renderDevice = .quest3
+                serverConfig.customRenderWidth = profileStore.customRenderWidth
+                serverConfig.customRenderHeight = profileStore.customRenderHeight
+                resetTransportToSmartIfUnsupported(for: activeHeadset)
+                materializeActiveProfile(persist: false)
+            }
         } catch {
             errorMessage = "Failed to load config: \(error.localizedDescription)"
+        }
+    }
+
+    private func resetTransportToSmartIfUnsupported(for headset: RenderDeviceSetting) {
+        guard !headset.allowedPrimaryTransports.contains(mainTransportSelection) else {
+            return
+        }
+        invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
+        avpUsbLink.cancelPendingTest()
+        avpUsbLink.setSelected(false)
+        mainTransportOverride = nil
+        serverConfig.transport = .auto
+    }
+
+    private func materializeActiveProfile(persist: Bool, statusMessage message: String? = nil) {
+        let resolved = profileStore.resolvedSettings(for: activeHeadset, transport: effectiveTransport)
+        serverConfig.renderDevice = activeHeadset
+        serverConfig.customRenderWidth = profileStore.customRenderWidth
+        serverConfig.customRenderHeight = profileStore.customRenderHeight
+        resolved.apply(to: &serverConfig)
+        lastMaterializedProfileKey = activeProfileKey
+        if persist {
+            saveStructuredConfig(statusMessage: message ?? "Saved runtime configuration.")
+        }
+    }
+
+    private func reconcileActiveProfileForCurrentTransport(persist: Bool) {
+        let currentKey = activeProfileKey
+        guard currentKey != lastMaterializedProfileKey else {
+            return
+        }
+        materializeActiveProfile(persist: persist)
+    }
+
+    private func saveProfileStoreIfPossible() {
+        do {
+            try HeadsetProfilePersistence.save(profileStore, to: profilesFilePath)
+        } catch {
+            errorMessage = "Failed to save headset profiles: \(error.localizedDescription)"
         }
     }
 
@@ -488,15 +665,57 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             try text.write(toFile: configFilePath, atomically: true, encoding: .utf8)
             currentConfigText = text
             lastKnownConfigModificationDate = configModificationDate()
+            try HeadsetProfilePersistence.save(profileStore, to: profilesFilePath)
             statusMessage = message
         } catch {
             errorMessage = "Failed to save config: \(error.localizedDescription)"
         }
     }
 
-    func updateStreamingConfig(_ update: (inout OXRSysServerConfig) -> Void) {
+    func selectHeadset(_ headset: RenderDeviceSetting, statusMessage customMessage: String? = nil) {
+        configAutosaveTask?.cancel()
+        activeHeadset = headset
+        profileStore.activeHeadset = headset
+        serverConfig.renderDevice = headset
+        resetTransportToSmartIfUnsupported(for: headset)
+        let message = customMessage ?? "Selected \(headset.shortName) (\(effectiveTransport.displayName))."
+        materializeActiveProfile(persist: true, statusMessage: message)
+    }
+
+    func updateCustomRenderDimensions(width: Int, height: Int) {
+        configAutosaveTask?.cancel()
+        profileStore.setCustomDimensions(width: width, height: height)
+        serverConfig.customRenderWidth = profileStore.customRenderWidth
+        serverConfig.customRenderHeight = profileStore.customRenderHeight
+        saveStructuredConfig(
+            statusMessage: "Updated custom resolution to \(serverConfig.customRenderWidth)×\(serverConfig.customRenderHeight) per eye."
+        )
+    }
+
+    func updateGlobalConfig(_ update: (inout OXRSysServerConfig) -> Void) {
         update(&serverConfig)
         serverConfig.clampScaleInvariants()
+        scheduleStructuredConfigAutosave()
+    }
+
+    func updateStreamingConfig(_ update: (inout OXRSysServerConfig) -> Void) {
+        let previousRenderDevice = serverConfig.renderDevice
+        update(&serverConfig)
+        serverConfig.clampScaleInvariants()
+        if serverConfig.renderDevice != previousRenderDevice {
+            selectHeadset(serverConfig.renderDevice)
+            return
+        }
+        profileStore.setCustomDimensions(
+            width: serverConfig.customRenderWidth,
+            height: serverConfig.customRenderHeight
+        )
+        profileStore.setOverride(
+            HeadsetProfileSettings.extract(from: serverConfig),
+            for: activeHeadset,
+            transport: effectiveTransport
+        )
+        lastMaterializedProfileKey = activeProfileKey
         scheduleStructuredConfigAutosave()
     }
 
@@ -509,15 +728,26 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    func resetActiveHeadsetProfile() {
+        configAutosaveTask?.cancel()
+        profileStore.resetProfile(for: activeHeadset, transport: effectiveTransport)
+        materializeActiveProfile(
+            persist: true,
+            statusMessage: "Reset \(activeHeadset.compactName) · \(effectiveTransport.displayName) profile to defaults."
+        )
+    }
+
     func resetStreamingConfigToDefaults() {
         configAutosaveTask?.cancel()
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
+        autoConfiguredUsbSignature = nil
         avpUsbLink.cancelPendingTest()
         avpUsbLink.setSelected(false)
         mainTransportOverride = nil
-        serverConfig = OXRSysServerConfig()
-        saveStructuredConfig(statusMessage: "Restored default streaming configuration.")
+        serverConfig.transport = .auto
+        profileStore.resetProfile(for: activeHeadset, transport: effectiveTransport)
+        materializeActiveProfile(persist: true, statusMessage: "Restored default streaming configuration.")
         refreshTransportHealth(force: true)
     }
 
@@ -558,8 +788,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
         lastTransportHealthRefreshDate = now
         let networkProbe = MacWifiBridge.networkProbe()
+        let previousAvpUsbDetected = isAvpUsbInterfaceDetected
         wifiStatus = networkProbe.wifi
         isAvpUsbInterfaceDetected = networkProbe.avpUsbDetected
+        if previousAvpUsbDetected != isAvpUsbInterfaceDetected {
+            reconcileUsbDetection(autoConfigureSmartUsb: false)
+        }
         if !isUsbSetupInProgress {
             startUsbTransportRefresh(showCheckingStatus: force)
         }
@@ -571,6 +805,109 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         // the Test button and when a runtime session ends.
         if mainTransportSelection == .avpUsb && avpUsbLink.status.isReachable && !avpUsbLink.isTesting {
             avpUsbLink.test(silently: true)
+        }
+    }
+
+    func applyDetectedUsbState(
+        adbDevices: [QuestUsbDevice],
+        selectedSerial: String? = nil,
+        reversePorts: Set<Int> = [],
+        adbStatus: HomeAdbStatus? = nil,
+        passiveUsbDescriptors: [PassiveUsbDeviceDescriptor] = [],
+        avpUsbDetected: Bool = false,
+        usbNetworkStatus: QuestUsbNetworkStatus? = nil,
+        autoConfigureSmartUsb: Bool = true
+    ) {
+        if let adbStatus {
+            self.adbStatus = adbStatus
+        }
+        self.questUsbDevices = adbDevices
+        if let selectedSerial {
+            self.selectedQuestUsbSerial = selectedSerial
+        } else {
+            let usable = adbDevices.filter(\.isUsable)
+            self.selectedQuestUsbSerial = usable.count == 1 ? usable.first?.serial : nil
+        }
+        self.selectedQuestUsbReversePorts = reversePorts
+        self.passiveUsbDescriptors = passiveUsbDescriptors
+        self.isAvpUsbInterfaceDetected = avpUsbDetected
+        if let usbNetworkStatus {
+            self.usbNetworkStatus = usbNetworkStatus
+        }
+        reconcileUsbDetection(autoConfigureSmartUsb: autoConfigureSmartUsb)
+    }
+
+    func reconcileUsbDetection(autoConfigureSmartUsb: Bool) {
+        let detected = HeadsetDetector.detect(
+            adbDevices: questUsbDevices,
+            selectedSerial: selectedQuestUsbSerial,
+            passiveUsbDevices: passiveUsbDescriptors,
+            avpUsbDetected: isAvpUsbInterfaceDetected
+        )
+        detectedUsbHeadset = detected
+
+        if let detected {
+            if activeHeadset != .custom && lastAutoAppliedUsbDetection != detected {
+                lastAutoAppliedUsbDetection = detected
+                if activeHeadset != detected.headset {
+                    selectHeadset(
+                        detected.headset,
+                        statusMessage: "Detected \(detected.headset.shortName) via USB."
+                    )
+                }
+            }
+        } else {
+            lastAutoAppliedUsbDetection = nil
+            autoConfiguredUsbSignature = nil
+        }
+
+        reconcileActiveProfileForCurrentTransport(persist: true)
+
+        if autoConfigureSmartUsb && mainTransportSelection == .auto {
+            triggerSmartUsbSetupIfNeeded()
+        }
+    }
+
+    private func triggerSmartUsbSetupIfNeeded() {
+        guard mainTransportSelection == .auto,
+              !isUsbSetupInProgress,
+              !isUsbNetworkSetupInProgress else {
+            return
+        }
+        let resolution = smartTransportResolution
+        guard let target = resolution.usbSetupTarget else {
+            return
+        }
+        let usableDevices = questUsbDevices.filter(\.isUsable)
+        let activeSerial = selectedQuestUsbSerial.flatMap { serial in
+            usableDevices.contains(where: { $0.serial == serial }) ? serial : nil
+        } ?? (usableDevices.count == 1 ? usableDevices.first?.serial : nil)
+        guard let activeSerial else {
+            return
+        }
+
+        let headsetTag = detectedUsbHeadset?.headset.rawValue ?? activeHeadset.rawValue
+        let signature = "\(headsetTag)|\(activeSerial)|\(target.rawValue)"
+        guard autoConfiguredUsbSignature != signature else {
+            return
+        }
+
+        switch target {
+        case .usbNetwork:
+            autoConfiguredUsbSignature = signature
+            startUsbNetworkSetup(persistTransportOnSuccess: false, suppressFailureAlert: true)
+        case .usbAdb:
+            guard adbStatus.supportsReverse else {
+                return
+            }
+            autoConfiguredUsbSignature = signature
+            startUsbTransportSetup(
+                requireSelectedDevice: false,
+                persistTransportOnSuccess: false,
+                suppressFailureAlert: true
+            )
+        default:
+            break
         }
     }
 
@@ -587,6 +924,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func configurePreferredUsbTransport() {
+        autoConfiguredUsbSignature = nil
         switch mainTransportSelection {
         case .usbNetwork:
             configureQuestUsbNetwork()
@@ -640,27 +978,30 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func setMainTransportSelection(_ selection: HomePrimaryTransport) {
+        let resolvedSelection = activeHeadset.allowedPrimaryTransports.contains(selection) ? selection : .auto
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
         avpUsbLink.cancelPendingTest()
-        avpUsbLink.setSelected(selection == .avpUsb)
-        if selection == .usbAdb {
+        avpUsbLink.setSelected(resolvedSelection == .avpUsb)
+        if resolvedSelection == .usbAdb {
             mainTransportOverride = .usbAdb
+            reconcileActiveProfileForCurrentTransport(persist: false)
             startUsbTransportSetup(requireSelectedDevice: false, persistTransportOnSuccess: true)
             return
         }
-        if selection == .usbNetwork {
+        if resolvedSelection == .usbNetwork {
             mainTransportOverride = .usbNetwork
+            reconcileActiveProfileForCurrentTransport(persist: false)
             startUsbNetworkSetup(persistTransportOnSuccess: true)
             return
         }
 
         mainTransportOverride = nil
         // AVP USB selects nothing in the runtime: the config falls back to auto.
-        serverConfig.transport = selection.configTransport
-        saveStructuredConfig()
+        serverConfig.transport = resolvedSelection.configTransport
+        materializeActiveProfile(persist: true)
         refreshTransportHealth(force: true)
-        if selection == .avpUsb {
+        if resolvedSelection == .avpUsb {
             testAvpUsbConnection()
         }
     }
@@ -706,6 +1047,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
+        autoConfiguredUsbSignature = nil
         selectedQuestUsbSerial = selected
         selectedQuestUsbReversePorts = []
         questUsbStatus = selected == nil ? "No Quest device selected." : "Checking USB reverse mappings..."
@@ -765,12 +1107,14 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let customPath = effectiveCustomAdbPath
         let selectionIdentity = adbSelectionIdentity
         let requestedSerial = selectedQuestUsbSerial
+        let passiveProbe = passiveUsbProbeOperation
         Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 Self.collectUsbTransportRefresh(
                     adbMode: mode,
                     customAdbPath: customPath,
-                    requestedSerial: requestedSerial
+                    requestedSerial: requestedSerial,
+                    passiveUsbProbe: passiveProbe
                 )
             }.value
 
@@ -787,8 +1131,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     nonisolated private static func collectUsbTransportRefresh(
         adbMode: HomeAdbMode,
         customAdbPath: String?,
-        requestedSerial: String?
+        requestedSerial: String?,
+        passiveUsbProbe: @Sendable () -> [PassiveUsbDeviceDescriptor]
     ) -> UsbTransportRefreshResult {
+        let passiveUsbDescriptors = passiveUsbProbe()
         let adbStatus: HomeAdbStatus
         if adbMode == .custom, customAdbPath == nil {
             adbStatus = .emptyCustomPath
@@ -801,6 +1147,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 devices: [],
                 selectedSerial: nil,
                 reversePorts: [],
+                passiveUsbDescriptors: passiveUsbDescriptors,
                 statusMessage: adbStatus.message,
                 reverseReadErrorMessage: nil
             )
@@ -854,6 +1201,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 devices: devices,
                 selectedSerial: selectedSerial,
                 reversePorts: reversePorts,
+                passiveUsbDescriptors: passiveUsbDescriptors,
                 statusMessage: statusMessage,
                 reverseReadErrorMessage: reverseReadErrorMessage
             )
@@ -863,6 +1211,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 devices: [],
                 selectedSerial: nil,
                 reversePorts: [],
+                passiveUsbDescriptors: passiveUsbDescriptors,
                 statusMessage: "adb is unavailable or failed: \(error.localizedDescription)",
                 reverseReadErrorMessage: nil
             )
@@ -876,6 +1225,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         adbStatus = result.adbStatus
         questUsbDevices = result.devices
         selectedQuestUsbSerial = result.selectedSerial
+        passiveUsbDescriptors = result.passiveUsbDescriptors
 
         let canPreservePreviousPorts =
             result.reverseReadErrorMessage != nil &&
@@ -891,6 +1241,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             selectedQuestUsbReversePorts = result.reversePorts
             questUsbStatus = result.statusMessage
         }
+
+        reconcileUsbDetection(autoConfigureSmartUsb: true)
     }
 
     private func startUsbNetworkRefresh() {
@@ -903,6 +1255,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
             self.usbNetworkStatus = status
+            self.reconcileActiveProfileForCurrentTransport(persist: true)
         }
     }
 
@@ -921,7 +1274,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func startUsbNetworkSetup(persistTransportOnSuccess: Bool) {
+    private func startUsbNetworkSetup(
+        persistTransportOnSuccess: Bool,
+        suppressFailureAlert: Bool = false
+    ) {
         guard !isUsbNetworkSetupInProgress else {
             return
         }
@@ -950,15 +1306,19 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 if persistTransportOnSuccess {
                     self.mainTransportOverride = nil
                     self.serverConfig.transport = .usbNcm
-                    self.saveStructuredConfig(statusMessage: "Selected USB network transport.")
+                    self.materializeActiveProfile(persist: true, statusMessage: "Selected USB network transport.")
                 } else {
+                    self.reconcileActiveProfileForCurrentTransport(persist: true)
                     self.statusMessage = "Configured the Quest USB network."
                 }
             } else {
                 if self.serverConfig.transport != .usbNcm {
                     self.mainTransportOverride = nil
                 }
-                self.errorMessage = "Failed to set up the USB network: \(status.message)"
+                self.reconcileActiveProfileForCurrentTransport(persist: false)
+                if !suppressFailureAlert {
+                    self.errorMessage = "Failed to set up the USB network: \(status.message)"
+                }
             }
         }
     }
@@ -974,7 +1334,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         return serial
     }
 
-    private func startUsbTransportSetup(requireSelectedDevice: Bool, persistTransportOnSuccess: Bool) {
+    private func startUsbTransportSetup(
+        requireSelectedDevice: Bool,
+        persistTransportOnSuccess: Bool,
+        suppressFailureAlert: Bool = false
+    ) {
         guard !isUsbSetupInProgress else {
             return
         }
@@ -1009,7 +1373,11 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 self.isUsbSetupInProgress = false
                 return
             }
-            self.applyUsbTransportSetupResult(result, persistTransportOnSuccess: persistTransportOnSuccess)
+            self.applyUsbTransportSetupResult(
+                result,
+                persistTransportOnSuccess: persistTransportOnSuccess,
+                suppressFailureAlert: suppressFailureAlert
+            )
         }
     }
 
@@ -1110,7 +1478,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     private func applyUsbTransportSetupResult(
         _ result: UsbTransportSetupResult,
-        persistTransportOnSuccess: Bool
+        persistTransportOnSuccess: Bool,
+        suppressFailureAlert: Bool
     ) {
         isUsbSetupInProgress = false
         adbStatus = result.adbStatus
@@ -1124,8 +1493,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if persistTransportOnSuccess {
                 mainTransportOverride = nil
                 serverConfig.transport = .usbAdb
-                saveStructuredConfig(statusMessage: "Selected USB ADB transport.")
+                materializeActiveProfile(persist: true, statusMessage: "Selected USB ADB transport.")
             } else {
+                reconcileActiveProfileForCurrentTransport(persist: true)
                 statusMessage = "Configured Quest USB ADB transport."
             }
         case .needsDeviceSelection:
@@ -1134,10 +1504,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if serverConfig.transport != .usbAdb {
                 mainTransportOverride = nil
             }
+            reconcileActiveProfileForCurrentTransport(persist: false)
             questUsbStatus = message
-            errorMessage = message
-            if showAdbInstallGuidance {
-                presentAdbInstallGuidance()
+            if !suppressFailureAlert {
+                errorMessage = message
+                if showAdbInstallGuidance {
+                    presentAdbInstallGuidance()
+                }
             }
         }
     }
@@ -1178,7 +1551,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func resetToDisk() {
-        loadConfigFromDisk()
+        loadConfigFromDisk(adoptExternalTomlIntoProfiles: true)
         statusMessage = "Reloaded configuration from disk."
     }
 
@@ -1624,7 +1997,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         guard currentDate != lastKnownConfigModificationDate else {
             return
         }
-        loadConfigFromDisk()
+        loadConfigFromDisk(adoptExternalTomlIntoProfiles: true)
     }
 
     private nonisolated static func url(fromDroppedItem item: Any?) -> URL? {
