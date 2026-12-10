@@ -95,9 +95,14 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private var currentConfigText = OXRSysServerConfig.defaultText
     private var lastKnownConfigModificationDate: Date?
     private var lastTransportHealthRefreshDate = Date.distantPast
+    private struct AcknowledgedUsbHeadset: Equatable {
+        var headset: RenderDeviceSetting
+        var serial: String?
+    }
+
     private var mainTransportOverride: HomePrimaryTransport?
     private var lastMaterializedProfileKey: HeadsetProfileKey?
-    private var lastAutoAppliedUsbDetection: DetectedUsbHeadset?
+    private var acknowledgedUsbHeadset: AcknowledgedUsbHeadset?
     private var autoConfiguredUsbSignature: String?
     private var nextUsbRequestID = 0
     private var latestUsbRefreshRequestID = 0
@@ -519,6 +524,51 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         isUsbNetworkSetupInProgress = false
     }
 
+    private func invalidatePendingTransportWorkForContextChange() {
+        invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
+        avpUsbLink.cancelPendingTest()
+        autoConfiguredUsbSignature = nil
+        if let override = mainTransportOverride,
+           override.configTransport != serverConfig.transport {
+            mainTransportOverride = nil
+        }
+    }
+
+    private static func normalizedUsbSerial(_ serial: String?) -> String? {
+        guard let trimmed = serial?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func isSameAcknowledgedUsbHeadset(_ detected: DetectedUsbHeadset) -> Bool {
+        guard let acknowledged = acknowledgedUsbHeadset,
+              acknowledged.headset == detected.headset else {
+            return false
+        }
+        let detectedSerial = Self.normalizedUsbSerial(detected.serial)
+        guard let acknowledgedSerial = acknowledged.serial,
+              let detectedSerial else {
+            return true
+        }
+        return acknowledgedSerial == detectedSerial
+    }
+
+    private func acknowledgeUsbHeadset(_ detected: DetectedUsbHeadset) {
+        let detectedSerial = Self.normalizedUsbSerial(detected.serial)
+        if let acknowledged = acknowledgedUsbHeadset,
+           acknowledged.headset == detected.headset,
+           detectedSerial == nil {
+            return
+        }
+        acknowledgedUsbHeadset = AcknowledgedUsbHeadset(
+            headset: detected.headset,
+            serial: detectedSerial
+        )
+    }
+
     private func resetUsbStateForAdbSourceChange() {
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
@@ -531,6 +581,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func loadConfigFromDisk(adoptExternalTomlIntoProfiles: Bool = false) {
+        configAutosaveTask?.cancel()
+        let previousHeadset = activeHeadset
+        let previousTransport = serverConfig.transport
         do {
             let configExists = fileManager.fileExists(atPath: configFilePath)
             if configExists {
@@ -545,7 +598,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             syncTransportSelectionWithConfig()
 
             if adoptExternalTomlIntoProfiles {
-                activeHeadset = diskConfig.renderDevice
+                let targetHeadset = diskConfig.renderDevice
+                if targetHeadset != previousHeadset ||
+                   diskConfig.transport != previousTransport ||
+                   mainTransportOverride != nil {
+                    invalidatePendingTransportWorkForContextChange()
+                }
+                activeHeadset = targetHeadset
                 profileStore.activeHeadset = activeHeadset
                 profileStore.setCustomDimensions(
                     width: diskConfig.customRenderWidth,
@@ -557,21 +616,29 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                     for: activeHeadset,
                     transport: effectiveTransport
                 )
-                lastMaterializedProfileKey = activeProfileKey
+                materializeActiveProfile(persist: false)
                 saveProfileStoreIfPossible()
                 return
             }
 
             if let loadedStore = HeadsetProfilePersistence.load(from: profilesFilePath) {
+                let targetHeadset = loadedStore.activeHeadset
+                if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
+                    invalidatePendingTransportWorkForContextChange()
+                }
                 profileStore = loadedStore
-                activeHeadset = loadedStore.activeHeadset
+                activeHeadset = targetHeadset
                 serverConfig.renderDevice = activeHeadset
                 serverConfig.customRenderWidth = loadedStore.customRenderWidth
                 serverConfig.customRenderHeight = loadedStore.customRenderHeight
                 resetTransportToSmartIfUnsupported(for: activeHeadset)
                 materializeActiveProfile(persist: false)
             } else if configExists {
-                activeHeadset = diskConfig.renderDevice
+                let targetHeadset = diskConfig.renderDevice
+                if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
+                    invalidatePendingTransportWorkForContextChange()
+                }
+                activeHeadset = targetHeadset
                 var seededStore = HeadsetProfileStore(
                     activeHeadset: activeHeadset,
                     customRenderWidth: diskConfig.customRenderWidth,
@@ -584,9 +651,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                     transport: effectiveTransport
                 )
                 profileStore = seededStore
-                lastMaterializedProfileKey = activeProfileKey
+                materializeActiveProfile(persist: false)
             } else {
-                activeHeadset = .quest3
+                let targetHeadset: RenderDeviceSetting = .quest3
+                if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
+                    invalidatePendingTransportWorkForContextChange()
+                }
+                activeHeadset = targetHeadset
                 profileStore = HeadsetProfileStore(activeHeadset: .quest3)
                 serverConfig.renderDevice = .quest3
                 serverConfig.customRenderWidth = profileStore.customRenderWidth
@@ -674,10 +745,16 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func selectHeadset(_ headset: RenderDeviceSetting, statusMessage customMessage: String? = nil) {
         configAutosaveTask?.cancel()
+        if headset != activeHeadset {
+            invalidatePendingTransportWorkForContextChange()
+        }
         activeHeadset = headset
         profileStore.activeHeadset = headset
         serverConfig.renderDevice = headset
         resetTransportToSmartIfUnsupported(for: headset)
+        if let detected = detectedUsbHeadset {
+            acknowledgeUsbHeadset(detected)
+        }
         let message = customMessage ?? "Selected \(headset.shortName) (\(effectiveTransport.displayName))."
         materializeActiveProfile(persist: true, statusMessage: message)
     }
@@ -847,17 +924,16 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         detectedUsbHeadset = detected
 
         if let detected {
-            if activeHeadset != .custom && lastAutoAppliedUsbDetection != detected {
-                lastAutoAppliedUsbDetection = detected
-                if activeHeadset != detected.headset {
-                    selectHeadset(
-                        detected.headset,
-                        statusMessage: "Detected \(detected.headset.shortName) via USB."
-                    )
-                }
+            let isAlreadyAcknowledged = isSameAcknowledgedUsbHeadset(detected)
+            acknowledgeUsbHeadset(detected)
+            if activeHeadset != .custom && !isAlreadyAcknowledged && activeHeadset != detected.headset {
+                selectHeadset(
+                    detected.headset,
+                    statusMessage: "Detected \(detected.headset.shortName) via USB."
+                )
             }
         } else {
-            lastAutoAppliedUsbDetection = nil
+            acknowledgedUsbHeadset = nil
             autoConfiguredUsbSignature = nil
         }
 
@@ -1289,6 +1365,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let customPath = effectiveCustomAdbPath
         let selectionIdentity = adbSelectionIdentity
         let requestedSerial = selectedQuestUsbSerial
+        let expectedHeadset = activeHeadset
         let expectedSelection = mainTransportSelection
         let setupOperation = usbNetworkSetupOperation
         Task { [weak self] in
@@ -1299,6 +1376,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
             self.isUsbNetworkSetupInProgress = false
             guard self.adbSelectionIdentity == selectionIdentity,
+                  self.activeHeadset == expectedHeadset,
                   self.mainTransportSelection == expectedSelection else { return }
             let (status, succeeded) = result
             self.usbNetworkStatus = status
@@ -1355,6 +1433,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let customPath = effectiveCustomAdbPath
         let selectionIdentity = adbSelectionIdentity
         let requestedSerial = selectedQuestUsbSerial
+        let expectedHeadset = activeHeadset
         let expectedSelection = mainTransportSelection
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
@@ -1369,6 +1448,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             guard let self else { return }
             guard requestID == self.latestUsbSetupRequestID else { return }
             guard self.adbSelectionIdentity == selectionIdentity,
+                  self.activeHeadset == expectedHeadset,
                   self.mainTransportSelection == expectedSelection else {
                 self.isUsbSetupInProgress = false
                 return

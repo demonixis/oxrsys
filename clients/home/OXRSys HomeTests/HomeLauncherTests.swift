@@ -2246,6 +2246,444 @@ final class HomeLauncherTests: XCTestCase {
                    "Expected Custom to expose all refresh rates")
     }
 
+    func testHeadsetSwitchRejectsStaleUsbNetworkAndUsbAdbSetup() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-headset-switch-stale-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        let idleNcm = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not configured")
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-STALE",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+
+        // 1) Smart (.auto) USB Network setup in flight on Quest 3 -> switch to AVP (both allow .auto).
+        let enteredAutoNcm = DispatchSemaphore(value: 0)
+        let releaseAutoNcm = DispatchSemaphore(value: 0)
+        let completedAutoNcm = DispatchSemaphore(value: 0)
+        defer { releaseAutoNcm.signal() }
+        model.usbNetworkSetupOperation = { _, _ in
+            enteredAutoNcm.signal()
+            _ = releaseAutoNcm.wait(timeout: .now() + 5)
+            defer { completedAutoNcm.signal() }
+            return (readyNcm, true)
+        }
+
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: .nativeUsb,
+            usbNetworkStatus: idleNcm,
+            autoConfigureSmartUsb: true
+        )
+        try expect(model.activeHeadset == .quest3, "Expected Quest 3 active before switch")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected Smart USB Network setup to start")
+        try await waitForSemaphore(enteredAutoNcm, message: "Expected Smart USB Network setup to enter")
+
+        model.selectHeadset(.avp)
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected headset switch to invalidate Smart USB Network setup")
+        try expect(model.activeHeadset == .avp && model.mainTransportSelection == .auto, "Expected AVP in Smart mode")
+        let avpStatusMessage = model.statusMessage
+
+        releaseAutoNcm.signal()
+        try await waitForSemaphore(completedAutoNcm, message: "Expected stale Smart USB Network task to finish")
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.activeHeadset == .avp, "Expected activeHeadset to stay AVP")
+        try expect(!model.usbNetworkStatus.isReady, "Expected stale Smart USB Network result not to mutate usbNetworkStatus")
+        try expect(model.serverConfig.transport == .auto, "Expected transport to remain auto")
+        try expect(model.statusMessage == avpStatusMessage, "Expected stale Smart USB Network result not to overwrite statusMessage")
+
+        // 2) Explicit USB Network setup in flight on Quest 3 -> switch to Quest 2 (both allow .usbNetwork).
+        model.selectHeadset(.quest3)
+        let enteredExplicitNcm = DispatchSemaphore(value: 0)
+        let releaseExplicitNcm = DispatchSemaphore(value: 0)
+        let completedExplicitNcm = DispatchSemaphore(value: 0)
+        defer { releaseExplicitNcm.signal() }
+        model.usbNetworkSetupOperation = { _, _ in
+            enteredExplicitNcm.signal()
+            _ = releaseExplicitNcm.wait(timeout: .now() + 5)
+            defer { completedExplicitNcm.signal() }
+            return (readyNcm, true)
+        }
+
+        model.setMainTransportSelection(.usbNetwork)
+        try expect(model.isUsbNetworkSetupInProgress && model.mainTransportSelection == .usbNetwork,
+                   "Expected explicit USB Network setup on Quest 3")
+        try await waitForSemaphore(enteredExplicitNcm, message: "Expected explicit USB Network setup to enter")
+
+        model.selectHeadset(.quest2)
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected Quest 3 -> Quest 2 switch to invalidate USB Network setup")
+        try expect(model.mainTransportSelection == .auto,
+                   "Expected unpersisted USB Network override cleared on headset switch")
+        try expect(model.serverConfig.transport == .auto, "Expected config transport to remain auto")
+
+        releaseExplicitNcm.signal()
+        try await waitForSemaphore(completedExplicitNcm, message: "Expected stale explicit USB Network task to exit")
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.activeHeadset == .quest2, "Expected activeHeadset to remain Quest 2")
+        try expect(!model.usbNetworkStatus.isReady, "Expected stale explicit USB Network result not to mutate usbNetworkStatus")
+        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
+                   "Expected stale explicit USB Network result not to persist usb_ncm")
+        let diskAfterQuest2 = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterQuest2.renderDevice == .quest2 && diskAfterQuest2.transport == .auto,
+                   "Expected disk config to stay Quest 2 + auto")
+
+        // 3) Explicit and Smart USB ADB setup in flight on Quest 2 -> switch to Pico 4 / AVP.
+        let adbURL = root.appendingPathComponent("fake-adb-headset-switch")
+        let counterFile = root.appendingPathComponent("adb-switch-count")
+        let enteredPrefix = root.appendingPathComponent("adb-entered-").path
+        let gatePrefix = root.appendingPathComponent("adb-gate-").path
+        let finishedPrefix = root.appendingPathComponent("adb-finished-").path
+        try Data("0\n".utf8).write(to: counterFile)
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              echo "1WMHH000000002 device usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              n=$(cat "\(counterFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(counterFile.path)"
+              touch "\(enteredPrefix)$n"
+              tries=0
+              while [ -f "\(gatePrefix)$n" ] && [ "$tries" -lt 250 ]; do
+                sleep 0.02
+                tries=$((tries + 1))
+              done
+              echo "UsbFfs tcp:9944 tcp:9944"
+              echo "UsbFfs tcp:9945 tcp:9945"
+              echo "UsbFfs tcp:9946 tcp:9946"
+              echo "UsbFfs tcp:9948 tcp:9948"
+              touch "\(finishedPrefix)$n"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        model.setCustomAdbPathText(adbURL.path)
+        let gate1 = URL(fileURLWithPath: "\(gatePrefix)1")
+        let entered1 = URL(fileURLWithPath: "\(enteredPrefix)1")
+        let finished1 = URL(fileURLWithPath: "\(finishedPrefix)1")
+        try Data().write(to: gate1)
+        defer { try? FileManager.default.removeItem(at: gate1) }
+
+        model.selectHeadset(.quest2)
+        model.setMainTransportSelection(.usbAdb)
+        try expect(model.isUsbSetupInProgress && model.mainTransportSelection == .usbAdb,
+                   "Expected explicit USB ADB setup on Quest 2")
+        try await waitUntil("Expected explicit USB ADB setup to enter") {
+            FileManager.default.fileExists(atPath: entered1.path)
+        }
+
+        // Switch Quest 2 -> Pico 4 (both allow .usbAdb).
+        model.selectHeadset(.pico4)
+        try expect(!model.isUsbSetupInProgress, "Expected Quest 2 -> Pico 4 switch to invalidate USB ADB setup")
+        try expect(model.mainTransportSelection == .auto,
+                   "Expected unpersisted USB ADB override cleared on headset switch")
+        let picoStatusMessage = model.statusMessage
+
+        try? FileManager.default.removeItem(at: gate1)
+        try await waitUntil("Expected stale explicit USB ADB setup to exit") {
+            FileManager.default.fileExists(atPath: finished1.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.activeHeadset == .pico4, "Expected activeHeadset to remain Pico 4")
+        try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale USB ADB setup not to apply reverse ports")
+        try expect(model.serverConfig.transport == .auto && model.mainTransportSelection == .auto,
+                   "Expected stale USB ADB setup not to persist usb_adb")
+        try expect(model.statusMessage == picoStatusMessage, "Expected stale USB ADB setup not to overwrite statusMessage")
+        let diskAfterPico = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterPico.renderDevice == .pico4 && diskAfterPico.transport == .auto,
+                   "Expected disk config to stay Pico 4 + auto")
+
+        // 4) Smart (.auto) USB ADB setup in flight on Quest 2 -> switch to AVP (both allow .auto).
+        let gate2 = URL(fileURLWithPath: "\(gatePrefix)2")
+        let entered2 = URL(fileURLWithPath: "\(enteredPrefix)2")
+        let finished2 = URL(fileURLWithPath: "\(finishedPrefix)2")
+        try Data().write(to: gate2)
+        defer { try? FileManager.default.removeItem(at: gate2) }
+
+        let quest2 = QuestUsbDevice(
+            serial: "1WMHH000000002",
+            state: "device",
+            details: "usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        )
+        model.applyDetectedUsbState(
+            adbDevices: [quest2],
+            adbStatus: HomeAdbStatus(executablePath: adbURL.path, message: "Using custom ADB"),
+            autoConfigureSmartUsb: true
+        )
+        try expect(model.activeHeadset == .quest2 && model.isUsbSetupInProgress,
+                   "Expected Smart USB ADB setup on Quest 2")
+        try await waitUntil("Expected Smart USB ADB setup to enter") {
+            FileManager.default.fileExists(atPath: entered2.path)
+        }
+
+        model.selectHeadset(.avp)
+        try expect(!model.isUsbSetupInProgress, "Expected Quest 2 -> AVP switch to invalidate Smart USB ADB setup")
+        let avpSmartMessage = model.statusMessage
+
+        try? FileManager.default.removeItem(at: gate2)
+        try await waitUntil("Expected stale Smart USB ADB setup to exit") {
+            FileManager.default.fileExists(atPath: finished2.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.activeHeadset == .avp, "Expected activeHeadset to remain AVP")
+        try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale Smart USB ADB result ignored")
+        try expect(model.statusMessage == avpSmartMessage, "Expected stale Smart USB ADB result not to overwrite statusMessage")
+    }
+
+    func testUsbAutoDetectionPreservesManualSelectionAcrossCustomExitAndSourceTransition() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-autodetect-manual-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+
+        // 1) Plugging in a USB headset while Custom is active acknowledges the device without switching,
+        // so manually leaving Custom -> AVP is NOT hijacked back to the USB headset on subsequent polls.
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-CUSTOM-EXIT",
+            state: "device",
+            details: "product:eureka model:Quest_3 device:eureka"
+        )
+        model.selectHeadset(.custom)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .custom, "Expected Custom preserved when USB headset attaches")
+        try expect(model.detectedUsbHeadset?.headset == .quest3, "Expected Quest 3 detected while Custom active")
+
+        model.selectHeadset(.avp)
+        try expect(model.activeHeadset == .avp, "Expected manual switch from Custom -> AVP")
+
+        // Next 5s poll still sees the same Quest 3 plugged in -> must keep AVP.
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .avp,
+                   "Expected subsequent USB poll not to hijack manual AVP choice after leaving Custom")
+
+        // Unplug clears acknowledged state -> replug re-enables auto-select.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
+        try expect(model.detectedUsbHeadset == nil && model.activeHeadset == .avp, "Expected unplug to keep AVP")
+
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .quest3, "Expected replugging Quest 3 to re-enable auto-select")
+
+        // 2) Passive IOKit (.usbDescriptor, nil serial) -> ADB (.adb, real serial) transition on the same
+        // continuously attached headset must NOT override the user's manual headset selection.
+        model.applyDetectedUsbState(adbDevices: [], passiveUsbDescriptors: [], autoConfigureSmartUsb: false)
+        let passiveQuest3s = PassiveUsbDeviceDescriptor(
+            vendorID: HeadsetDetector.metaVendorID,
+            productID: nil,
+            productName: "Quest 3S",
+            serialNumber: nil
+        )
+        model.applyDetectedUsbState(
+            adbDevices: [],
+            passiveUsbDescriptors: [passiveQuest3s],
+            autoConfigureSmartUsb: false
+        )
+        try expect(model.activeHeadset == .quest3s && model.detectedUsbHeadset?.source == .usbDescriptor,
+                   "Expected passive Quest 3S USB descriptor to auto-select Quest 3S")
+
+        model.selectHeadset(.avp)
+        try expect(model.activeHeadset == .avp, "Expected manual switch to AVP while Quest 3S attached")
+
+        // ADB authorizes and reports the same physical Quest 3S with a serial and .adb source.
+        let adbQuest3s = QuestUsbDevice(
+            serial: "PANTHER-UNIT-1",
+            state: "device",
+            details: "product:panther model:Quest_3S device:panther"
+        )
+        model.applyDetectedUsbState(
+            adbDevices: [adbQuest3s],
+            adbStatus: .nativeServer,
+            passiveUsbDescriptors: [passiveQuest3s],
+            autoConfigureSmartUsb: false
+        )
+        try expect(model.activeHeadset == .avp,
+                   "Expected .usbDescriptor -> .adb transition not to override manual AVP choice")
+        try expect(model.detectedUsbHeadset?.source == .adb, "Expected detection source upgraded to .adb")
+
+        // Momentary ADB drop back to passive descriptor (nil serial) also must NOT hijack manual choice.
+        model.applyDetectedUsbState(
+            adbDevices: [],
+            adbStatus: .missing,
+            passiveUsbDescriptors: [passiveQuest3s],
+            autoConfigureSmartUsb: false
+        )
+        try expect(model.activeHeadset == .avp,
+                   "Expected .adb -> .usbDescriptor fallback not to override manual AVP choice")
+
+        // Reconnecting a DIFFERENT physical serial of the same model re-enables auto-select.
+        let secondQuest3s = QuestUsbDevice(
+            serial: "PANTHER-UNIT-2",
+            state: "device",
+            details: "product:panther model:Quest_3S device:panther"
+        )
+        model.applyDetectedUsbState(
+            adbDevices: [secondQuest3s],
+            adbStatus: .nativeServer,
+            autoConfigureSmartUsb: false
+        )
+        try expect(model.activeHeadset == .quest3s,
+                   "Expected a different physical serial to trigger auto-select")
+
+        // Unplug and replug re-enables auto-select after another manual override.
+        model.selectHeadset(.pico4)
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [secondQuest3s], adbStatus: .nativeServer, autoConfigureSmartUsb: false)
+        try expect(model.activeHeadset == .quest3s,
+                   "Expected unplug + replug to re-enable auto-select")
+    }
+
+    func testExternalTomlAdoptionAndFirstRunSeedingNormalizeServerConfigAndCancelAutosave() async throws {
+        // Direct normalization check for Vision Pro capability stripping (zero Quest leakage).
+        let unnormalized = HeadsetProfileSettings(
+            bitrateMbps: 120,
+            refreshRateHz: 72,
+            resolutionScale: 0.60,
+            dynamicResolutionMinScale: 0.90,
+            foveatedEncodingPreset: .medium,
+            videoCodec: .h265,
+            encoderPreset: .balanced,
+            encoder10Bit: true,
+            keyframeIntervalSec: 2,
+            sendPacingMs: 3.0,
+            sendPacingKeyframeMs: 6.0,
+            pacingThread: .defaultPolicy,
+            stageHeightOffsetM: 0.0,
+            clientFoveationPreset: .high,
+            clientUpscaling: true,
+            clientSharpening: 0.40,
+            clientReprojection: .poseWarp,
+            abrMode: .full,
+            passthroughEnabled: true,
+            appAlphaBlendPassthrough: true
+        )
+        let avpNormalized = unnormalized.normalized(for: .avp)
+        try expect(avpNormalized.refreshRateHz == 90, "Expected AVP refresh rate clamped to 90 Hz")
+        try expect(avpNormalized.dynamicResolutionMinScale == 0.60, "Expected dynamic min clamped to resolutionScale")
+        try expect(avpNormalized.abrMode == .bitrate, "Expected AVP ABR mode normalized from full to bitrate")
+        try expect(!avpNormalized.passthroughEnabled && !avpNormalized.appAlphaBlendPassthrough,
+                   "Expected Quest passthrough flags cleared for AVP")
+        try expect(avpNormalized.clientFoveationPreset == .auto && !avpNormalized.clientUpscaling,
+                   "Expected Quest client foveation and upscaling cleared for AVP")
+        try expect(avpNormalized.clientReprojection == .pose,
+                   "Expected pose_warp normalized to pose for AVP")
+
+        let questNormalized = unnormalized.normalized(for: .quest3)
+        try expect(questNormalized.clientFoveationPreset == .high && questNormalized.clientUpscaling,
+                   "Expected Quest 3 to preserve client foveation and upscaling")
+
+        // 1) First-run TOML seeding (no headset_profiles.json) must immediately normalize serverConfig.
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-toml-normalize-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initialToml = """
+        [streaming]
+        render_device = "avp"
+        bitrate_mbps = 130
+        refresh_rate_hz = 72
+        abr_mode = "full"
+        passthrough_enabled = true
+        app_alpha_blend_passthrough = true
+        client_foveation_preset = "high"
+        client_upscaling = true
+        client_reprojection = "pose_warp"
+        """
+        try initialToml.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        try expect(model.activeHeadset == .avp, "Expected first-run seeding to adopt render_device = avp")
+        try expect(model.serverConfig.bitrateMbps == 130, "Expected valid bitrate adopted on first-run seeding")
+        try expect(model.serverConfig.refreshRateHz == 90, "Expected first-run seeding to normalize AVP refresh rate")
+        try expect(model.serverConfig.abrMode == .bitrate, "Expected first-run seeding to normalize AVP abr_mode")
+        try expect(!model.serverConfig.passthroughEnabled && !model.serverConfig.appAlphaBlendPassthrough,
+                   "Expected first-run seeding to normalize Quest passthrough flags")
+        try expect(model.serverConfig.clientFoveationPreset == .auto && !model.serverConfig.clientUpscaling,
+                   "Expected first-run seeding to normalize Quest client foveation/upscaling")
+        try expect(model.serverConfig.clientReprojection == .pose,
+                   "Expected first-run seeding to normalize AVP client_reprojection")
+
+        // 2) External TOML reload (resetToDisk) must normalize serverConfig immediately AND cancel any
+        // pending 600ms debounced autosave so stale in-memory edits do not overwrite disk.
+        let externalToml = """
+        [streaming]
+        render_device = "avp"
+        bitrate_mbps = 115
+        refresh_rate_hz = 72
+        abr_mode = "full"
+        passthrough_enabled = true
+        client_foveation_preset = "medium"
+        client_upscaling = true
+        client_reprojection = "pose_warp"
+        """
+        try externalToml.write(to: configURL, atomically: true, encoding: .utf8)
+
+        model.updateStreamingConfig {
+            $0.bitrateMbps = 199
+        }
+        model.resetToDisk()
+
+        try expect(model.serverConfig.bitrateMbps == 115, "Expected resetToDisk to reload bitrate from disk")
+        try expect(model.serverConfig.refreshRateHz == 90, "Expected resetToDisk to normalize AVP refresh rate")
+        try expect(model.serverConfig.abrMode == .bitrate, "Expected resetToDisk to normalize AVP abr_mode")
+        try expect(!model.serverConfig.passthroughEnabled, "Expected resetToDisk to clear passthrough for AVP")
+        try expect(model.serverConfig.clientFoveationPreset == .auto && !model.serverConfig.clientUpscaling,
+                   "Expected resetToDisk to clear Quest client foveation/upscaling for AVP")
+        try expect(model.serverConfig.clientReprojection == .pose,
+                   "Expected resetToDisk to normalize AVP client_reprojection")
+
+        // Wait past the 600ms autosave debounce to ensure the cancelled autosave never fires.
+        try await Task.sleep(for: .milliseconds(750))
+        try expect(model.serverConfig.bitrateMbps == 115, "Expected cancelled autosave not to change in-memory bitrate")
+        let diskAfterWait = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterWait.bitrateMbps == 115,
+                   "Expected cancelled autosave not to overwrite disk with discarded edit")
+    }
+
     private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {
         let signaled = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {

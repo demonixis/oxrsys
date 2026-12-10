@@ -79,6 +79,12 @@ nonisolated struct HeadsetProfileSettings: Equatable, Codable, Sendable {
         if !headset.supportsAppAlphaBlendPassthrough {
             copy.appAlphaBlendPassthrough = false
         }
+        if !headset.supportsClientFoveation {
+            copy.clientFoveationPreset = .auto
+        }
+        if !headset.supportsClientUpscaling {
+            copy.clientUpscaling = false
+        }
         if !headset.supportsPoseWarpReprojection && copy.clientReprojection == .poseWarp {
             copy.clientReprojection = .pose
         }
