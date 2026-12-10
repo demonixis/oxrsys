@@ -1345,6 +1345,350 @@ final class HomeLauncherTests: XCTestCase {
         )
     }
 
+    func testUsbNetworkSetupRejectsStaleResultsOnTransportChangeAndReset() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let suiteName = "oxrsys-home-usb-net-stale-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            startBackgroundTasks: false
+        )
+        let readyStatus = QuestUsbNetworkStatus(
+            interfaceName: "en16",
+            isReady: true,
+            message: "USB network ready on en16."
+        )
+
+        // 1) Switching USB Net -> Auto while setup is in flight must immediately invalidate
+        // the in-flight request and reject its completion without overwriting config to usb_ncm.
+        let enteredSwitch = DispatchSemaphore(value: 0)
+        let releaseSwitch = DispatchSemaphore(value: 0)
+        let completedSwitch = DispatchSemaphore(value: 0)
+        defer { releaseSwitch.signal() }
+        model.usbNetworkSetupOperation = { _, _ in
+            enteredSwitch.signal()
+            _ = releaseSwitch.wait(timeout: .now() + 5)
+            defer { completedSwitch.signal() }
+            return (readyStatus, true)
+        }
+
+        model.setMainTransportSelection(.usbNetwork)
+        try expect(model.isUsbNetworkSetupInProgress, "Expected USB Network setup to start")
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected USB Network selection while setting up")
+        try await waitForSemaphore(enteredSwitch, message: "Expected USB Network setup task to enter")
+
+        model.setMainTransportSelection(.auto)
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected switching to Auto to invalidate in-flight USB Network setup")
+        try expect(model.mainTransportSelection == .auto, "Expected Auto transport selection")
+        try expect(model.serverConfig.transport == .auto, "Expected Auto transport in config")
+
+        releaseSwitch.signal()
+        try await waitForSemaphore(completedSwitch, message: "Expected stale USB Network setup task to exit")
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.mainTransportSelection == .auto, "Expected stale USB Network result not to change selection")
+        try expect(model.serverConfig.transport == .auto, "Expected stale USB Network result not to overwrite serverConfig.transport")
+        let diskAfterAuto = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterAuto.transport == .auto, "Expected stale USB Network result not to persist usb_ncm on disk")
+
+        // 2) Starting Configure in Auto and then switching to USB Net while in flight must not
+        // drop the new USB Net setup, must ignore the stale Auto result, and must persist usb_ncm
+        // when the new USB Net setup completes.
+        let quest3Device = QuestUsbDevice(
+            serial: "2G0YC1ZF000001",
+            state: "device",
+            details: "usb:336592896X product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        model.questUsbDevices = [quest3Device]
+        model.selectedQuestUsbSerial = quest3Device.serial
+        model.adbStatus = .nativeUsb
+        model.usbNetworkStatus = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not configured")
+
+        final class TwoCallGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var callCount = 0
+            let enteredFirst = DispatchSemaphore(value: 0)
+            let releaseFirst = DispatchSemaphore(value: 0)
+            let completedFirst = DispatchSemaphore(value: 0)
+            let enteredSecond = DispatchSemaphore(value: 0)
+            let releaseSecond = DispatchSemaphore(value: 0)
+
+            nonisolated func run(status: QuestUsbNetworkStatus) -> (QuestUsbNetworkStatus, Bool) {
+                lock.lock()
+                callCount += 1
+                let index = callCount
+                lock.unlock()
+                if index == 1 {
+                    enteredFirst.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 5)
+                    completedFirst.signal()
+                    return (status, true)
+                }
+                enteredSecond.signal()
+                _ = releaseSecond.wait(timeout: .now() + 5)
+                return (status, true)
+            }
+
+            nonisolated func releaseAll() {
+                releaseFirst.signal()
+                releaseSecond.signal()
+            }
+        }
+
+        let twoCallGate = TwoCallGate()
+        defer { twoCallGate.releaseAll() }
+        model.usbNetworkSetupOperation = { _, _ in
+            twoCallGate.run(status: readyStatus)
+        }
+
+        model.configurePreferredUsbTransport()
+        try expect(model.isUsbNetworkSetupInProgress, "Expected Auto Configure to start USB Network setup")
+        try await waitForSemaphore(twoCallGate.enteredFirst, message: "Expected Auto USB Network setup to start")
+
+        model.setMainTransportSelection(.usbNetwork)
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected explicit USB Network selection")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected new USB Network setup to run")
+        try await waitForSemaphore(twoCallGate.enteredSecond, message: "Expected explicit USB Network setup not to be dropped while Auto setup was in flight")
+
+        twoCallGate.releaseFirst.signal()
+        try await waitForSemaphore(twoCallGate.completedFirst, message: "Expected stale Auto USB Network task to exit")
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.isUsbNetworkSetupInProgress, "Expected stale Auto completion not to clear active USB Network setup")
+        try expect(model.serverConfig.transport == .auto, "Expected stale Auto completion not to persist usb_ncm prematurely")
+
+        twoCallGate.releaseSecond.signal()
+        try await waitUntil("Expected explicit USB Network setup to finish and persist usb_ncm") {
+            !model.isUsbNetworkSetupInProgress && model.serverConfig.transport == .usbNcm
+        }
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected USB Network selection after completion")
+        let diskAfterUsbNet = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterUsbNet.transport == .usbNcm, "Expected explicit USB Network setup to persist usb_ncm on disk")
+
+        // 3) Resetting defaults while USB Network setup is in flight must invalidate the setup
+        // and keep the default Auto transport on disk.
+        let enteredReset = DispatchSemaphore(value: 0)
+        let releaseReset = DispatchSemaphore(value: 0)
+        let completedReset = DispatchSemaphore(value: 0)
+        defer { releaseReset.signal() }
+        model.usbNetworkSetupOperation = { _, _ in
+            enteredReset.signal()
+            _ = releaseReset.wait(timeout: .now() + 5)
+            defer { completedReset.signal() }
+            return (readyStatus, true)
+        }
+
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitForSemaphore(enteredReset, message: "Expected USB Network setup before reset to start")
+
+        model.resetStreamingConfigToDefaults()
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected reset to defaults to invalidate in-flight USB Network setup")
+        try expect(model.mainTransportSelection == .auto, "Expected reset to defaults to restore Auto selection")
+        try expect(model.serverConfig.transport == .auto, "Expected reset to defaults to restore Auto transport")
+
+        releaseReset.signal()
+        try await waitForSemaphore(completedReset, message: "Expected stale reset USB Network task to exit")
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.serverConfig.transport == .auto, "Expected stale USB Network setup not to override reset defaults")
+        let diskAfterReset = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterReset.transport == .auto, "Expected reset defaults to remain Auto on disk")
+    }
+
+    func testUsbAdbSetupRejectsStaleResultsOnTransportChangeAndReset() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let suiteName = "oxrsys-home-usb-adb-stale-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb")
+        let counterFile = root.appendingPathComponent("reverse-count")
+        let enteredPrefix = root.appendingPathComponent("entered-").path
+        let gatePrefix = root.appendingPathComponent("gate-").path
+        let finishedPrefix = root.appendingPathComponent("finished-").path
+        try Data("0\n".utf8).write(to: counterFile)
+
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              echo "1WMHH000000001 device usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              n=$(cat "\(counterFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(counterFile.path)"
+              touch "\(enteredPrefix)$n"
+              tries=0
+              while [ -f "\(gatePrefix)$n" ] && [ "$tries" -lt 250 ]; do
+                sleep 0.02
+                tries=$((tries + 1))
+              done
+              echo "UsbFfs tcp:9944 tcp:9944"
+              echo "UsbFfs tcp:9945 tcp:9945"
+              echo "UsbFfs tcp:9946 tcp:9946"
+              echo "UsbFfs tcp:9948 tcp:9948"
+              touch "\(finishedPrefix)$n"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            startBackgroundTasks: false
+        )
+        model.setCustomAdbPathText(adbURL.path)
+
+        let gate1 = URL(fileURLWithPath: "\(gatePrefix)1")
+        let entered1 = URL(fileURLWithPath: "\(enteredPrefix)1")
+        let finished1 = URL(fileURLWithPath: "\(finishedPrefix)1")
+        try Data().write(to: gate1)
+        defer { try? FileManager.default.removeItem(at: gate1) }
+
+        // 1) Switching USB ADB -> Auto while setup is in flight must invalidate the request
+        // and prevent the stale setup from overwriting serverConfig.transport to usb_adb.
+        model.setMainTransportSelection(.usbAdb)
+        try expect(model.isUsbSetupInProgress, "Expected USB ADB setup to start")
+        try expect(model.mainTransportSelection == .usbAdb, "Expected USB ADB selection while setting up")
+        try await waitUntil("Expected USB ADB setup #1 to enter reverse --list") {
+            FileManager.default.fileExists(atPath: entered1.path)
+        }
+
+        model.setMainTransportSelection(.auto)
+        try expect(!model.isUsbSetupInProgress, "Expected switching to Auto to invalidate in-flight USB ADB setup")
+        try expect(model.mainTransportSelection == .auto, "Expected Auto selection")
+        try expect(model.serverConfig.transport == .auto, "Expected Auto transport in config")
+
+        try? FileManager.default.removeItem(at: gate1)
+        try await waitUntil("Expected stale USB ADB setup #1 to finish") {
+            FileManager.default.fileExists(atPath: finished1.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.mainTransportSelection == .auto, "Expected stale USB ADB result not to change selection")
+        try expect(model.serverConfig.transport == .auto, "Expected stale USB ADB result not to overwrite serverConfig.transport")
+        let diskAfterAuto = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterAuto.transport == .auto, "Expected stale USB ADB result not to persist usb_adb on disk")
+
+        // Wait for the background refresh kicked off by switching to Auto so the counter is quiet.
+        try await waitUntil("Expected Auto transport refresh to settle") {
+            model.questUsbDevices.count == 1
+        }
+        let baselineCount = Int((try String(contentsOf: counterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+
+        // 2) Starting Configure in Auto and switching to USB ADB while in flight must launch the
+        // new USB ADB setup, ignore the stale Auto result, and persist usb_adb from the new setup.
+        let autoIndex = baselineCount + 1
+        let usbAdbIndex = baselineCount + 2
+        let gateAuto = URL(fileURLWithPath: "\(gatePrefix)\(autoIndex)")
+        let enteredAuto = URL(fileURLWithPath: "\(enteredPrefix)\(autoIndex)")
+        let finishedAuto = URL(fileURLWithPath: "\(finishedPrefix)\(autoIndex)")
+        let gateUsbAdb = URL(fileURLWithPath: "\(gatePrefix)\(usbAdbIndex)")
+        let enteredUsbAdb = URL(fileURLWithPath: "\(enteredPrefix)\(usbAdbIndex)")
+        try Data().write(to: gateAuto)
+        try Data().write(to: gateUsbAdb)
+        defer {
+            try? FileManager.default.removeItem(at: gateAuto)
+            try? FileManager.default.removeItem(at: gateUsbAdb)
+        }
+
+        model.selectedQuestUsbReversePorts = []
+        model.configurePreferredUsbTransport()
+        try expect(model.isUsbSetupInProgress, "Expected Auto Configure to start USB ADB setup")
+        try await waitUntil("Expected Auto USB ADB setup to enter") {
+            FileManager.default.fileExists(atPath: enteredAuto.path)
+        }
+
+        model.setMainTransportSelection(.usbAdb)
+        try expect(model.mainTransportSelection == .usbAdb, "Expected explicit USB ADB selection")
+        try expect(model.isUsbSetupInProgress, "Expected new USB ADB setup to be in progress")
+        try await waitUntil("Expected explicit USB ADB setup not to be dropped while Auto setup was in flight") {
+            FileManager.default.fileExists(atPath: enteredUsbAdb.path)
+        }
+
+        try? FileManager.default.removeItem(at: gateAuto)
+        try await waitUntil("Expected stale Auto USB ADB setup to exit") {
+            FileManager.default.fileExists(atPath: finishedAuto.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.isUsbSetupInProgress, "Expected stale Auto completion not to clear active USB ADB setup")
+        try expect(model.serverConfig.transport == .auto, "Expected stale Auto completion not to persist usb_adb prematurely")
+
+        try? FileManager.default.removeItem(at: gateUsbAdb)
+        try await waitUntil("Expected explicit USB ADB setup to finish and persist usb_adb") {
+            !model.isUsbSetupInProgress && model.serverConfig.transport == .usbAdb
+        }
+        try expect(model.mainTransportSelection == .usbAdb, "Expected USB ADB selection after completion")
+        let diskAfterUsbAdb = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterUsbAdb.transport == .usbAdb, "Expected explicit USB ADB setup to persist usb_adb on disk")
+
+        // 3) Resetting to defaults while USB ADB setup is in flight must invalidate the setup
+        // and keep Auto on disk.
+        let resetIndex = (Int((try String(contentsOf: counterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) + 1
+        let gateReset = URL(fileURLWithPath: "\(gatePrefix)\(resetIndex)")
+        let enteredReset = URL(fileURLWithPath: "\(enteredPrefix)\(resetIndex)")
+        let finishedReset = URL(fileURLWithPath: "\(finishedPrefix)\(resetIndex)")
+        try Data().write(to: gateReset)
+        defer { try? FileManager.default.removeItem(at: gateReset) }
+
+        model.setMainTransportSelection(.usbAdb)
+        try await waitUntil("Expected USB ADB setup before reset to enter") {
+            FileManager.default.fileExists(atPath: enteredReset.path)
+        }
+
+        model.resetStreamingConfigToDefaults()
+        try expect(!model.isUsbSetupInProgress, "Expected reset to defaults to invalidate in-flight USB ADB setup")
+        try expect(model.mainTransportSelection == .auto, "Expected reset to defaults to restore Auto selection")
+        try expect(model.serverConfig.transport == .auto, "Expected reset to defaults to restore Auto transport")
+
+        try? FileManager.default.removeItem(at: gateReset)
+        try await waitUntil("Expected stale reset USB ADB setup to finish") {
+            FileManager.default.fileExists(atPath: finishedReset.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.serverConfig.transport == .auto, "Expected stale USB ADB setup not to override reset defaults")
+        let diskAfterReset = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterReset.transport == .auto, "Expected reset defaults to remain Auto on disk")
+    }
+
+    private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {
+        let signaled = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: semaphore.wait(timeout: .now() + 5) == .success)
+            }
+        }
+        try expect(signaled, message)
+    }
+
+    private func waitUntil(_ message: String, timeoutSeconds: TimeInterval = 5, condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() {
+            if Date() >= deadline {
+                try expect(false, message)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     private func makeAppBundle(
         at appURL: URL,
         bundleIdentifier: String,

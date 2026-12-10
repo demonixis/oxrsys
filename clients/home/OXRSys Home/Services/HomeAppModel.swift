@@ -95,6 +95,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private var latestUsbSetupRequestID = 0
     private var isUsbRefreshInProgress = false
     private var latestUsbNetworkRequestID = 0
+    var usbNetworkSetupOperation: @Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> (QuestUsbNetworkStatus, Bool) = HomeAppModel.runUsbNetworkSetup
     private var pollTask: Task<Void, Never>?
     private var runtimeStatsStreamIdentity: RuntimeStatsStreamIdentity?
     private var hasPresentedRuntimeSetupGuidanceThisLaunch = false
@@ -430,8 +431,14 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         isUsbSetupInProgress = false
     }
 
+    private func invalidateUsbNetworkRequests() {
+        latestUsbNetworkRequestID = nextUsbRequestIdentifier()
+        isUsbNetworkSetupInProgress = false
+    }
+
     private func resetUsbStateForAdbSourceChange() {
         invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
         questUsbDevices = []
         selectedQuestUsbSerial = nil
         selectedQuestUsbReversePorts = []
@@ -504,6 +511,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func resetStreamingConfigToDefaults() {
         configAutosaveTask?.cancel()
+        invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
         avpUsbLink.cancelPendingTest()
         avpUsbLink.setSelected(false)
         mainTransportOverride = nil
@@ -631,6 +640,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func setMainTransportSelection(_ selection: HomePrimaryTransport) {
+        invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
         avpUsbLink.cancelPendingTest()
         avpUsbLink.setSelected(selection == .avpUsb)
         if selection == .usbAdb {
@@ -694,6 +705,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
 
         invalidateUsbRequests()
+        invalidateUsbNetworkRequests()
         selectedQuestUsbSerial = selected
         selectedQuestUsbReversePorts = []
         questUsbStatus = selected == nil ? "No Quest device selected." : "Checking USB reverse mappings..."
@@ -894,6 +906,21 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    nonisolated private static func runUsbNetworkSetup(
+        requestedSerial: String?,
+        customAdbPath: String?
+    ) -> (QuestUsbNetworkStatus, Bool) {
+        do {
+            let serial = try Self.usableQuestSerial(requested: requestedSerial, customAdbPath: customAdbPath)
+            return (try QuestUsbNetworkLink.setUp(serial: serial, customAdbPath: customAdbPath), true)
+        } catch {
+            return (
+                QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: error.localizedDescription),
+                false
+            )
+        }
+    }
+
     private func startUsbNetworkSetup(persistTransportOnSuccess: Bool) {
         guard !isUsbNetworkSetupInProgress else {
             return
@@ -906,23 +933,17 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let customPath = effectiveCustomAdbPath
         let selectionIdentity = adbSelectionIdentity
         let requestedSerial = selectedQuestUsbSerial
+        let expectedSelection = mainTransportSelection
+        let setupOperation = usbNetworkSetupOperation
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { () -> (QuestUsbNetworkStatus, Bool) in
-                do {
-                    let serial = try Self.usableQuestSerial(requested: requestedSerial, customAdbPath: customPath)
-                    return (try QuestUsbNetworkLink.setUp(serial: serial, customAdbPath: customPath), true)
-                } catch {
-                    return (
-                        QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: error.localizedDescription),
-                        false
-                    )
-                }
+                setupOperation(requestedSerial, customPath)
             }.value
 
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
             self.isUsbNetworkSetupInProgress = false
             guard self.adbSelectionIdentity == selectionIdentity,
-                  self.mainTransportSelection == .usbNetwork || self.mainTransportSelection == .auto else { return }
+                  self.mainTransportSelection == expectedSelection else { return }
             let (status, succeeded) = result
             self.usbNetworkStatus = status
             if succeeded {
@@ -970,6 +991,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let customPath = effectiveCustomAdbPath
         let selectionIdentity = adbSelectionIdentity
         let requestedSerial = selectedQuestUsbSerial
+        let expectedSelection = mainTransportSelection
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 Self.collectUsbTransportSetup(
@@ -982,7 +1004,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
             guard let self else { return }
             guard requestID == self.latestUsbSetupRequestID else { return }
-            guard self.adbSelectionIdentity == selectionIdentity else {
+            guard self.adbSelectionIdentity == selectionIdentity,
+                  self.mainTransportSelection == expectedSelection else {
                 self.isUsbSetupInProgress = false
                 return
             }
