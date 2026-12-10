@@ -314,6 +314,8 @@ final class AppModel {
                 )
             }
 
+            var hasHandJointOrientations = false
+
             if let leftHand = snapshot.leftHand {
                 packet.trackingFlags |= TrackingFlagsValues.leftHandActive
                 packet.leftControllerPos = (
@@ -327,16 +329,13 @@ final class AppModel {
                     leftHand.wristRotation.imag.z,
                     leftHand.wristRotation.real
                 )
-
-                for (index, joint) in leftHand.joints.enumerated() {
-                    let radius = index < leftHand.jointRadii.count ? leftHand.jointRadii[index] : 0.01
-                    packet.leftHandJoints.setJoint(
-                        index: index,
-                        x: joint.x,
-                        y: joint.y,
-                        z: joint.z,
-                        radius: radius
-                    )
+                if Self.populateHand(
+                    leftHand,
+                    joints: &packet.leftHandJoints,
+                    orientations: &packet.leftHandJointOrientations,
+                    validMask: &packet.leftHandJointValidMask
+                ) {
+                    hasHandJointOrientations = true
                 }
             }
 
@@ -353,17 +352,18 @@ final class AppModel {
                     rightHand.wristRotation.imag.z,
                     rightHand.wristRotation.real
                 )
-
-                for (index, joint) in rightHand.joints.enumerated() {
-                    let radius = index < rightHand.jointRadii.count ? rightHand.jointRadii[index] : 0.01
-                    packet.rightHandJoints.setJoint(
-                        index: index,
-                        x: joint.x,
-                        y: joint.y,
-                        z: joint.z,
-                        radius: radius
-                    )
+                if Self.populateHand(
+                    rightHand,
+                    joints: &packet.rightHandJoints,
+                    orientations: &packet.rightHandJointOrientations,
+                    validMask: &packet.rightHandJointValidMask
+                ) {
+                    hasHandJointOrientations = true
                 }
+            }
+
+            if hasHandJointOrientations {
+                packet.trackingFlags |= TrackingFlagsValues.handJointOrientationsValid
             }
 
             if let leftController = snapshot.leftController {
@@ -880,6 +880,42 @@ final class AppModel {
         #else
         return server.address
         #endif
+    }
+
+    nonisolated private static func populateHand(
+        _ hand: VisionHandState,
+        joints: inout HandJointData,
+        orientations: inout HandJointOrientationData,
+        validMask: inout UInt32
+    ) -> Bool {
+        var mask: UInt32 = 0
+        for index in 0..<OXRProtocol.handJointCount {
+            let bit = UInt32(1) << UInt32(index)
+            let isValid = (hand.validMask & bit) != 0 &&
+                index < hand.joints.count &&
+                index < hand.jointOrientations.count
+            if isValid {
+                mask |= bit
+                let joint = hand.joints[index]
+                let radius = index < hand.jointRadii.count ? hand.jointRadii[index] : 0.01
+                joints.setJoint(
+                    index: index,
+                    x: joint.x,
+                    y: joint.y,
+                    z: joint.z,
+                    radius: radius
+                )
+                orientations.setPackedOrientation(
+                    index: index,
+                    packed: packSmallestThreeQuaternion(hand.jointOrientations[index])
+                )
+            } else {
+                joints.setJoint(index: index, x: 0, y: 0, z: 0, radius: 0)
+                orientations.setPackedOrientation(index: index, packed: 0)
+            }
+        }
+        validMask = mask
+        return !hand.jointOrientations.isEmpty
     }
 
     nonisolated private static func nanoseconds(from time: CMTime) -> Int64 {
