@@ -266,18 +266,31 @@ nonisolated enum RenderDeviceSetting: String, CaseIterable, Identifiable, Codabl
         }
     }
 
+    var supportsDynamicResolution: Bool {
+        supportsUsbAdb && availableAbrModes.contains(.full)
+    }
+
     var allowedPrimaryTransports: [HomePrimaryTransport] {
         switch self {
         case .avp:
-            return [.auto, .wifi, .avpUsb]
-        case .quest3:
-            return [.auto, .wifi, .usbNetwork, .usbAdb]
-        case .quest2, .quest3s, .questPro:
-            return [.auto, .wifi, .usbAdb, .usbNetwork]
+            return [.wifi, .avpUsb]
+        case .quest2, .quest3, .quest3s, .questPro:
+            return [.wifi, .usbAdb, .usbNetwork]
         case .quest1, .pico4:
-            return [.auto, .wifi, .usbAdb]
+            return [.wifi, .usbAdb]
         case .custom:
-            return [.auto, .wifi, .usbAdb, .usbNetwork, .avpUsb]
+            return [.wifi, .usbAdb, .usbNetwork, .avpUsb]
+        }
+    }
+
+    var preferredUsbTransport: HomePrimaryTransport {
+        switch self {
+        case .quest3, .quest3s:
+            return .usbNetwork
+        case .quest1, .quest2, .questPro, .pico4, .custom:
+            return .usbAdb
+        case .avp:
+            return .avpUsb
         }
     }
 
@@ -291,19 +304,6 @@ nonisolated enum RenderDeviceSetting: String, CaseIterable, Identifiable, Codabl
             return [.wifi, .usbAdb, .usbNcm]
         case .custom:
             return [.wifi, .usbAdb, .usbNcm, .avpUsb]
-        }
-    }
-
-    var smartTransportDisplayName: String {
-        switch self {
-        case .avp:
-            return "Smart (USB → Wi-Fi)"
-        case .quest3:
-            return "Smart (USB Net → Wi-Fi)"
-        case .quest1, .quest2, .quest3s, .questPro, .pico4:
-            return "Smart (USB ADB → Wi-Fi)"
-        case .custom:
-            return "Smart (USB → Wi-Fi)"
         }
     }
 
@@ -327,7 +327,6 @@ nonisolated enum RenderDeviceSetting: String, CaseIterable, Identifiable, Codabl
 }
 
 nonisolated enum StreamingTransportSetting: String, CaseIterable, Identifiable, Codable, Sendable {
-    case auto
     case wifi
     case usbAdb = "usb_adb"
     case usbNcm = "usb_ncm"
@@ -336,8 +335,6 @@ nonisolated enum StreamingTransportSetting: String, CaseIterable, Identifiable, 
 
     var displayName: String {
         switch self {
-        case .auto:
-            return "Smart"
         case .wifi:
             return "Wi-Fi"
         case .usbAdb:
@@ -883,7 +880,6 @@ struct HomeRuntimeActivity: Equatable {
 }
 
 nonisolated enum HomePrimaryTransport: String, CaseIterable, Identifiable, Sendable {
-    case auto
     case wifi
     case usbAdb
     case usbNetwork
@@ -893,8 +889,6 @@ nonisolated enum HomePrimaryTransport: String, CaseIterable, Identifiable, Senda
 
     var displayName: String {
         switch self {
-        case .auto:
-            return "Smart (USB → Wi-Fi)"
         case .wifi:
             return "Wi-Fi"
         case .usbAdb:
@@ -906,17 +900,8 @@ nonisolated enum HomePrimaryTransport: String, CaseIterable, Identifiable, Senda
         }
     }
 
-    func displayName(for headset: RenderDeviceSetting) -> String {
-        if self == .auto {
-            return headset.smartTransportDisplayName
-        }
-        return displayName
-    }
-
     var configTransport: StreamingTransportSetting {
         switch self {
-        case .auto:
-            return .auto
         case .wifi:
             return .wifi
         case .usbAdb:
@@ -924,8 +909,21 @@ nonisolated enum HomePrimaryTransport: String, CaseIterable, Identifiable, Senda
         case .usbNetwork:
             return .usbNcm
         case .avpUsb:
-            // AVP USB is Home-only; the runtime keeps choosing the transport itself.
-            return .auto
+            // AVP USB is Home-only; Vision Pro connects over UDP (Wi-Fi or USB Ethernet).
+            return .wifi
+        }
+    }
+
+    var effectiveTransportKind: EffectiveTransportKind {
+        switch self {
+        case .wifi:
+            return .wifi
+        case .usbAdb:
+            return .usbAdb
+        case .usbNetwork:
+            return .usbNcm
+        case .avpUsb:
+            return .avpUsb
         }
     }
 }
@@ -1154,295 +1152,11 @@ enum HomeNetworkInterfaces {
     }
 }
 
-struct SmartTransportResolution: Equatable, Sendable {
-    var preferredTransport: HomePrimaryTransport
-    var readiness: HomeTransportReadiness
-    var usbSetupTarget: HomePrimaryTransport?
-}
-
-enum SmartTransportPolicy {
-    /// Resolves Smart (USB → Wi-Fi) transport priority with Wi-Fi failover and automatic USB reconnect.
-    static func resolve(
-        detectedUsbHeadset: DetectedUsbHeadset? = nil,
-        questUsbDevices: [QuestUsbDevice],
-        selectedQuestUsbSerial: String?,
-        selectedQuestUsbReversePorts: Set<Int>,
-        adbStatus: HomeAdbStatus,
-        isUsbSetupInProgress: Bool,
-        usbNetworkStatus: QuestUsbNetworkStatus,
-        isUsbNetworkSetupInProgress: Bool,
-        avpUsbDetected: Bool,
-        avpUsbLinkStatus: AVPUSBLinkStatus,
-        wifiStatus: MacWifiStatus,
-        runtimeActivity: HomeRuntimeActivity
-    ) -> SmartTransportResolution {
-        if runtimeActivity.state == .streaming {
-            switch runtimeActivity.transport {
-            case .usbNcm:
-                return SmartTransportResolution(
-                    preferredTransport: .usbNetwork,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: "Smart: streaming over USB Network (Wi-Fi failover active).",
-                        pillTitle: "USB Net"
-                    ),
-                    usbSetupTarget: nil
-                )
-            case .usbAdb:
-                return SmartTransportResolution(
-                    preferredTransport: .usbAdb,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: "Smart: streaming over USB ADB (Wi-Fi failover active).",
-                        pillTitle: "USB ADB"
-                    ),
-                    usbSetupTarget: nil
-                )
-            case .avpUsb:
-                return SmartTransportResolution(
-                    preferredTransport: .avpUsb,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: "Smart: streaming over AVP USB (Wi-Fi failover active).",
-                        pillTitle: "AVP USB"
-                    ),
-                    usbSetupTarget: nil
-                )
-            case .wifi, nil:
-                return SmartTransportResolution(
-                    preferredTransport: .wifi,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: "Smart: streaming over Wi-Fi (plug in USB anytime for wired priority).",
-                        pillTitle: "Wi-Fi"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-        }
-
-        let usableDevices = questUsbDevices.filter(\.isUsable)
-        let resolvedDetection = detectedUsbHeadset ?? HeadsetDetector.detect(
-            adbDevices: questUsbDevices,
-            selectedSerial: selectedQuestUsbSerial,
-            passiveUsbDevices: [],
-            avpUsbDetected: avpUsbDetected
-        )
-        let hasActiveNcmInterface = usbNetworkStatus.isReady || usbNetworkStatus.interfaceName != nil
-        let hasQuest3Usb = usableDevices.contains(where: \.isQuest3)
-            || (hasActiveNcmInterface && (resolvedDetection?.headset.supportsUsbNetwork ?? true))
-        let hasOtherUsbHeadset = !usableDevices.isEmpty && !hasQuest3Usb
-        let hasAvpUsb = avpUsbDetected || avpUsbLinkStatus.isReachable || resolvedDetection?.headset == .avp
-        let wifiReady = wifiStatus.isPoweredOn == true
-
-        if hasQuest3Usb {
-            if isUsbNetworkSetupInProgress {
-                return SmartTransportResolution(
-                    preferredTransport: .usbNetwork,
-                    readiness: HomeTransportReadiness(
-                        isReady: false,
-                        message: "Setting up the USB network. If macOS asks to allow the accessory, click Allow.",
-                        pillTitle: "Configuring"
-                    ),
-                    usbSetupTarget: .usbNetwork
-                )
-            }
-            if usbNetworkStatus.isReady {
-                let message = wifiReady
-                    ? "Smart (USB Net): \(usbNetworkStatus.message) Wi-Fi failover ready."
-                    : "Smart (USB Net): \(usbNetworkStatus.message)"
-                return SmartTransportResolution(
-                    preferredTransport: .usbNetwork,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: message,
-                        pillTitle: "USB Net Ready"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-            let message = wifiReady
-                ? "Smart: Quest 3 on USB — click Configure for USB Net (Wi-Fi failover ready)."
-                : "Smart: Quest 3 on USB — click Configure for USB Net or turn on Wi-Fi."
-            return SmartTransportResolution(
-                preferredTransport: .usbNetwork,
-                readiness: HomeTransportReadiness(
-                    isReady: wifiReady,
-                    message: message,
-                    canConfigureUsb: true,
-                    pillTitle: wifiReady ? "Wi-Fi Ready" : "Action needed"
-                ),
-                usbSetupTarget: .usbNetwork
-            )
-        }
-
-        if hasOtherUsbHeadset {
-            let headsetLabel = resolvedDetection?.headset.compactName ?? "USB headset"
-            if isUsbSetupInProgress {
-                return SmartTransportResolution(
-                    preferredTransport: .usbAdb,
-                    readiness: HomeTransportReadiness(
-                        isReady: false,
-                        message: "Configuring USB ADB reverse...",
-                        pillTitle: "Configuring"
-                    ),
-                    usbSetupTarget: .usbAdb
-                )
-            }
-
-            let activeSerial = selectedQuestUsbSerial.flatMap { serial in
-                usableDevices.contains(where: { $0.serial == serial }) ? serial : nil
-            } ?? (usableDevices.count == 1 ? usableDevices.first?.serial : nil)
-            let expectedPorts = Set(QuestUsbBridge.reversePorts)
-
-            if let activeSerial, expectedPorts.isSubset(of: selectedQuestUsbReversePorts) {
-                let message = wifiReady
-                    ? "Smart (USB ADB): \(headsetLabel) reverse ready for \(activeSerial) (Wi-Fi failover ready)."
-                    : "Smart (USB ADB): \(headsetLabel) reverse ready for \(activeSerial)."
-                return SmartTransportResolution(
-                    preferredTransport: .usbAdb,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: message,
-                        pillTitle: "USB ADB Ready"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-
-            if !adbStatus.isAvailable {
-                let message = wifiReady
-                    ? "Smart: \(headsetLabel) detected; install adb for USB reverse (Wi-Fi failover ready)."
-                    : adbStatus.message
-                return SmartTransportResolution(
-                    preferredTransport: .usbAdb,
-                    readiness: HomeTransportReadiness(
-                        isReady: wifiReady,
-                        message: message,
-                        pillTitle: wifiReady ? "Wi-Fi Ready" : "Action needed"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-
-            if activeSerial == nil {
-                let message = wifiReady
-                    ? "Smart: multiple USB headsets found; select one in Settings for USB ADB (Wi-Fi failover ready)."
-                    : "Multiple USB headsets found; select one in Settings or turn on Wi-Fi."
-                return SmartTransportResolution(
-                    preferredTransport: .usbAdb,
-                    readiness: HomeTransportReadiness(
-                        isReady: wifiReady,
-                        message: message,
-                        pillTitle: wifiReady ? "Wi-Fi Ready" : "Action needed"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-
-            let message = wifiReady
-                ? "Smart: \(headsetLabel) on USB — click Configure for USB ADB (Wi-Fi failover ready)."
-                : "Smart: \(headsetLabel) on USB — click Configure for USB ADB or turn on Wi-Fi."
-            return SmartTransportResolution(
-                preferredTransport: .usbAdb,
-                readiness: HomeTransportReadiness(
-                    isReady: wifiReady,
-                    message: message,
-                    canConfigureUsb: true,
-                    pillTitle: wifiReady ? "Wi-Fi Ready" : "Action needed"
-                ),
-                usbSetupTarget: .usbAdb
-            )
-        }
-
-        if hasAvpUsb {
-            if avpUsbLinkStatus.isReachable {
-                let message = wifiReady
-                    ? "Smart (AVP USB): \(avpUsbLinkStatus.message) Wi-Fi failover ready."
-                    : "Smart (AVP USB): \(avpUsbLinkStatus.message)"
-                return SmartTransportResolution(
-                    preferredTransport: .avpUsb,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: message,
-                        pillTitle: "AVP USB Ready"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-            let message = wifiReady
-                ? "Smart (AVP USB): Vision Pro USB Ethernet detected (Wi-Fi failover ready)."
-                : "Smart (AVP USB): Vision Pro USB Ethernet detected."
-            return SmartTransportResolution(
-                preferredTransport: .avpUsb,
-                readiness: HomeTransportReadiness(
-                    isReady: true,
-                    message: message,
-                    pillTitle: "AVP USB Ready"
-                ),
-                usbSetupTarget: nil
-            )
-        }
-
-        let wifiInterfaceSuffix = wifiStatus.interfaceName.map { " on \($0)" } ?? ""
-        if !questUsbDevices.isEmpty || resolvedDetection?.source == .usbDescriptor {
-            let detectedLabel = resolvedDetection?.headset.compactName ?? "headset"
-            if wifiReady {
-                return SmartTransportResolution(
-                    preferredTransport: .wifi,
-                    readiness: HomeTransportReadiness(
-                        isReady: true,
-                        message: "Smart (Wi-Fi Ready)\(wifiInterfaceSuffix). Authorize USB debugging on \(detectedLabel) for wired USB.",
-                        pillTitle: "Wi-Fi Ready"
-                    ),
-                    usbSetupTarget: nil
-                )
-            }
-            return SmartTransportResolution(
-                preferredTransport: .wifi,
-                readiness: HomeTransportReadiness(
-                    isReady: false,
-                    message: "Authorize USB debugging on \(detectedLabel), or turn on Wi-Fi.",
-                    pillTitle: "Action needed"
-                ),
-                usbSetupTarget: nil
-            )
-        }
-
-        if wifiReady {
-            return SmartTransportResolution(
-                preferredTransport: .wifi,
-                readiness: HomeTransportReadiness(
-                    isReady: true,
-                    message: "Smart (Wi-Fi Ready)\(wifiInterfaceSuffix). Plug in USB anytime for wired priority.",
-                    pillTitle: "Wi-Fi Ready"
-                ),
-                usbSetupTarget: nil
-            )
-        }
-
-        if wifiStatus.isPoweredOn == false {
-            return SmartTransportResolution(
-                preferredTransport: .wifi,
-                readiness: HomeTransportReadiness(
-                    isReady: false,
-                    message: "Smart: \(wifiStatus.message) Turn on Wi-Fi or connect a headset over USB.",
-                    pillTitle: "Action needed"
-                ),
-                usbSetupTarget: nil
-            )
-        }
-
-        return SmartTransportResolution(
-            preferredTransport: .wifi,
-            readiness: HomeTransportReadiness(
-                isReady: false,
-                message: "Smart: no USB headset detected. \(wifiStatus.message)",
-                pillTitle: "Action needed"
-            ),
-            usbSetupTarget: nil
-        )
-    }
+nonisolated enum HomeTransportReadinessTone: Equatable, Sendable {
+    case ready
+    case wifiFallback
+    case configuring
+    case actionNeeded
 }
 
 struct HomeTransportReadiness: Equatable, Sendable {
@@ -1450,6 +1164,8 @@ struct HomeTransportReadiness: Equatable, Sendable {
     var message: String
     var canConfigureUsb: Bool = false
     var pillTitle: String? = nil
+    var tone: HomeTransportReadinessTone = .actionNeeded
+    var secondaryCaption: String? = nil
 }
 
 struct HomeAdbStatus: Equatable, Sendable {
@@ -1538,8 +1254,11 @@ struct QuestUsbDevice: Identifiable, Equatable, Sendable {
     nonisolated var detectedHeadset: RenderDeviceSetting? {
         HeadsetDetector.detect(fromAdbDetails: details)
     }
-    nonisolated var isQuest3: Bool {
-        detectedHeadset == .quest3
+    nonisolated var prefersUsbNetwork: Bool {
+        detectedHeadset?.preferredUsbTransport == .usbNetwork
+    }
+    nonisolated var preferredUsbTransport: HomePrimaryTransport {
+        detectedHeadset?.preferredUsbTransport ?? .usbAdb
     }
     nonisolated var displayName: String {
         let modelPrefix = detectedHeadset.map { "\($0.compactName) — " } ?? ""

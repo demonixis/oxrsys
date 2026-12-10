@@ -28,7 +28,7 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     var sendPacingKeyframeMs = 0.0
     var encoderHelper: EncoderHelperSetting = .auto
     var encoderHelperPath = ""
-    var transport: StreamingTransportSetting = .auto
+    var transport: StreamingTransportSetting = .wifi
     var foveatedEncodingPreset: FoveationPresetSetting = .off
     var clientFoveationPreset: ClientFoveationPresetSetting = .auto
     var clientUpscaling = false
@@ -114,8 +114,10 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     # Optional path to oxrsys-encoder-helper (empty = next to runtime dylib).
     encoder_helper_path = ""
 
-    # Streaming transport: "auto", "wifi", "usb_adb", "usb_ncm".
-    transport = "auto"
+    # Streaming transport: "wifi", "usb_adb", or "usb_ncm".
+    # "wifi" uses Wi-Fi only; "usb_adb" enables USB ADB reverse with Wi-Fi fallback;
+    # "usb_ncm" enables USB Network (CDC-NCM) with USB ADB and Wi-Fi fallback.
+    transport = "wifi"
 
     # Server-side foveated video encoding preset: "off", "light", "medium_plus", "medium", or "high".
     foveated_encoding_preset = "off"

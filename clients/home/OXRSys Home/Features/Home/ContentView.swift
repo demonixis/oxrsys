@@ -31,8 +31,7 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
-            if model.mainTransportSelection == .avpUsb ||
-                (model.mainTransportSelection == .auto && model.effectiveTransport == .avpUsb) {
+            if model.mainTransportSelection == .avpUsb {
                 avpUsbHostAddressesSection
                     .padding(.horizontal, 20)
                     .padding(.bottom, 8)
@@ -76,12 +75,7 @@ struct ContentView: View {
             isErrorAlertPresented = model.errorMessage != nil
         }
         .onChange(of: model.mainTransportSelection) { _, selection in
-            if selection == .avpUsb || model.effectiveTransport == .avpUsb {
-                refreshNetworkAddresses()
-            }
-        }
-        .onChange(of: model.effectiveTransport) { _, transport in
-            if transport == .avpUsb {
+            if selection == .avpUsb {
                 refreshNetworkAddresses()
             }
         }
@@ -274,13 +268,16 @@ struct ContentView: View {
     }
 
     private func transportPillColor(readiness: HomeTransportReadiness) -> Color {
-        if readiness.isReady {
+        switch readiness.tone {
+        case .ready:
             return .green
-        }
-        if model.isUsbSetupInProgress || model.isUsbNetworkSetupInProgress {
+        case .wifiFallback:
+            return .blue
+        case .configuring:
             return .orange
+        case .actionNeeded:
+            return .red
         }
-        return .red
     }
 
     private func avpUsbLinkPillColor(_ phase: AVPUSBConnectionPhase) -> Color {
@@ -308,20 +305,20 @@ struct ContentView: View {
             }
         )) {
             ForEach(model.allowedMainTransports) { transport in
-                Text(transport.displayName(for: model.activeHeadset)).tag(transport)
+                Text(transport.displayName).tag(transport)
             }
         }
         .labelsHidden()
         .pickerStyle(.segmented)
         .fixedSize(horizontal: true, vertical: false)
-        .help("Smart prioritizes wired USB when a headset is connected and seamlessly falls back to Wi-Fi.")
+        .help("Select streaming transport. USB modes include built-in Wi-Fi fallback and automatic USB reconnection.")
     }
 
     private var transportHealthRow: some View {
         let readiness = model.mainTransportReadiness
         return HStack(spacing: 8) {
             if model.mainTransportSelection == .avpUsb {
-                avpUsbStatusPills
+                avpUsbStatusPills(readiness: readiness)
             } else {
                 StatusPill(
                     title: readiness.pillTitle ?? (readiness.isReady ? "Ready" : "Action needed"),
@@ -329,11 +326,19 @@ struct ContentView: View {
                 )
             }
 
-            Text(readiness.message)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(readiness.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let secondaryCaption = readiness.secondaryCaption {
+                    Text(secondaryCaption)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
 
             Spacer(minLength: 8)
 
@@ -363,14 +368,20 @@ struct ContentView: View {
         }
     }
 
-    /// Vision Pro streaming status, shown separately from USB link health.
-    private var avpUsbStatusPills: some View {
+    /// Vision Pro streaming status, shown separately from USB link health and calm Wi-Fi fallback.
+    private func avpUsbStatusPills(readiness: HomeTransportReadiness) -> some View {
         let status = model.avpUsbStatus
         return HStack(spacing: 8) {
             if let streamingTitle = status.streamingPillTitle {
                 StatusPill(title: streamingTitle, color: .green)
             }
-            StatusPill(title: status.linkPhase.pillTitle, color: avpUsbLinkPillColor(status.linkPhase))
+            if readiness.tone == .wifiFallback {
+                StatusPill(title: readiness.pillTitle ?? "Wi-Fi fallback", color: .blue)
+            } else if model.isAvpUsbInterfaceDetected && status.linkPhase == .linkUnreachable {
+                StatusPill(title: "USB detected", color: .green)
+            } else {
+                StatusPill(title: status.linkPhase.pillTitle, color: avpUsbLinkPillColor(status.linkPhase))
+            }
         }
     }
 
@@ -1030,7 +1041,9 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if model.serverConfig.abrMode == .full && model.isUsbAdbApplicableForDynamicResolution {
+                    if model.serverConfig.abrMode == .full
+                        && headset.supportsDynamicResolution
+                        && model.mainTransportSelection == .usbAdb {
                         if upperScale > 0.25 {
                             LabeledSlider(
                                 title: "Dynamic Resolution Floor",

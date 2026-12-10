@@ -484,7 +484,7 @@ final class HomeLauncherTests: XCTestCase {
 
         try expect(merged.contains("runtime_enabled = true"), "Expected default runtime serialization")
         try expect(merged.contains("bitrate_mbps = 50"), "Expected default bitrate serialization")
-        try expect(merged.contains("transport = \"auto\""), "Expected default transport serialization")
+        try expect(merged.contains("transport = \"wifi\""), "Expected default transport serialization")
         try expect(merged.contains("refresh_rate_hz = 72"), "Expected default refresh serialization")
         try expect(merged.contains("video_codec = \"h265\""), "Expected default codec serialization")
         try expect(!merged.contains("fov_degrees"), "Expected simulator FOV to stay out of Home config")
@@ -1112,7 +1112,32 @@ final class HomeLauncherTests: XCTestCase {
         try expect(absent?.streamingStats?.codecDisplayName == "H265 stream", "Expected graceful fallback when encoder_10bit_active is absent")
     }
 
-    func testSmartAutoTransportReadiness() throws {
+    func testThreeModeTransportDefaultsReadinessAndWifiFallback() throws {
+        // StreamingTransportSetting has ONLY the 3 real modes; default is .wifi; old "auto"/unknown -> .wifi.
+        try expect(
+            StreamingTransportSetting.allCases == [.wifi, .usbAdb, .usbNcm],
+            "Expected StreamingTransportSetting to expose exactly wifi, usb_adb, usb_ncm"
+        )
+        try expect(OXRSysServerConfig().transport == .wifi, "Expected default transport to be .wifi")
+        try expect(
+            OXRSysServerConfig.parse(from: "[streaming]\ntransport = \"auto\"\n").transport == .wifi,
+            "Expected legacy transport = auto to fall back cleanly to .wifi"
+        )
+        try expect(
+            OXRSysServerConfig.parse(from: "[streaming]\ntransport = \"unknown_mode\"\n").transport == .wifi,
+            "Expected unknown transport to fall back cleanly to .wifi"
+        )
+
+        // HomePrimaryTransport has NO .auto case and maps 1-to-1 with EffectiveTransportKind.
+        try expect(
+            HomePrimaryTransport.allCases == [.wifi, .usbAdb, .usbNetwork, .avpUsb],
+            "Expected HomePrimaryTransport to contain only wifi, usbAdb, usbNetwork, avpUsb"
+        )
+        try expect(HomePrimaryTransport.wifi.effectiveTransportKind == .wifi, "Expected 1-to-1 wifi mapping")
+        try expect(HomePrimaryTransport.usbAdb.effectiveTransportKind == .usbAdb, "Expected 1-to-1 usb_adb mapping")
+        try expect(HomePrimaryTransport.usbNetwork.effectiveTransportKind == .usbNcm, "Expected 1-to-1 usb_ncm mapping")
+        try expect(HomePrimaryTransport.avpUsb.effectiveTransportKind == .avpUsb, "Expected 1-to-1 avp_usb mapping")
+
         let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
         let wifiOff = MacWifiStatus(interfaceName: "en0", isPoweredOn: false, message: "WiFi is off on en0.")
         let usbNetDisconnected = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "No Quest is connected over USB.")
@@ -1121,149 +1146,10 @@ final class HomeLauncherTests: XCTestCase {
             isReady: true,
             message: "USB network ready on en16: Mac 192.168.42.1, headset 192.168.42.2."
         )
-        let avpDisconnected = AVPUSBLinkStatus.disconnected("", message: AVPUSBEthernetLink.emptyAddressMessage)
 
-        // First launch: Wi-Fi on, no USB cable, no adb -> green Ready on Wi-Fi, never red "Action needed".
-        let wifiFallback = SmartTransportPolicy.resolve(
-            questUsbDevices: [],
-            selectedQuestUsbSerial: nil,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .missing,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(wifiFallback.preferredTransport == .wifi, "Expected Wi-Fi fallback when no USB headset is connected")
-        try expect(wifiFallback.readiness.isReady, "Expected green Ready when Wi-Fi is on and no USB cable is plugged")
-        try expect(!wifiFallback.readiness.canConfigureUsb, "Expected no Configure button when no USB cable is plugged")
-
-        // No USB cable and Wi-Fi off -> not ready.
-        let offline = SmartTransportPolicy.resolve(
-            questUsbDevices: [],
-            selectedQuestUsbSerial: nil,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .missing,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOff,
-            runtimeActivity: .idle
-        )
-        try expect(!offline.readiness.isReady, "Expected not ready when both USB and Wi-Fi are unavailable")
-
-        // Quest 3 connected over USB -> prefers USB Network (usb_ncm).
-        let quest3Device = QuestUsbDevice(
-            serial: "2G0YC1ZF000001",
-            state: "device",
-            details: "usb:336592896X product:eureka model:Quest_3 device:eureka transport_id:4"
-        )
-        try expect(quest3Device.isQuest3, "Expected Quest 3 detection")
-
-        let quest3NeedsSetup = SmartTransportPolicy.resolve(
-            questUsbDevices: [quest3Device],
-            selectedQuestUsbSerial: quest3Device.serial,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .nativeUsb,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(quest3NeedsSetup.preferredTransport == .usbNetwork, "Expected Quest 3 USB to prefer USB Network (usb_ncm)")
-        try expect(quest3NeedsSetup.usbSetupTarget == .usbNetwork, "Expected Configure target to be USB Network")
-        try expect(quest3NeedsSetup.readiness.canConfigureUsb, "Expected Configure action for Quest 3 USB Net")
-        try expect(quest3NeedsSetup.readiness.isReady, "Expected Wi-Fi failover to keep Auto Ready while USB Net is unconfigured")
-
-        let quest3Ready = SmartTransportPolicy.resolve(
-            questUsbDevices: [quest3Device],
-            selectedQuestUsbSerial: quest3Device.serial,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .nativeUsb,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetReady,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(quest3Ready.preferredTransport == .usbNetwork, "Expected Quest 3 USB Net ready preference")
-        try expect(quest3Ready.readiness.isReady, "Expected Ready when Quest 3 USB Net is configured")
-        try expect(!quest3Ready.readiness.canConfigureUsb, "Expected no Configure button when Quest 3 USB Net is already ready")
-
-        // Quest 2 / Pico connected over USB -> prefers USB ADB (usb_adb).
-        let quest2Device = QuestUsbDevice(
-            serial: "1WMHH000000001",
-            state: "device",
-            details: "usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
-        )
-        try expect(!quest2Device.isQuest3, "Expected Quest 2 not to match Quest 3")
-
-        let quest2NeedsReverse = SmartTransportPolicy.resolve(
-            questUsbDevices: [quest2Device],
-            selectedQuestUsbSerial: quest2Device.serial,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .nativeServer,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(quest2NeedsReverse.preferredTransport == .usbAdb, "Expected non-Quest-3 USB headset to prefer USB ADB")
-        try expect(quest2NeedsReverse.usbSetupTarget == .usbAdb, "Expected Configure target to be USB ADB")
-        try expect(quest2NeedsReverse.readiness.canConfigureUsb, "Expected Configure action for Quest 2 USB ADB")
-        try expect(quest2NeedsReverse.readiness.isReady, "Expected Wi-Fi failover to keep Auto Ready while USB reverse is unconfigured")
-
-        let quest2Ready = SmartTransportPolicy.resolve(
-            questUsbDevices: [quest2Device],
-            selectedQuestUsbSerial: quest2Device.serial,
-            selectedQuestUsbReversePorts: Set(QuestUsbBridge.reversePorts),
-            adbStatus: .nativeServer,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(quest2Ready.preferredTransport == .usbAdb, "Expected Quest 2 USB ADB ready preference")
-        try expect(quest2Ready.readiness.isReady, "Expected Ready when Quest 2 USB reverse ports are active")
-        try expect(!quest2Ready.readiness.canConfigureUsb, "Expected no Configure button when USB reverse is already configured")
-
-        // Vision Pro USB Ethernet detected -> prefers AVP USB.
-        let avpDetected = SmartTransportPolicy.resolve(
-            questUsbDevices: [],
-            selectedQuestUsbSerial: nil,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .missing,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: true,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(avpDetected.preferredTransport == .avpUsb, "Expected Vision Pro USB Ethernet to prefer AVP USB")
-        try expect(avpDetected.readiness.isReady, "Expected Vision Pro USB Ethernet to be Ready")
-
-        // Verify HomeAppModel default .auto state uses Smart Auto instead of forcing .usbAdb red error.
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let suiteName = "oxrsys-home-smart-auto-\(UUID().uuidString)"
+        let suiteName = "oxrsys-home-three-mode-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -1275,18 +1161,91 @@ final class HomeLauncherTests: XCTestCase {
         model.wifiStatus = wifiOn
         model.adbStatus = .missing
         model.questUsbDevices = []
-        try expect(model.mainTransportSelection == .auto, "Expected default transport selection to be .auto, not forced .usbAdb")
-        try expect(model.mainTransportReadiness.isReady, "Expected default .auto launch with Wi-Fi on to be Ready")
+        model.usbNetworkStatus = usbNetDisconnected
 
-        // Verify Dynamic Resolution USB ADB applicability helper.
-        model.serverConfig.renderDevice = .quest3
+        // Unplugged default is Wi-Fi, green Ready when Wi-Fi is on.
+        try expect(model.mainTransportSelection == .wifi, "Expected default unplugged transport to be .wifi")
+        try expect(model.effectiveTransport == .wifi, "Expected effectiveTransport == .wifi")
+        try expect(model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .ready,
+                   "Expected green Ready in Wi-Fi when Wi-Fi is powered on")
+
+        model.wifiStatus = wifiOff
+        try expect(!model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .actionNeeded,
+                   "Expected Action needed in Wi-Fi when Wi-Fi is powered off")
+
+        // Cable disconnect while in .usbAdb shows calm Wi-Fi fallback (NOT red error) when Wi-Fi is up.
+        model.wifiStatus = wifiOn
+        model.serverConfig.transport = .usbAdb
+        try expect(model.mainTransportSelection == .usbAdb && model.effectiveTransport == .usbAdb,
+                   "Expected 1-to-1 USB ADB selection")
+        let usbAdbDisconnected = model.mainTransportReadiness
+        try expect(usbAdbDisconnected.isReady && usbAdbDisconnected.tone == .wifiFallback,
+                   "Expected calm Wi-Fi fallback when cable is disconnected in USB ADB")
+        try expect(usbAdbDisconnected.pillTitle == "Wi-Fi fallback", "Expected Wi-Fi fallback pill title")
+        try expect(usbAdbDisconnected.message.contains("falls back to Wi-Fi"),
+                   "Expected calm Wi-Fi fallback message for disconnected USB ADB")
+
+        // When Wi-Fi is ALSO off while disconnected in .usbAdb, show red Action needed.
+        model.wifiStatus = wifiOff
+        try expect(!model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .actionNeeded,
+                   "Expected Action needed in USB ADB when both USB and Wi-Fi are unavailable")
+
+        // Connected & ready in .usbAdb shows Ready + positive Wi-Fi fallback & auto-reconnect caption.
+        model.wifiStatus = wifiOn
+        let quest2 = QuestUsbDevice(serial: "Q2-READY", state: "device", details: "product:hollywood model:Quest_2 device:hollywood")
+        model.questUsbDevices = [quest2]
+        model.selectedQuestUsbSerial = quest2.serial
+        model.selectedQuestUsbReversePorts = Set(QuestUsbBridge.reversePorts)
+        model.adbStatus = .nativeServer
+        let usbAdbReady = model.mainTransportReadiness
+        try expect(usbAdbReady.isReady && usbAdbReady.tone == .ready, "Expected green Ready when USB ADB reverse is active")
+        try expect(usbAdbReady.secondaryCaption == "Wi-Fi fallback & auto-reconnect active",
+                   "Expected positive Wi-Fi fallback & auto-reconnect caption when USB ADB is ready")
+
+        // Cable disconnect while in .usbNetwork shows calm Wi-Fi fallback when Wi-Fi is up.
+        model.questUsbDevices = []
+        model.selectedQuestUsbSerial = nil
+        model.selectedQuestUsbReversePorts = []
+        model.serverConfig.transport = .usbNcm
+        model.usbNetworkStatus = usbNetDisconnected
+        try expect(model.mainTransportSelection == .usbNetwork && model.effectiveTransport == .usbNcm,
+                   "Expected 1-to-1 USB Net selection")
+        let usbNetFallback = model.mainTransportReadiness
+        try expect(usbNetFallback.isReady && usbNetFallback.tone == .wifiFallback,
+                   "Expected calm Wi-Fi fallback when cable is disconnected in USB Net")
+        try expect(usbNetFallback.pillTitle == "Wi-Fi fallback", "Expected Wi-Fi fallback pill in USB Net")
+
+        // Connected & ready in .usbNetwork shows Ready + positive caption.
+        model.usbNetworkStatus = usbNetReady
+        let usbNetReadyReadiness = model.mainTransportReadiness
+        try expect(usbNetReadyReadiness.isReady && usbNetReadyReadiness.tone == .ready,
+                   "Expected green Ready when USB Net is active")
+        try expect(usbNetReadyReadiness.secondaryCaption == "Wi-Fi fallback & auto-reconnect active",
+                   "Expected positive Wi-Fi fallback & auto-reconnect caption when USB Net is ready")
+
+        // Cable disconnect while in .avpUsb shows calm Wi-Fi fallback when Wi-Fi is up, red when Wi-Fi is off.
+        model.selectHeadset(.avp)
+        model.avpUsbLink.setSelected(true)
+        model.isAvpUsbInterfaceDetected = false
+        try expect(model.mainTransportSelection == .avpUsb && model.effectiveTransport == .avpUsb,
+                   "Expected 1-to-1 AVP USB selection")
+        let avpFallback = model.mainTransportReadiness
+        try expect(avpFallback.isReady && avpFallback.tone == .wifiFallback && avpFallback.pillTitle == "Wi-Fi fallback",
+                   "Expected calm Wi-Fi fallback in AVP USB when cable is disconnected and Wi-Fi is on")
+        model.wifiStatus = wifiOff
+        try expect(!model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .actionNeeded,
+                   "Expected Action needed in AVP USB when both cable and Wi-Fi are down")
+
+        // Dynamic Resolution Floor is available ONLY when activeHeadset.supportsDynamicResolution && mainTransportSelection == .usbAdb.
+        model.wifiStatus = wifiOn
+        model.selectHeadset(.quest3)
         model.serverConfig.transport = .wifi
         try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable on Wi-Fi")
         model.serverConfig.transport = .usbNcm
-        try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable on USB Network")
+        try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable on USB Net")
         model.serverConfig.transport = .usbAdb
         try expect(model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor available on USB ADB")
-        model.serverConfig.renderDevice = .avp
+        model.selectHeadset(.avp)
         try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable for Vision Pro")
     }
 
@@ -1363,9 +1322,14 @@ final class HomeLauncherTests: XCTestCase {
             isReady: true,
             message: "USB network ready on en16."
         )
+        let failedStatus = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "CDC-NCM unavailable."
+        )
 
-        // 1) Switching USB Net -> Auto while setup is in flight must immediately invalidate
-        // the in-flight request and reject its completion without overwriting config to usb_ncm.
+        // 1) Switching USB Net -> Wi-Fi while setup is in flight must immediately invalidate
+        // the in-flight request and reject its completion without mutating usbNetworkStatus or config.
         let enteredSwitch = DispatchSemaphore(value: 0)
         let releaseSwitch = DispatchSemaphore(value: 0)
         let completedSwitch = DispatchSemaphore(value: 0)
@@ -1382,23 +1346,23 @@ final class HomeLauncherTests: XCTestCase {
         try expect(model.mainTransportSelection == .usbNetwork, "Expected USB Network selection while setting up")
         try await waitForSemaphore(enteredSwitch, message: "Expected USB Network setup task to enter")
 
-        model.setMainTransportSelection(.auto)
-        try expect(!model.isUsbNetworkSetupInProgress, "Expected switching to Auto to invalidate in-flight USB Network setup")
-        try expect(model.mainTransportSelection == .auto, "Expected Auto transport selection")
-        try expect(model.serverConfig.transport == .auto, "Expected Auto transport in config")
+        model.setMainTransportSelection(.wifi)
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected switching to Wi-Fi to invalidate in-flight USB Network setup")
+        try expect(model.mainTransportSelection == .wifi, "Expected Wi-Fi transport selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected Wi-Fi transport in config")
 
         releaseSwitch.signal()
         try await waitForSemaphore(completedSwitch, message: "Expected stale USB Network setup task to exit")
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.mainTransportSelection == .auto, "Expected stale USB Network result not to change selection")
-        try expect(model.serverConfig.transport == .auto, "Expected stale USB Network result not to overwrite serverConfig.transport")
-        let diskAfterAuto = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterAuto.transport == .auto, "Expected stale USB Network result not to persist usb_ncm on disk")
+        try expect(model.mainTransportSelection == .wifi, "Expected stale USB Network result not to change selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected stale USB Network result not to overwrite serverConfig.transport")
+        try expect(!model.usbNetworkStatus.isReady, "Expected stale USB Network result not to mutate usbNetworkStatus")
+        let diskAfterWifi = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterWifi.transport == .wifi, "Expected stale USB Network result not to persist usb_ncm on disk")
 
-        // 2) Starting Configure in Auto and then switching to USB Net while in flight must not
-        // drop the new USB Net setup, must ignore the stale Auto result, and must persist usb_ncm
-        // when the new USB Net setup completes.
+        // 2) Starting Configure in USB Net and then re-triggering USB Net while #1 is in flight must
+        // invalidate #1 (so even a stale #1 failure does NOT trigger USB ADB fallback!) and apply #2.
         let quest3Device = QuestUsbDevice(
             serial: "2G0YC1ZF000001",
             state: "device",
@@ -1408,6 +1372,7 @@ final class HomeLauncherTests: XCTestCase {
         model.selectedQuestUsbSerial = quest3Device.serial
         model.adbStatus = .nativeUsb
         model.usbNetworkStatus = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not configured")
+        model.serverConfig.transport = .usbNcm
 
         final class TwoCallGate: @unchecked Sendable {
             private let lock = NSLock()
@@ -1418,7 +1383,10 @@ final class HomeLauncherTests: XCTestCase {
             let enteredSecond = DispatchSemaphore(value: 0)
             let releaseSecond = DispatchSemaphore(value: 0)
 
-            nonisolated func run(status: QuestUsbNetworkStatus) -> (QuestUsbNetworkStatus, Bool) {
+            nonisolated func run(
+                firstResult: (QuestUsbNetworkStatus, Bool),
+                secondResult: (QuestUsbNetworkStatus, Bool)
+            ) -> (QuestUsbNetworkStatus, Bool) {
                 lock.lock()
                 callCount += 1
                 let index = callCount
@@ -1427,11 +1395,11 @@ final class HomeLauncherTests: XCTestCase {
                     enteredFirst.signal()
                     _ = releaseFirst.wait(timeout: .now() + 5)
                     completedFirst.signal()
-                    return (status, true)
+                    return firstResult
                 }
                 enteredSecond.signal()
                 _ = releaseSecond.wait(timeout: .now() + 5)
-                return (status, true)
+                return secondResult
             }
 
             nonisolated func releaseAll() {
@@ -1443,35 +1411,37 @@ final class HomeLauncherTests: XCTestCase {
         let twoCallGate = TwoCallGate()
         defer { twoCallGate.releaseAll() }
         model.usbNetworkSetupOperation = { _, _ in
-            twoCallGate.run(status: readyStatus)
+            twoCallGate.run(firstResult: (failedStatus, false), secondResult: (readyStatus, true))
         }
 
         model.configurePreferredUsbTransport()
-        try expect(model.isUsbNetworkSetupInProgress, "Expected Auto Configure to start USB Network setup")
-        try await waitForSemaphore(twoCallGate.enteredFirst, message: "Expected Auto USB Network setup to start")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected Configure to start USB Network setup #1")
+        try await waitForSemaphore(twoCallGate.enteredFirst, message: "Expected USB Network setup #1 to start")
 
         model.setMainTransportSelection(.usbNetwork)
         try expect(model.mainTransportSelection == .usbNetwork, "Expected explicit USB Network selection")
-        try expect(model.isUsbNetworkSetupInProgress, "Expected new USB Network setup to run")
-        try await waitForSemaphore(twoCallGate.enteredSecond, message: "Expected explicit USB Network setup not to be dropped while Auto setup was in flight")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected USB Network setup #2 to run")
+        try await waitForSemaphore(twoCallGate.enteredSecond, message: "Expected explicit USB Network setup #2 not to be dropped while #1 was in flight")
 
         twoCallGate.releaseFirst.signal()
-        try await waitForSemaphore(twoCallGate.completedFirst, message: "Expected stale Auto USB Network task to exit")
+        try await waitForSemaphore(twoCallGate.completedFirst, message: "Expected stale USB Network setup #1 to exit")
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.isUsbNetworkSetupInProgress, "Expected stale Auto completion not to clear active USB Network setup")
-        try expect(model.serverConfig.transport == .auto, "Expected stale Auto completion not to persist usb_ncm prematurely")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected stale #1 failure not to clear active USB Network setup #2")
+        try expect(model.serverConfig.transport == .usbNcm && model.mainTransportSelection == .usbNetwork,
+                   "Expected stale #1 failure not to trigger USB ADB fallback while #2 is in flight")
 
         twoCallGate.releaseSecond.signal()
-        try await waitUntil("Expected explicit USB Network setup to finish and persist usb_ncm") {
-            !model.isUsbNetworkSetupInProgress && model.serverConfig.transport == .usbNcm
+        try await waitUntil("Expected explicit USB Network setup #2 to finish") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
         }
-        try expect(model.mainTransportSelection == .usbNetwork, "Expected USB Network selection after completion")
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected USB Network selection after #2 completion")
         let diskAfterUsbNet = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterUsbNet.transport == .usbNcm, "Expected explicit USB Network setup to persist usb_ncm on disk")
+        try expect(diskAfterUsbNet.transport == .usbNcm, "Expected USB Network setup to persist usb_ncm on disk")
 
         // 3) Resetting defaults while USB Network setup is in flight must invalidate the setup
-        // and keep the default Auto transport on disk.
+        // and keep the default Wi-Fi transport on disk (even when the stale setup fails).
         let enteredReset = DispatchSemaphore(value: 0)
         let releaseReset = DispatchSemaphore(value: 0)
         let completedReset = DispatchSemaphore(value: 0)
@@ -1480,7 +1450,7 @@ final class HomeLauncherTests: XCTestCase {
             enteredReset.signal()
             _ = releaseReset.wait(timeout: .now() + 5)
             defer { completedReset.signal() }
-            return (readyStatus, true)
+            return (failedStatus, false)
         }
 
         model.setMainTransportSelection(.usbNetwork)
@@ -1488,16 +1458,17 @@ final class HomeLauncherTests: XCTestCase {
 
         model.resetStreamingConfigToDefaults()
         try expect(!model.isUsbNetworkSetupInProgress, "Expected reset to defaults to invalidate in-flight USB Network setup")
-        try expect(model.mainTransportSelection == .auto, "Expected reset to defaults to restore Auto selection")
-        try expect(model.serverConfig.transport == .auto, "Expected reset to defaults to restore Auto transport")
+        try expect(model.mainTransportSelection == .wifi, "Expected reset to defaults to restore Wi-Fi selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected reset to defaults to restore Wi-Fi transport")
 
         releaseReset.signal()
         try await waitForSemaphore(completedReset, message: "Expected stale reset USB Network task to exit")
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.serverConfig.transport == .auto, "Expected stale USB Network setup not to override reset defaults")
+        try expect(model.serverConfig.transport == .wifi && model.mainTransportSelection == .wifi,
+                   "Expected stale USB Network failure not to override reset defaults or trigger ADB fallback")
         let diskAfterReset = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterReset.transport == .auto, "Expected reset defaults to remain Auto on disk")
+        try expect(diskAfterReset.transport == .wifi, "Expected reset defaults to remain Wi-Fi on disk")
     }
 
     func testUsbAdbSetupRejectsStaleResultsOnTransportChangeAndReset() async throws {
@@ -1562,8 +1533,8 @@ final class HomeLauncherTests: XCTestCase {
         try Data().write(to: gate1)
         defer { try? FileManager.default.removeItem(at: gate1) }
 
-        // 1) Switching USB ADB -> Auto while setup is in flight must invalidate the request
-        // and prevent the stale setup from overwriting serverConfig.transport to usb_adb.
+        // 1) Switching USB ADB -> Wi-Fi while setup is in flight must invalidate the request
+        // and keep serverConfig.transport = .wifi on memory and disk.
         model.setMainTransportSelection(.usbAdb)
         try expect(model.isUsbSetupInProgress, "Expected USB ADB setup to start")
         try expect(model.mainTransportSelection == .usbAdb, "Expected USB ADB selection while setting up")
@@ -1571,10 +1542,10 @@ final class HomeLauncherTests: XCTestCase {
             FileManager.default.fileExists(atPath: entered1.path)
         }
 
-        model.setMainTransportSelection(.auto)
-        try expect(!model.isUsbSetupInProgress, "Expected switching to Auto to invalidate in-flight USB ADB setup")
-        try expect(model.mainTransportSelection == .auto, "Expected Auto selection")
-        try expect(model.serverConfig.transport == .auto, "Expected Auto transport in config")
+        model.setMainTransportSelection(.wifi)
+        try expect(!model.isUsbSetupInProgress, "Expected switching to Wi-Fi to invalidate in-flight USB ADB setup")
+        try expect(model.mainTransportSelection == .wifi, "Expected Wi-Fi selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected Wi-Fi transport in config")
 
         try? FileManager.default.removeItem(at: gate1)
         try await waitUntil("Expected stale USB ADB setup #1 to finish") {
@@ -1582,66 +1553,71 @@ final class HomeLauncherTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.mainTransportSelection == .auto, "Expected stale USB ADB result not to change selection")
-        try expect(model.serverConfig.transport == .auto, "Expected stale USB ADB result not to overwrite serverConfig.transport")
-        let diskAfterAuto = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterAuto.transport == .auto, "Expected stale USB ADB result not to persist usb_adb on disk")
+        try expect(model.mainTransportSelection == .wifi, "Expected stale USB ADB result not to change selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected stale USB ADB result not to overwrite serverConfig.transport")
+        let diskAfterWifi = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterWifi.transport == .wifi, "Expected stale USB ADB result not to persist usb_adb on disk")
 
-        // Wait for the background refresh kicked off by switching to Auto so the counter is quiet.
-        try await waitUntil("Expected Auto transport refresh to settle") {
+        // Wait for the background refresh kicked off by switching to Wi-Fi so the counter is quiet.
+        try await waitUntil("Expected Wi-Fi transport refresh to settle") {
             model.questUsbDevices.count == 1
         }
+        // Refresh adopted the already-attached Quest 2 as a manual Wi-Fi override so Wi-Fi stays active.
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected immediate Wi-Fi refresh not to override user's manual Wi-Fi selection")
         let baselineCount = Int((try String(contentsOf: counterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
 
-        // 2) Starting Configure in Auto and switching to USB ADB while in flight must launch the
-        // new USB ADB setup, ignore the stale Auto result, and persist usb_adb from the new setup.
-        let autoIndex = baselineCount + 1
-        let usbAdbIndex = baselineCount + 2
-        let gateAuto = URL(fileURLWithPath: "\(gatePrefix)\(autoIndex)")
-        let enteredAuto = URL(fileURLWithPath: "\(enteredPrefix)\(autoIndex)")
-        let finishedAuto = URL(fileURLWithPath: "\(finishedPrefix)\(autoIndex)")
-        let gateUsbAdb = URL(fileURLWithPath: "\(gatePrefix)\(usbAdbIndex)")
-        let enteredUsbAdb = URL(fileURLWithPath: "\(enteredPrefix)\(usbAdbIndex)")
-        try Data().write(to: gateAuto)
-        try Data().write(to: gateUsbAdb)
+        // 2) Starting Configure in USB ADB and re-selecting USB ADB while #1 is in flight must launch #2,
+        // ignore stale #1, and populate reverse ports from #2.
+        let firstIndex = baselineCount + 1
+        let secondIndex = baselineCount + 2
+        let gateFirst = URL(fileURLWithPath: "\(gatePrefix)\(firstIndex)")
+        let enteredFirst = URL(fileURLWithPath: "\(enteredPrefix)\(firstIndex)")
+        let finishedFirst = URL(fileURLWithPath: "\(finishedPrefix)\(firstIndex)")
+        let gateSecond = URL(fileURLWithPath: "\(gatePrefix)\(secondIndex)")
+        let enteredSecond = URL(fileURLWithPath: "\(enteredPrefix)\(secondIndex)")
+        try Data().write(to: gateFirst)
+        try Data().write(to: gateSecond)
         defer {
-            try? FileManager.default.removeItem(at: gateAuto)
-            try? FileManager.default.removeItem(at: gateUsbAdb)
+            try? FileManager.default.removeItem(at: gateFirst)
+            try? FileManager.default.removeItem(at: gateSecond)
         }
 
+        model.serverConfig.transport = .usbAdb
         model.selectedQuestUsbReversePorts = []
         model.configurePreferredUsbTransport()
-        try expect(model.isUsbSetupInProgress, "Expected Auto Configure to start USB ADB setup")
-        try await waitUntil("Expected Auto USB ADB setup to enter") {
-            FileManager.default.fileExists(atPath: enteredAuto.path)
+        try expect(model.isUsbSetupInProgress, "Expected Configure to start USB ADB setup #1")
+        try await waitUntil("Expected USB ADB setup #1 to enter") {
+            FileManager.default.fileExists(atPath: enteredFirst.path)
         }
 
         model.setMainTransportSelection(.usbAdb)
         try expect(model.mainTransportSelection == .usbAdb, "Expected explicit USB ADB selection")
-        try expect(model.isUsbSetupInProgress, "Expected new USB ADB setup to be in progress")
-        try await waitUntil("Expected explicit USB ADB setup not to be dropped while Auto setup was in flight") {
-            FileManager.default.fileExists(atPath: enteredUsbAdb.path)
+        try expect(model.isUsbSetupInProgress, "Expected USB ADB setup #2 to be in progress")
+        try await waitUntil("Expected explicit USB ADB setup #2 not to be dropped while #1 was in flight") {
+            FileManager.default.fileExists(atPath: enteredSecond.path)
         }
 
-        try? FileManager.default.removeItem(at: gateAuto)
-        try await waitUntil("Expected stale Auto USB ADB setup to exit") {
-            FileManager.default.fileExists(atPath: finishedAuto.path)
+        try? FileManager.default.removeItem(at: gateFirst)
+        try await waitUntil("Expected stale USB ADB setup #1 to exit") {
+            FileManager.default.fileExists(atPath: finishedFirst.path)
         }
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.isUsbSetupInProgress, "Expected stale Auto completion not to clear active USB ADB setup")
-        try expect(model.serverConfig.transport == .auto, "Expected stale Auto completion not to persist usb_adb prematurely")
+        try expect(model.isUsbSetupInProgress, "Expected stale #1 completion not to clear active USB ADB setup #2")
+        try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale #1 completion not to populate reverse ports prematurely")
 
-        try? FileManager.default.removeItem(at: gateUsbAdb)
-        try await waitUntil("Expected explicit USB ADB setup to finish and persist usb_adb") {
-            !model.isUsbSetupInProgress && model.serverConfig.transport == .usbAdb
+        try? FileManager.default.removeItem(at: gateSecond)
+        try await waitUntil("Expected explicit USB ADB setup #2 to finish") {
+            !model.isUsbSetupInProgress && !model.selectedQuestUsbReversePorts.isEmpty
         }
-        try expect(model.mainTransportSelection == .usbAdb, "Expected USB ADB selection after completion")
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected USB ADB selection after completion")
         let diskAfterUsbAdb = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
         try expect(diskAfterUsbAdb.transport == .usbAdb, "Expected explicit USB ADB setup to persist usb_adb on disk")
 
         // 3) Resetting to defaults while USB ADB setup is in flight must invalidate the setup
-        // and keep Auto on disk.
+        // and keep Wi-Fi on disk.
         let resetIndex = (Int((try String(contentsOf: counterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) + 1
         let gateReset = URL(fileURLWithPath: "\(gatePrefix)\(resetIndex)")
         let enteredReset = URL(fileURLWithPath: "\(enteredPrefix)\(resetIndex)")
@@ -1656,8 +1632,8 @@ final class HomeLauncherTests: XCTestCase {
 
         model.resetStreamingConfigToDefaults()
         try expect(!model.isUsbSetupInProgress, "Expected reset to defaults to invalidate in-flight USB ADB setup")
-        try expect(model.mainTransportSelection == .auto, "Expected reset to defaults to restore Auto selection")
-        try expect(model.serverConfig.transport == .auto, "Expected reset to defaults to restore Auto transport")
+        try expect(model.mainTransportSelection == .wifi, "Expected reset to defaults to restore Wi-Fi selection")
+        try expect(model.serverConfig.transport == .wifi, "Expected reset to defaults to restore Wi-Fi transport")
 
         try? FileManager.default.removeItem(at: gateReset)
         try await waitUntil("Expected stale reset USB ADB setup to finish") {
@@ -1665,9 +1641,9 @@ final class HomeLauncherTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(100))
 
-        try expect(model.serverConfig.transport == .auto, "Expected stale USB ADB setup not to override reset defaults")
+        try expect(model.serverConfig.transport == .wifi, "Expected stale USB ADB setup not to override reset defaults")
         let diskAfterReset = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterReset.transport == .auto, "Expected reset defaults to remain Auto on disk")
+        try expect(diskAfterReset.transport == .wifi, "Expected reset defaults to remain Wi-Fi on disk")
     }
 
     func testRenderDevicePresetsAndCustomDimensionsRoundTrip() throws {
@@ -1778,11 +1754,19 @@ final class HomeLauncherTests: XCTestCase {
             "Expected Pico 4 model A8150 to detect as pico4"
         )
 
-        // QuestUsbDevice.isQuest3 must be true for Quest 3 (eureka) and FALSE for Quest 3S (panther).
+        // Both Quest 3 (eureka) and Quest 3S (panther) prefer USB Network; Quest 1/2/Pro/Pico 4 prefer USB ADB.
         let quest3Device = QuestUsbDevice(serial: "Q3", state: "device", details: "product:eureka model:Quest_3 device:eureka")
         let quest3sDevice = QuestUsbDevice(serial: "Q3S", state: "device", details: "product:panther model:Quest_3S device:panther")
-        try expect(quest3Device.detectedHeadset == .quest3 && quest3Device.isQuest3, "Expected Quest 3 isQuest3 == true")
-        try expect(quest3sDevice.detectedHeadset == .quest3s && !quest3sDevice.isQuest3, "Expected Quest 3S isQuest3 == false")
+        let quest2Device = QuestUsbDevice(serial: "Q2", state: "device", details: "product:hollywood model:Quest_2 device:hollywood")
+        let pico4Device = QuestUsbDevice(serial: "P4", state: "device", details: "product:PICO_4 model:A8110 device:phoenix")
+        try expect(quest3Device.detectedHeadset == .quest3 && quest3Device.prefersUsbNetwork && quest3Device.preferredUsbTransport == .usbNetwork,
+                   "Expected Quest 3 to prefer USB Network")
+        try expect(quest3sDevice.detectedHeadset == .quest3s && quest3sDevice.prefersUsbNetwork && quest3sDevice.preferredUsbTransport == .usbNetwork,
+                   "Expected Quest 3S to prefer USB Network")
+        try expect(quest2Device.detectedHeadset == .quest2 && !quest2Device.prefersUsbNetwork && quest2Device.preferredUsbTransport == .usbAdb,
+                   "Expected Quest 2 to prefer USB ADB")
+        try expect(pico4Device.detectedHeadset == .pico4 && !pico4Device.prefersUsbNetwork && pico4Device.preferredUsbTransport == .usbAdb,
+                   "Expected Pico 4 to prefer USB ADB")
 
         // Passive IOKit USB descriptors (pre-ADB authorization).
         try expect(
@@ -1858,7 +1842,7 @@ final class HomeLauncherTests: XCTestCase {
         )
         model.wifiStatus = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
 
-        // Start on Quest 2 -> plug in Quest 3S -> auto-selects Quest 3S and applies Quest 3S USB ADB preset.
+        // Start on Quest 2 -> plug in Quest 3S -> auto-selects Quest 3S + USB Net and applies Quest 3S USB Net preset.
         model.selectHeadset(.quest2)
         try expect(model.activeHeadset == .quest2, "Expected initial Quest 2 selection")
 
@@ -1866,32 +1850,35 @@ final class HomeLauncherTests: XCTestCase {
         model.applyDetectedUsbState(
             adbDevices: [quest3s],
             adbStatus: .nativeServer,
-            autoConfigureSmartUsb: false
+            autoConfigureUsb: false
         )
         try expect(model.activeHeadset == .quest3s, "Expected Quest 3S USB plug-in to auto-select .quest3s")
         try expect(model.detectedUsbHeadset?.headset == .quest3s, "Expected detectedUsbHeadset == .quest3s")
-        try expect(model.effectiveTransport == .usbAdb, "Expected Quest 3S Smart transport to resolve to USB ADB")
+        try expect(model.mainTransportSelection == .usbNetwork && model.effectiveTransport == .usbNcm,
+                   "Expected Quest 3S attach to auto-select USB Net (usb_ncm)")
         try expect(model.serverConfig.renderDevice == .quest3s, "Expected renderDevice materialized to quest3s")
-        try expect(model.serverConfig.bitrateMbps == 120, "Expected Quest 3S USB ADB bitrate preset (120 Mbps)")
-        try expect(model.serverConfig.transport == .auto, "Expected Smart transport to keep transport = auto in TOML")
+        try expect(model.serverConfig.bitrateMbps == 150, "Expected Quest 3S USB Net bitrate preset (150 Mbps)")
+        try expect(model.serverConfig.transport == .usbNcm, "Expected transport = usb_ncm in TOML")
 
         let diskQuest3s = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskQuest3s.renderDevice == .quest3s && diskQuest3s.transport == .auto && diskQuest3s.bitrateMbps == 120,
-                   "Expected Quest 3S profile materialized on disk with transport = auto")
+        try expect(diskQuest3s.renderDevice == .quest3s && diskQuest3s.transport == .usbNcm && diskQuest3s.bitrateMbps == 150,
+                   "Expected Quest 3S USB Net profile materialized on disk")
 
-        // Unplug -> reverts to Wi-Fi preset while keeping transport = auto for Wi-Fi failover + USB auto-reconnect.
-        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
+        // Unplug -> preserves usb_ncm for Wi-Fi failover + auto-reconnect and shows calm Wi-Fi fallback (NOT red error).
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
         try expect(model.activeHeadset == .quest3s, "Expected unplugging cable to keep active headset")
         try expect(model.detectedUsbHeadset == nil, "Expected detectedUsbHeadset cleared on unplug")
-        try expect(model.effectiveTransport == .wifi, "Expected unplugged Smart mode to fall back to Wi-Fi")
-        try expect(model.mainTransportReadiness.isReady, "Expected Wi-Fi Ready on unplug")
-        try expect(model.serverConfig.bitrateMbps == 65, "Expected Quest 3S Wi-Fi bitrate preset (65 Mbps)")
-        try expect(model.serverConfig.transport == .auto, "Expected transport = auto preserved on unplug")
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected unplug to preserve usb_ncm for Wi-Fi failover and automatic USB reconnection")
+        try expect(model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .wifiFallback,
+                   "Expected calm Wi-Fi fallback on unplug")
+        try expect(model.mainTransportReadiness.pillTitle == "Wi-Fi fallback", "Expected Wi-Fi fallback badge on unplug")
 
-        // Plug in Apple Vision Pro USB Ethernet -> auto-selects .avp and applies AVP USB preset.
-        model.applyDetectedUsbState(adbDevices: [], avpUsbDetected: true, autoConfigureSmartUsb: false)
+        // Plug in Apple Vision Pro USB Ethernet -> auto-selects .avp and .avpUsb preset.
+        model.applyDetectedUsbState(adbDevices: [], avpUsbDetected: true, autoConfigureUsb: false)
         try expect(model.activeHeadset == .avp, "Expected Vision Pro USB Ethernet to auto-select .avp")
-        try expect(model.effectiveTransport == .avpUsb, "Expected Vision Pro USB to resolve to .avpUsb")
+        try expect(model.mainTransportSelection == .avpUsb && model.effectiveTransport == .avpUsb,
+                   "Expected Vision Pro USB to auto-select .avpUsb")
         try expect(model.serverConfig.bitrateMbps == 150 && model.serverConfig.encoder10Bit && abs(model.serverConfig.clientSharpening - 0.30) < 0.001,
                    "Expected Vision Pro AVP USB preset applied")
 
@@ -1899,13 +1886,15 @@ final class HomeLauncherTests: XCTestCase {
         model.selectHeadset(.custom)
         model.updateCustomRenderDimensions(width: 2048, height: 2048)
         let quest3 = QuestUsbDevice(serial: "EUREKA1", state: "device", details: "product:eureka model:Quest_3 device:eureka")
-        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureUsb: false)
         try expect(model.activeHeadset == .custom, "Expected Custom headset NEVER to be overwritten by USB auto-detection")
         try expect(model.serverConfig.renderDevice == .custom, "Expected renderDevice to stay .custom")
         try expect(model.serverConfig.customRenderWidth == 2048 && model.serverConfig.customRenderHeight == 2048,
                    "Expected custom dimensions preserved")
         try expect(model.detectedUsbHeadset?.headset == .quest3,
                    "Expected detected USB headset still displayed in status while Custom stays active")
+        try expect(model.mainTransportSelection == .usbNetwork,
+                   "Expected Quest 3 attach under Custom to select preferred USB Net transport")
 
         // Live streaming mismatch warning: active when streaming headset != activeHeadset (and activeHeadset != .custom).
         model.runtimeActivity = HomeRuntimeActivity(
@@ -1923,98 +1912,16 @@ final class HomeLauncherTests: XCTestCase {
         try expect(model.streamingHeadsetMismatch == nil, "Expected mismatch warning cleared after switching to Meta Quest 3")
     }
 
-    func testSmartTransportRoutingAllHeadsetsAndManualOverrideReset() async throws {
+    func testAutomaticUsbRoutingManualOverrideAndAutoReconnect() async throws {
         let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
         let usbNetDisconnected = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not set up.")
-        let avpDisconnected = AVPUSBLinkStatus.disconnected("", message: AVPUSBEthernetLink.emptyAddressMessage)
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
 
-        // Quest 3 -> usb_ncm
-        let quest3 = QuestUsbDevice(serial: "Q3", state: "device", details: "product:eureka model:Quest_3 device:eureka")
-        let quest3Res = SmartTransportPolicy.resolve(
-            questUsbDevices: [quest3],
-            selectedQuestUsbSerial: quest3.serial,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .nativeUsb,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(quest3Res.preferredTransport == .usbNetwork && quest3Res.usbSetupTarget == .usbNetwork,
-                   "Expected Quest 3 USB to route to usb_ncm")
-
-        // Quest 1, 2, 3S, Pro, Pico 4 -> usb_adb
-        let adbHeadsets: [(String, String)] = [
-            ("Quest 1", "product:monterey model:Quest device:monterey"),
-            ("Quest 2", "product:hollywood model:Quest_2 device:hollywood"),
-            ("Quest 3S", "product:panther model:Quest_3S device:panther"),
-            ("Quest Pro", "product:seacliff model:Quest_Pro device:seacliff"),
-            ("Pico 4", "product:PICO_4 model:A8110 device:phoenix"),
-        ]
-        for (label, details) in adbHeadsets {
-            let device = QuestUsbDevice(serial: "SER-\(label)", state: "device", details: details)
-            let res = SmartTransportPolicy.resolve(
-                questUsbDevices: [device],
-                selectedQuestUsbSerial: device.serial,
-                selectedQuestUsbReversePorts: [],
-                adbStatus: .nativeServer,
-                isUsbSetupInProgress: false,
-                usbNetworkStatus: usbNetDisconnected,
-                isUsbNetworkSetupInProgress: false,
-                avpUsbDetected: false,
-                avpUsbLinkStatus: avpDisconnected,
-                wifiStatus: wifiOn,
-                runtimeActivity: .idle
-            )
-            try expect(res.preferredTransport == .usbAdb && res.usbSetupTarget == .usbAdb,
-                       "Expected \(label) USB to route to usb_adb, got \(res.preferredTransport)")
-            try expect(res.readiness.isReady, "Expected Wi-Fi failover Ready for \(label) before reverse setup")
-        }
-
-        // Vision Pro USB -> avp_usb
-        let avpRes = SmartTransportPolicy.resolve(
-            questUsbDevices: [],
-            selectedQuestUsbSerial: nil,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .missing,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: true,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(avpRes.preferredTransport == .avpUsb && avpRes.readiness.isReady, "Expected AVP USB to route to avp_usb")
-
-        // Unplugged -> Wi-Fi Ready (green)
-        let unpluggedRes = SmartTransportPolicy.resolve(
-            questUsbDevices: [],
-            selectedQuestUsbSerial: nil,
-            selectedQuestUsbReversePorts: [],
-            adbStatus: .missing,
-            isUsbSetupInProgress: false,
-            usbNetworkStatus: usbNetDisconnected,
-            isUsbNetworkSetupInProgress: false,
-            avpUsbDetected: false,
-            avpUsbLinkStatus: avpDisconnected,
-            wifiStatus: wifiOn,
-            runtimeActivity: .idle
-        )
-        try expect(unpluggedRes.preferredTransport == .wifi && unpluggedRes.readiness.isReady,
-                   "Expected unplugged Smart mode to be Wi-Fi Ready")
-        try expect(unpluggedRes.readiness.pillTitle == "Wi-Fi Ready", "Expected Wi-Fi Ready pill when unplugged")
-
-        // Automatic Smart USB Network setup when Quest 3 attaches while keeping transport = auto,
-        // and clean manual transport reset when switching to a headset that disallows the override.
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
         let profilesURL = root.appendingPathComponent("headset_profiles.json")
-        let suiteName = "oxrsys-home-smart-routing-\(UUID().uuidString)"
+        let suiteName = "oxrsys-home-auto-routing-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -2024,41 +1931,430 @@ final class HomeLauncherTests: XCTestCase {
             profilesFilePath: profilesURL.path,
             startBackgroundTasks: false
         )
-        let usbNetSetupEntered = DispatchSemaphore(value: 0)
-        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        model.wifiStatus = wifiOn
+
+        // 1) Quest 3 (eureka) AND Quest 3S (panther) both auto-select .usbNetwork and auto-trigger USB Net setup.
+        for (label, expectedHeadset, serial, details) in [
+            ("Quest 3", RenderDeviceSetting.quest3, "Q3-ROUTE", "product:eureka model:Quest_3 device:eureka"),
+            ("Quest 3S", RenderDeviceSetting.quest3s, "Q3S-ROUTE", "product:panther model:Quest_3S device:panther"),
+        ] {
+            model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: false)
+            model.serverConfig.transport = .wifi
+
+            let setupEntered = DispatchSemaphore(value: 0)
+            model.usbNetworkSetupOperation = { _, _ in
+                setupEntered.signal()
+                return (readyNcm, true)
+            }
+            let device = QuestUsbDevice(serial: serial, state: "device", details: details)
+            model.applyDetectedUsbState(
+                adbDevices: [device],
+                adbStatus: .nativeUsb,
+                usbNetworkStatus: usbNetDisconnected,
+                autoConfigureUsb: true
+            )
+            try expect(model.activeHeadset == expectedHeadset, "Expected \(label) auto-selected")
+            try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                       "Expected \(label) to auto-select USB Net")
+            try await waitForSemaphore(setupEntered, message: "Expected \(label) attach to trigger USB Net setup")
+            try await waitUntil("Expected \(label) USB Net setup to complete") {
+                !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+            }
+            try expect(model.mainTransportReadiness.secondaryCaption == "Wi-Fi fallback & auto-reconnect active",
+                       "Expected positive fallback caption for \(label) when USB Net is ready")
+        }
+
+        // 2) Manual transport override to Wi-Fi while cable stays plugged in is respected across 5s polls,
+        // and cleared on unplug so replug auto-selects USB Net again.
+        let quest3s = QuestUsbDevice(serial: "Q3S-OVERRIDE", state: "device", details: "product:panther model:Quest_3S device:panther")
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: .nativeUsb, usbNetworkStatus: readyNcm, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected Quest 3S attached on USB Net")
+
+        model.setMainTransportSelection(.wifi)
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected manual override to Wi-Fi")
+
+        // Subsequent polls with the same attached cable MUST NOT fight the user.
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: .nativeUsb, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected 5s poll to respect manual Wi-Fi override while cable stays plugged in")
+
+        // Manual override to USB ADB on Quest 3S while plugged in is also respected across 5s polls.
+        model.setMainTransportSelection(.usbAdb)
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected manual override to USB ADB on Quest 3S")
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: .nativeUsb, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected 5s poll to respect manual USB ADB override on Quest 3S while cable stays plugged in")
+
+        // Unplug clears the manual override; replug auto-selects USB Net and runs USB setup again!
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: false)
+        let replugEntered = DispatchSemaphore(value: 0)
         model.usbNetworkSetupOperation = { _, _ in
-            usbNetSetupEntered.signal()
+            replugEntered.signal()
             return (readyNcm, true)
         }
-
-        model.applyDetectedUsbState(
-            adbDevices: [quest3],
-            adbStatus: .nativeUsb,
-            usbNetworkStatus: usbNetDisconnected,
-            autoConfigureSmartUsb: true
-        )
-        try await waitForSemaphore(usbNetSetupEntered, message: "Expected Smart mode to auto-trigger Quest 3 USB Network setup")
-        try await waitUntil("Expected Smart USB Network setup to complete") {
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: .nativeUsb, usbNetworkStatus: usbNetDisconnected, autoConfigureUsb: true)
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected replug after unplug to re-enable automatic USB Net selection")
+        try await waitForSemaphore(replugEntered, message: "Expected replug to auto-trigger USB Net setup")
+        try await waitUntil("Expected replug USB Net setup to finish") {
             !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
         }
-        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
-                   "Expected Smart auto-setup to preserve transport = auto for Wi-Fi failover + reconnect")
 
-        // Manual override reset when switching to a headset that does not allow it:
-        // AVP on AVP USB -> Quest 3 must reset to Smart (.auto).
-        model.selectHeadset(.avp)
-        model.setMainTransportSelection(.avpUsb)
-        try expect(model.mainTransportSelection == .avpUsb, "Expected AVP USB manual selection on AVP")
+        // 3) Cable disconnect while in USB Net shows calm Wi-Fi fallback and preserves usb_ncm,
+        // then replugging automatically reconnects USB Net.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected usb_ncm preserved across cable disconnect")
+        try expect(model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .wifiFallback,
+                   "Expected calm Wi-Fi fallback on disconnect")
+
+        let reconnectEntered = DispatchSemaphore(value: 0)
+        model.usbNetworkSetupOperation = { _, _ in
+            reconnectEntered.signal()
+            return (readyNcm, true)
+        }
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: .nativeUsb, autoConfigureUsb: true)
+        try await waitForSemaphore(reconnectEntered, message: "Expected cable replug to automatically re-run USB Net setup")
+        try await waitUntil("Expected automatic USB Net reconnection to complete") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+
+        // 4) Quest 1, Quest 2, Quest Pro, Pico 4 all auto-select .usbAdb on attach.
+        let adbHeadsets: [(String, RenderDeviceSetting, String)] = [
+            ("Quest 1", .quest1, "product:monterey model:Quest device:monterey"),
+            ("Quest 2", .quest2, "product:hollywood model:Quest_2 device:hollywood"),
+            ("Quest Pro", .questPro, "product:seacliff model:Quest_Pro device:seacliff"),
+            ("Pico 4", .pico4, "product:PICO_4 model:A8110 device:phoenix"),
+        ]
+        for (label, expectedHeadset, details) in adbHeadsets {
+            model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+            model.serverConfig.transport = .wifi
+            let device = QuestUsbDevice(serial: "SER-\(label)", state: "device", details: details)
+            model.applyDetectedUsbState(adbDevices: [device], adbStatus: .nativeServer, autoConfigureUsb: false)
+            try expect(model.activeHeadset == expectedHeadset, "Expected \(label) auto-selected")
+            try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                       "Expected \(label) to auto-select USB ADB")
+        }
+
+        // 5) Vision Pro USB Ethernet auto-selects .avpUsb; switching to unsupported headset resets to .wifi.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+        model.applyDetectedUsbState(adbDevices: [], avpUsbDetected: true, autoConfigureUsb: false)
+        try expect(model.activeHeadset == .avp && model.mainTransportSelection == .avpUsb,
+                   "Expected Vision Pro USB Ethernet to auto-select AVP + AVP USB")
+
         model.selectHeadset(.quest3)
-        try expect(model.mainTransportSelection == .auto && !model.avpUsbLink.isSelected,
-                   "Expected switching AVP (AVP USB) -> Quest 3 to reset transport back to Smart")
+        try expect(model.mainTransportSelection == .wifi && !model.avpUsbLink.isSelected,
+                   "Expected switching AVP (AVP USB) -> Quest 3 to reset unsupported transport to Wi-Fi")
 
-        // Quest 3 on USB Net -> Pico 4 must reset to Smart (.auto).
         model.serverConfig.transport = .usbNcm
-        try expect(model.mainTransportSelection == .usbNetwork, "Expected Quest 3 on USB Network")
+        try expect(model.mainTransportSelection == .usbNetwork, "Expected Quest 3 on USB Net")
         model.selectHeadset(.pico4)
-        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
-                   "Expected switching Quest 3 (USB Net) -> Pico 4 to reset transport back to Smart")
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected switching Quest 3 (USB Net) -> Pico 4 to reset unsupported transport to Wi-Fi")
+    }
+
+    func testUsbNetworkFailureFallsBackToUsbAdbWithoutLoopAndRejectsStaleResults() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-ncm-fallback-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb-fallback")
+        let adbCounterFile = root.appendingPathComponent("adb-fallback-count")
+        let enteredPrefix = root.appendingPathComponent("fb-adb-entered-").path
+        let gatePrefix = root.appendingPathComponent("fb-adb-gate-").path
+        let finishedPrefix = root.appendingPathComponent("fb-adb-finished-").path
+        try Data("0\n".utf8).write(to: adbCounterFile)
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              echo "PANTHER-FB device usb:1-1 product:panther model:Quest_3S device:panther transport_id:4"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              n=$(cat "\(adbCounterFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(adbCounterFile.path)"
+              touch "\(enteredPrefix)$n"
+              tries=0
+              while [ -f "\(gatePrefix)$n" ] && [ "$tries" -lt 250 ]; do
+                sleep 0.02
+                tries=$((tries + 1))
+              done
+              echo "UsbFfs tcp:9944 tcp:9944"
+              echo "UsbFfs tcp:9945 tcp:9945"
+              echo "UsbFfs tcp:9946 tcp:9946"
+              echo "UsbFfs tcp:9948 tcp:9948"
+              touch "\(finishedPrefix)$n"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        final class CountingNcmOp: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var count = 0
+            nonisolated(unsafe) var shouldSucceed = false
+            nonisolated(unsafe) var enteredGate: DispatchSemaphore?
+            nonisolated(unsafe) var releaseGate: DispatchSemaphore?
+            nonisolated(unsafe) var completedGate: DispatchSemaphore?
+
+            nonisolated var callCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+
+            nonisolated func run() -> (QuestUsbNetworkStatus, Bool) {
+                lock.lock()
+                count += 1
+                let succeed = shouldSucceed
+                let entered = enteredGate
+                let release = releaseGate
+                let completed = completedGate
+                lock.unlock()
+
+                entered?.signal()
+                if let release {
+                    _ = release.wait(timeout: .now() + 5)
+                }
+                defer { completed?.signal() }
+                if succeed {
+                    return (
+                        QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16."),
+                        true
+                    )
+                }
+                return (
+                    QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "CDC-NCM interface unavailable."),
+                    false
+                )
+            }
+        }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        model.wifiStatus = wifiOn
+        model.setCustomAdbPathText(adbURL.path)
+
+        let ncmOp = CountingNcmOp()
+        model.usbNetworkSetupOperation = { _, _ in ncmOp.run() }
+
+        let quest3s = QuestUsbDevice(
+            serial: "PANTHER-FB",
+            state: "device",
+            details: "usb:1-1 product:panther model:Quest_3S device:panther transport_id:4"
+        )
+        let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
+
+        // 1) Quest 3S attaches -> auto-selects USB Net -> NCM fails -> automatically falls back to USB ADB,
+        // materializes (quest3s, usb_adb) profile (120 Mbps), runs ADB reverse setup, and shows informative status.
+        model.applyDetectedUsbState(
+            adbDevices: [quest3s],
+            adbStatus: customAdbStatus,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected USB Net failure to automatically fall back to USB ADB and finish reverse setup") {
+            model.mainTransportSelection == .usbAdb
+                && model.serverConfig.transport == .usbAdb
+                && !model.isUsbSetupInProgress
+                && Set(QuestUsbBridge.reversePorts).isSubset(of: model.selectedQuestUsbReversePorts)
+        }
+        try expect(ncmOp.callCount == 1, "Expected exactly 1 NCM attempt before fallback")
+        try expect(model.activeHeadset == .quest3s, "Expected active headset to stay Quest 3S")
+        try expect(model.serverConfig.bitrateMbps == 120, "Expected (quest3s, usb_adb) profile materialized (120 Mbps)")
+        try expect(model.statusMessage.contains("USB Network unavailable") && model.statusMessage.contains("USB ADB"),
+                   "Expected clear informative fallback status message, got: \(model.statusMessage)")
+        try expect(model.errorMessage == nil, "Expected automatic fallback not to trigger a modal error alert")
+        let diskFallback = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskFallback.transport == .usbAdb && diskFallback.bitrateMbps == 120,
+                   "Expected fallback usb_adb transport and profile persisted on disk")
+
+        // 2) Subsequent 5s polls with the same attached Quest 3S MUST NOT retry USB Net (zero infinite loop!).
+        for _ in 0..<3 {
+            model.applyDetectedUsbState(
+                adbDevices: [quest3s],
+                reversePorts: Set(QuestUsbBridge.reversePorts),
+                adbStatus: customAdbStatus,
+                autoConfigureUsb: true
+            )
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(ncmOp.callCount == 1, "Expected zero infinite NCM retries on the same attached device")
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected transport to remain USB ADB after fallback")
+
+        // 3) Explicit user click on USB Net retries NCM once and falls back again cleanly without looping.
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitUntil("Expected manual USB Net retry to fall back cleanly to USB ADB") {
+            ncmOp.callCount == 2 && model.mainTransportSelection == .usbAdb && !model.isUsbSetupInProgress
+        }
+        model.applyDetectedUsbState(
+            adbDevices: [quest3s],
+            reversePorts: Set(QuestUsbBridge.reversePorts),
+            adbStatus: customAdbStatus,
+            autoConfigureUsb: true
+        )
+        try expect(ncmOp.callCount == 2, "Expected fallback guard re-armed after manual retry")
+
+        // 4) Unplug clears fallback guard -> replug tries USB Net fresh and succeeds when NCM is available.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+        try expect(model.mainTransportReadiness.isReady && model.mainTransportReadiness.tone == .wifiFallback,
+                   "Expected calm Wi-Fi fallback after unplug")
+
+        ncmOp.shouldSucceed = true
+        model.applyDetectedUsbState(
+            adbDevices: [quest3s],
+            adbStatus: customAdbStatus,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected replug to try USB Net fresh and succeed") {
+            ncmOp.callCount == 3 && !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected USB Net active after successful replug")
+
+        // 5) Stale-result rejection: if user switches to Wi-Fi while NCM setup is in flight and NCM fails,
+        // the stale failure MUST NOT trigger fallback to USB ADB!
+        ncmOp.shouldSucceed = false
+        let enteredStaleNcm = DispatchSemaphore(value: 0)
+        let releaseStaleNcm = DispatchSemaphore(value: 0)
+        let completedStaleNcm = DispatchSemaphore(value: 0)
+        defer { releaseStaleNcm.signal() }
+        ncmOp.enteredGate = enteredStaleNcm
+        ncmOp.releaseGate = releaseStaleNcm
+        ncmOp.completedGate = completedStaleNcm
+
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitForSemaphore(enteredStaleNcm, message: "Expected gated NCM setup to enter")
+        model.setMainTransportSelection(.wifi)
+        try expect(!model.isUsbNetworkSetupInProgress && model.mainTransportSelection == .wifi,
+                   "Expected switching to Wi-Fi to invalidate in-flight NCM setup")
+
+        releaseStaleNcm.signal()
+        try await waitForSemaphore(completedStaleNcm, message: "Expected stale NCM setup to exit")
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi && !model.isUsbSetupInProgress,
+                   "Expected stale NCM failure NOT to trigger USB ADB fallback")
+
+        // 5b) Changing USB serial mid-flight while NCM setup is running also rejects stale failure without fallback.
+        let enteredSerialStale = DispatchSemaphore(value: 0)
+        let releaseSerialStale = DispatchSemaphore(value: 0)
+        let completedSerialStale = DispatchSemaphore(value: 0)
+        defer { releaseSerialStale.signal() }
+        ncmOp.enteredGate = enteredSerialStale
+        ncmOp.releaseGate = releaseSerialStale
+        ncmOp.completedGate = completedSerialStale
+
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitForSemaphore(enteredSerialStale, message: "Expected serial-stale NCM setup to enter")
+        model.setSelectedQuestUsbSerial("PANTHER-OTHER")
+        try expect(!model.isUsbNetworkSetupInProgress && model.mainTransportSelection == .usbNetwork,
+                   "Expected serial change to invalidate in-flight NCM setup")
+
+        releaseSerialStale.signal()
+        try await waitForSemaphore(completedSerialStale, message: "Expected serial-stale NCM setup to exit")
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm && !model.isUsbSetupInProgress,
+                   "Expected stale NCM failure after serial change NOT to trigger USB ADB fallback")
+        model.applyDetectedUsbState(adbDevices: [quest3s], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.setMainTransportSelection(.wifi)
+
+        // Wait for the Wi-Fi refresh kicked off in step 5 to finish so the fake-adb counter is quiet.
+        try await waitUntil("Expected Wi-Fi refresh after step 5 to settle") {
+            let count = Int((try? String(contentsOf: adbCounterFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+            return count >= 3 && !model.selectedQuestUsbReversePorts.isEmpty
+        }
+
+        // 6) Stale-result rejection during fallback ADB setup:
+        // (a) Switching headset Quest 3S -> AVP while fallback ADB setup is in flight rejects stale ports & status.
+        ncmOp.enteredGate = nil
+        ncmOp.releaseGate = nil
+        ncmOp.completedGate = nil
+        let nextAdbIndexA = (Int((try String(contentsOf: adbCounterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) + 1
+        let gateFallbackAdbA = URL(fileURLWithPath: "\(gatePrefix)\(nextAdbIndexA)")
+        let enteredFallbackAdbA = URL(fileURLWithPath: "\(enteredPrefix)\(nextAdbIndexA)")
+        let finishedFallbackAdbA = URL(fileURLWithPath: "\(finishedPrefix)\(nextAdbIndexA)")
+        try Data().write(to: gateFallbackAdbA)
+        defer { try? FileManager.default.removeItem(at: gateFallbackAdbA) }
+
+        model.selectedQuestUsbReversePorts = []
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitUntil("Expected fallback ADB setup (headset switch) to enter") {
+            FileManager.default.fileExists(atPath: enteredFallbackAdbA.path)
+        }
+        try expect(model.mainTransportSelection == .usbAdb && model.isUsbSetupInProgress,
+                   "Expected fallback ADB setup in flight")
+
+        model.selectHeadset(.avp)
+        try expect(!model.isUsbSetupInProgress && model.activeHeadset == .avp && model.mainTransportSelection == .wifi,
+                   "Expected switching to AVP to cancel in-flight fallback ADB setup and reset to Wi-Fi")
+        let avpStatusAfterCancel = model.statusMessage
+
+        try? FileManager.default.removeItem(at: gateFallbackAdbA)
+        try await waitUntil("Expected stale fallback ADB setup (headset switch) to exit") {
+            FileManager.default.fileExists(atPath: finishedFallbackAdbA.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.activeHeadset == .avp && model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected stale fallback ADB completion not to alter AVP or transport")
+        try expect(model.selectedQuestUsbReversePorts.isEmpty,
+                   "Expected stale fallback ADB completion not to mutate reverse ports")
+        try expect(model.statusMessage == avpStatusAfterCancel,
+                   "Expected stale fallback ADB completion not to overwrite statusMessage")
+
+        // (b) Switching USB ADB -> Wi-Fi while fallback ADB setup is in flight keeps Wi-Fi on disk and rejects stale status.
+        model.selectHeadset(.quest3s)
+        let nextAdbIndexB = (Int((try String(contentsOf: adbCounterFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) + 1
+        let gateFallbackAdbB = URL(fileURLWithPath: "\(gatePrefix)\(nextAdbIndexB)")
+        let enteredFallbackAdbB = URL(fileURLWithPath: "\(enteredPrefix)\(nextAdbIndexB)")
+        let finishedFallbackAdbB = URL(fileURLWithPath: "\(finishedPrefix)\(nextAdbIndexB)")
+        try Data().write(to: gateFallbackAdbB)
+        defer { try? FileManager.default.removeItem(at: gateFallbackAdbB) }
+
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitUntil("Expected fallback ADB setup (transport switch) to enter") {
+            FileManager.default.fileExists(atPath: enteredFallbackAdbB.path)
+        }
+        try expect(model.mainTransportSelection == .usbAdb && model.isUsbSetupInProgress,
+                   "Expected second fallback ADB setup in flight")
+
+        model.setMainTransportSelection(.wifi)
+        try expect(!model.isUsbSetupInProgress && model.mainTransportSelection == .wifi,
+                   "Expected switching to Wi-Fi to cancel in-flight fallback ADB setup")
+        let wifiStatusAfterCancel = model.statusMessage
+
+        try? FileManager.default.removeItem(at: gateFallbackAdbB)
+        try await waitUntil("Expected stale fallback ADB setup (transport switch) to exit") {
+            FileManager.default.fileExists(atPath: finishedFallbackAdbB.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected stale fallback ADB completion not to revert Wi-Fi selection")
+        try expect(model.statusMessage == wifiStatusAfterCancel,
+                   "Expected stale fallback ADB completion not to overwrite Wi-Fi statusMessage")
+        let diskAfterWifiCancel = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(diskAfterWifiCancel.transport == .wifi,
+                   "Expected Wi-Fi transport preserved on disk after cancelling fallback ADB setup")
     }
 
     func testPerHeadsetTransportProfileDefaultsPersistenceAndReset() throws {
@@ -2205,8 +2501,9 @@ final class HomeLauncherTests: XCTestCase {
             && !avp.hasQuestWifiBitrateCap,
             "Expected AVP to hide all Quest/ADB/Passthrough capabilities")
         try expect(avp.availableAbrModes == [.off, .bitrate], "Expected AVP ABR modes to exclude Quest USB ADB full mode")
-        try expect(avp.allowedPrimaryTransports == [.auto, .wifi, .avpUsb], "Expected AVP scoped transports")
-        try expect(avp.smartTransportDisplayName == "Smart (USB → Wi-Fi)", "Expected AVP Smart transport label")
+        try expect(!avp.supportsDynamicResolution, "Expected AVP not to support dynamic resolution")
+        try expect(avp.allowedPrimaryTransports == [.wifi, .avpUsb], "Expected AVP scoped transports (no Auto)")
+        try expect(avp.preferredUsbTransport == .avpUsb, "Expected AVP preferred USB transport == .avpUsb")
 
         // Quest family hides all AVP-only features.
         for quest in [RenderDeviceSetting.quest1, .quest2, .quest3, .quest3s, .questPro] {
@@ -2214,20 +2511,22 @@ final class HomeLauncherTests: XCTestCase {
                        "Expected \(quest.rawValue) to hide AVP-only features")
             try expect(quest.supportsQuestPassthrough && quest.supportsAppAlphaBlendPassthrough
                 && quest.supportsClientFoveation && quest.supportsClientUpscaling
-                && quest.supportsPoseWarpReprojection && quest.hasQuestWifiBitrateCap,
+                && quest.supportsPoseWarpReprojection && quest.hasQuestWifiBitrateCap
+                && quest.supportsDynamicResolution,
                 "Expected \(quest.rawValue) to expose Quest capabilities")
         }
-        try expect(RenderDeviceSetting.quest3.allowedPrimaryTransports == [.auto, .wifi, .usbNetwork, .usbAdb],
-                   "Expected Quest 3 scoped transports")
-        try expect(RenderDeviceSetting.quest3.smartTransportDisplayName == "Smart (USB Net → Wi-Fi)",
-                   "Expected Quest 3 Smart label")
-        try expect(RenderDeviceSetting.quest1.allowedPrimaryTransports == [.auto, .wifi, .usbAdb],
-                   "Expected Quest 1 to omit USB Net")
+        for threeModeQuest in [RenderDeviceSetting.quest2, .quest3, .quest3s, .questPro] {
+            try expect(threeModeQuest.allowedPrimaryTransports == [.wifi, .usbAdb, .usbNetwork],
+                       "Expected \(threeModeQuest.rawValue) to expose exact 3 transport modes")
+        }
+        try expect(RenderDeviceSetting.quest3.preferredUsbTransport == .usbNetwork, "Expected Quest 3 preferred USB == .usbNetwork")
+        try expect(RenderDeviceSetting.quest3s.preferredUsbTransport == .usbNetwork, "Expected Quest 3S preferred USB == .usbNetwork")
+        try expect(RenderDeviceSetting.quest2.preferredUsbTransport == .usbAdb, "Expected Quest 2 preferred USB == .usbAdb")
+        try expect(RenderDeviceSetting.questPro.preferredUsbTransport == .usbAdb, "Expected Quest Pro preferred USB == .usbAdb")
+        try expect(RenderDeviceSetting.quest1.preferredUsbTransport == .usbAdb, "Expected Quest 1 preferred USB == .usbAdb")
+        try expect(RenderDeviceSetting.quest1.allowedPrimaryTransports == [.wifi, .usbAdb],
+                   "Expected Quest 1 to expose Wi-Fi + USB ADB only")
         try expect(!RenderDeviceSetting.quest1.supportsUsbNetwork, "Expected Quest 1 not to support USB Net")
-        try expect(RenderDeviceSetting.quest3s.allowedPrimaryTransports == [.auto, .wifi, .usbAdb, .usbNetwork],
-                   "Expected Quest 3S scoped transports")
-        try expect(RenderDeviceSetting.quest3s.smartTransportDisplayName == "Smart (USB ADB → Wi-Fi)",
-                   "Expected Quest 3S Smart label")
 
         // Pico 4 hides USB Net, AVP, and Quest passthrough.
         let pico = RenderDeviceSetting.pico4
@@ -2235,13 +2534,14 @@ final class HomeLauncherTests: XCTestCase {
             && !pico.supportsVisionProSharpening && !pico.supportsQuestPassthrough
             && !pico.supportsAppAlphaBlendPassthrough && !pico.hasQuestWifiBitrateCap,
             "Expected Pico 4 to hide USB Net, AVP, and Quest passthrough features")
-        try expect(pico.supportsUsbAdb && pico.supportsClientFoveation && pico.supportsClientUpscaling,
+        try expect(pico.supportsUsbAdb && pico.supportsDynamicResolution && pico.supportsClientFoveation && pico.supportsClientUpscaling,
                    "Expected Pico 4 to support USB ADB and client processing")
-        try expect(pico.allowedPrimaryTransports == [.auto, .wifi, .usbAdb], "Expected Pico 4 scoped transports")
+        try expect(pico.allowedPrimaryTransports == [.wifi, .usbAdb], "Expected Pico 4 scoped transports")
+        try expect(pico.preferredUsbTransport == .usbAdb, "Expected Pico 4 preferred USB == .usbAdb")
 
-        // Custom exposes all transports and all refresh rates.
-        try expect(RenderDeviceSetting.custom.allowedPrimaryTransports == [.auto, .wifi, .usbAdb, .usbNetwork, .avpUsb],
-                   "Expected Custom to expose all transports")
+        // Custom exposes all 4 transports and all refresh rates.
+        try expect(RenderDeviceSetting.custom.allowedPrimaryTransports == [.wifi, .usbAdb, .usbNetwork, .avpUsb],
+                   "Expected Custom to expose all 4 transports (no Auto)")
         try expect(RenderDeviceSetting.custom.supportedRefreshRates == [60, 72, 80, 90, 120],
                    "Expected Custom to expose all refresh rates")
     }
@@ -2269,7 +2569,7 @@ final class HomeLauncherTests: XCTestCase {
             details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
         )
 
-        // 1) Smart (.auto) USB Network setup in flight on Quest 3 -> switch to AVP (both allow .auto).
+        // 1) Auto-triggered USB Network setup in flight on Quest 3 -> switch to AVP (disallows .usbNetwork).
         let enteredAutoNcm = DispatchSemaphore(value: 0)
         let releaseAutoNcm = DispatchSemaphore(value: 0)
         let completedAutoNcm = DispatchSemaphore(value: 0)
@@ -2285,25 +2585,26 @@ final class HomeLauncherTests: XCTestCase {
             adbDevices: [quest3],
             adbStatus: .nativeUsb,
             usbNetworkStatus: idleNcm,
-            autoConfigureSmartUsb: true
+            autoConfigureUsb: true
         )
         try expect(model.activeHeadset == .quest3, "Expected Quest 3 active before switch")
-        try expect(model.isUsbNetworkSetupInProgress, "Expected Smart USB Network setup to start")
-        try await waitForSemaphore(enteredAutoNcm, message: "Expected Smart USB Network setup to enter")
+        try expect(model.isUsbNetworkSetupInProgress, "Expected auto USB Network setup to start")
+        try await waitForSemaphore(enteredAutoNcm, message: "Expected auto USB Network setup to enter")
 
         model.selectHeadset(.avp)
-        try expect(!model.isUsbNetworkSetupInProgress, "Expected headset switch to invalidate Smart USB Network setup")
-        try expect(model.activeHeadset == .avp && model.mainTransportSelection == .auto, "Expected AVP in Smart mode")
+        try expect(!model.isUsbNetworkSetupInProgress, "Expected headset switch to invalidate USB Network setup")
+        try expect(model.activeHeadset == .avp && model.mainTransportSelection == .wifi,
+                   "Expected AVP to reset unsupported USB Net to Wi-Fi")
         let avpStatusMessage = model.statusMessage
 
         releaseAutoNcm.signal()
-        try await waitForSemaphore(completedAutoNcm, message: "Expected stale Smart USB Network task to finish")
+        try await waitForSemaphore(completedAutoNcm, message: "Expected stale USB Network task to finish")
         try await Task.sleep(for: .milliseconds(100))
 
         try expect(model.activeHeadset == .avp, "Expected activeHeadset to stay AVP")
-        try expect(!model.usbNetworkStatus.isReady, "Expected stale Smart USB Network result not to mutate usbNetworkStatus")
-        try expect(model.serverConfig.transport == .auto, "Expected transport to remain auto")
-        try expect(model.statusMessage == avpStatusMessage, "Expected stale Smart USB Network result not to overwrite statusMessage")
+        try expect(!model.usbNetworkStatus.isReady, "Expected stale USB Network result not to mutate usbNetworkStatus")
+        try expect(model.serverConfig.transport == .wifi, "Expected transport to remain Wi-Fi")
+        try expect(model.statusMessage == avpStatusMessage, "Expected stale USB Network result not to overwrite statusMessage")
 
         // 2) Explicit USB Network setup in flight on Quest 3 -> switch to Quest 2 (both allow .usbNetwork).
         model.selectHeadset(.quest3)
@@ -2325,9 +2626,9 @@ final class HomeLauncherTests: XCTestCase {
 
         model.selectHeadset(.quest2)
         try expect(!model.isUsbNetworkSetupInProgress, "Expected Quest 3 -> Quest 2 switch to invalidate USB Network setup")
-        try expect(model.mainTransportSelection == .auto,
-                   "Expected unpersisted USB Network override cleared on headset switch")
-        try expect(model.serverConfig.transport == .auto, "Expected config transport to remain auto")
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected Quest 2 to keep allowed USB Network transport")
+        let quest2StatusMessage = model.statusMessage
 
         releaseExplicitNcm.signal()
         try await waitForSemaphore(completedExplicitNcm, message: "Expected stale explicit USB Network task to exit")
@@ -2335,13 +2636,13 @@ final class HomeLauncherTests: XCTestCase {
 
         try expect(model.activeHeadset == .quest2, "Expected activeHeadset to remain Quest 2")
         try expect(!model.usbNetworkStatus.isReady, "Expected stale explicit USB Network result not to mutate usbNetworkStatus")
-        try expect(model.mainTransportSelection == .auto && model.serverConfig.transport == .auto,
-                   "Expected stale explicit USB Network result not to persist usb_ncm")
+        try expect(model.statusMessage == quest2StatusMessage,
+                   "Expected stale explicit USB Network result not to overwrite Quest 2 statusMessage")
         let diskAfterQuest2 = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterQuest2.renderDevice == .quest2 && diskAfterQuest2.transport == .auto,
-                   "Expected disk config to stay Quest 2 + auto")
+        try expect(diskAfterQuest2.renderDevice == .quest2 && diskAfterQuest2.transport == .usbNcm,
+                   "Expected disk config to stay Quest 2 + usb_ncm")
 
-        // 3) Explicit and Smart USB ADB setup in flight on Quest 2 -> switch to Pico 4 / AVP.
+        // 3) Explicit and auto USB ADB setup in flight on Quest 2 -> switch to Pico 4 / AVP.
         let adbURL = root.appendingPathComponent("fake-adb-headset-switch")
         let counterFile = root.appendingPathComponent("adb-switch-count")
         let enteredPrefix = root.appendingPathComponent("adb-entered-").path
@@ -2400,8 +2701,8 @@ final class HomeLauncherTests: XCTestCase {
         // Switch Quest 2 -> Pico 4 (both allow .usbAdb).
         model.selectHeadset(.pico4)
         try expect(!model.isUsbSetupInProgress, "Expected Quest 2 -> Pico 4 switch to invalidate USB ADB setup")
-        try expect(model.mainTransportSelection == .auto,
-                   "Expected unpersisted USB ADB override cleared on headset switch")
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected Pico 4 to keep allowed USB ADB transport")
         let picoStatusMessage = model.statusMessage
 
         try? FileManager.default.removeItem(at: gate1)
@@ -2412,14 +2713,12 @@ final class HomeLauncherTests: XCTestCase {
 
         try expect(model.activeHeadset == .pico4, "Expected activeHeadset to remain Pico 4")
         try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale USB ADB setup not to apply reverse ports")
-        try expect(model.serverConfig.transport == .auto && model.mainTransportSelection == .auto,
-                   "Expected stale USB ADB setup not to persist usb_adb")
         try expect(model.statusMessage == picoStatusMessage, "Expected stale USB ADB setup not to overwrite statusMessage")
         let diskAfterPico = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
-        try expect(diskAfterPico.renderDevice == .pico4 && diskAfterPico.transport == .auto,
-                   "Expected disk config to stay Pico 4 + auto")
+        try expect(diskAfterPico.renderDevice == .pico4 && diskAfterPico.transport == .usbAdb,
+                   "Expected disk config to stay Pico 4 + usb_adb")
 
-        // 4) Smart (.auto) USB ADB setup in flight on Quest 2 -> switch to AVP (both allow .auto).
+        // 4) Auto-triggered USB ADB setup in flight on Quest 2 -> switch to AVP (disallows .usbAdb).
         let gate2 = URL(fileURLWithPath: "\(gatePrefix)2")
         let entered2 = URL(fileURLWithPath: "\(enteredPrefix)2")
         let finished2 = URL(fileURLWithPath: "\(finishedPrefix)2")
@@ -2434,27 +2733,29 @@ final class HomeLauncherTests: XCTestCase {
         model.applyDetectedUsbState(
             adbDevices: [quest2],
             adbStatus: HomeAdbStatus(executablePath: adbURL.path, message: "Using custom ADB"),
-            autoConfigureSmartUsb: true
+            autoConfigureUsb: true
         )
         try expect(model.activeHeadset == .quest2 && model.isUsbSetupInProgress,
-                   "Expected Smart USB ADB setup on Quest 2")
-        try await waitUntil("Expected Smart USB ADB setup to enter") {
+                   "Expected auto USB ADB setup on Quest 2")
+        try await waitUntil("Expected auto USB ADB setup to enter") {
             FileManager.default.fileExists(atPath: entered2.path)
         }
 
         model.selectHeadset(.avp)
-        try expect(!model.isUsbSetupInProgress, "Expected Quest 2 -> AVP switch to invalidate Smart USB ADB setup")
-        let avpSmartMessage = model.statusMessage
+        try expect(!model.isUsbSetupInProgress, "Expected Quest 2 -> AVP switch to invalidate auto USB ADB setup")
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected AVP to reset unsupported USB ADB to Wi-Fi")
+        let avpAfterAdbMessage = model.statusMessage
 
         try? FileManager.default.removeItem(at: gate2)
-        try await waitUntil("Expected stale Smart USB ADB setup to exit") {
+        try await waitUntil("Expected stale auto USB ADB setup to exit") {
             FileManager.default.fileExists(atPath: finished2.path)
         }
         try await Task.sleep(for: .milliseconds(100))
 
         try expect(model.activeHeadset == .avp, "Expected activeHeadset to remain AVP")
-        try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale Smart USB ADB result ignored")
-        try expect(model.statusMessage == avpSmartMessage, "Expected stale Smart USB ADB result not to overwrite statusMessage")
+        try expect(model.selectedQuestUsbReversePorts.isEmpty, "Expected stale auto USB ADB result ignored")
+        try expect(model.statusMessage == avpAfterAdbMessage, "Expected stale auto USB ADB result not to overwrite statusMessage")
     }
 
     func testUsbAutoDetectionPreservesManualSelectionAcrossCustomExitAndSourceTransition() throws {
@@ -2481,7 +2782,7 @@ final class HomeLauncherTests: XCTestCase {
             details: "product:eureka model:Quest_3 device:eureka"
         )
         model.selectHeadset(.custom)
-        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureUsb: false)
         try expect(model.activeHeadset == .custom, "Expected Custom preserved when USB headset attaches")
         try expect(model.detectedUsbHeadset?.headset == .quest3, "Expected Quest 3 detected while Custom active")
 
@@ -2489,20 +2790,20 @@ final class HomeLauncherTests: XCTestCase {
         try expect(model.activeHeadset == .avp, "Expected manual switch from Custom -> AVP")
 
         // Next 5s poll still sees the same Quest 3 plugged in -> must keep AVP.
-        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureUsb: false)
         try expect(model.activeHeadset == .avp,
                    "Expected subsequent USB poll not to hijack manual AVP choice after leaving Custom")
 
         // Unplug clears acknowledged state -> replug re-enables auto-select.
-        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
         try expect(model.detectedUsbHeadset == nil && model.activeHeadset == .avp, "Expected unplug to keep AVP")
 
-        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeUsb, autoConfigureUsb: false)
         try expect(model.activeHeadset == .quest3, "Expected replugging Quest 3 to re-enable auto-select")
 
         // 2) Passive IOKit (.usbDescriptor, nil serial) -> ADB (.adb, real serial) transition on the same
         // continuously attached headset must NOT override the user's manual headset selection.
-        model.applyDetectedUsbState(adbDevices: [], passiveUsbDescriptors: [], autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [], passiveUsbDescriptors: [], autoConfigureUsb: false)
         let passiveQuest3s = PassiveUsbDeviceDescriptor(
             vendorID: HeadsetDetector.metaVendorID,
             productID: nil,
@@ -2512,7 +2813,7 @@ final class HomeLauncherTests: XCTestCase {
         model.applyDetectedUsbState(
             adbDevices: [],
             passiveUsbDescriptors: [passiveQuest3s],
-            autoConfigureSmartUsb: false
+            autoConfigureUsb: false
         )
         try expect(model.activeHeadset == .quest3s && model.detectedUsbHeadset?.source == .usbDescriptor,
                    "Expected passive Quest 3S USB descriptor to auto-select Quest 3S")
@@ -2530,7 +2831,7 @@ final class HomeLauncherTests: XCTestCase {
             adbDevices: [adbQuest3s],
             adbStatus: .nativeServer,
             passiveUsbDescriptors: [passiveQuest3s],
-            autoConfigureSmartUsb: false
+            autoConfigureUsb: false
         )
         try expect(model.activeHeadset == .avp,
                    "Expected .usbDescriptor -> .adb transition not to override manual AVP choice")
@@ -2541,7 +2842,7 @@ final class HomeLauncherTests: XCTestCase {
             adbDevices: [],
             adbStatus: .missing,
             passiveUsbDescriptors: [passiveQuest3s],
-            autoConfigureSmartUsb: false
+            autoConfigureUsb: false
         )
         try expect(model.activeHeadset == .avp,
                    "Expected .adb -> .usbDescriptor fallback not to override manual AVP choice")
@@ -2555,15 +2856,15 @@ final class HomeLauncherTests: XCTestCase {
         model.applyDetectedUsbState(
             adbDevices: [secondQuest3s],
             adbStatus: .nativeServer,
-            autoConfigureSmartUsb: false
+            autoConfigureUsb: false
         )
         try expect(model.activeHeadset == .quest3s,
                    "Expected a different physical serial to trigger auto-select")
 
         // Unplug and replug re-enables auto-select after another manual override.
         model.selectHeadset(.pico4)
-        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureSmartUsb: false)
-        model.applyDetectedUsbState(adbDevices: [secondQuest3s], adbStatus: .nativeServer, autoConfigureSmartUsb: false)
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+        model.applyDetectedUsbState(adbDevices: [secondQuest3s], adbStatus: .nativeServer, autoConfigureUsb: false)
         try expect(model.activeHeadset == .quest3s,
                    "Expected unplug + replug to re-enable auto-select")
     }
