@@ -958,6 +958,393 @@ final class HomeLauncherTests: XCTestCase {
         try expect(!defaults.bool(forKey: HomePreferences.developerModeEnabledKey), "Expected developer mode to clear")
     }
 
+    func testDynamicResolutionMinScaleInvariantClamping() throws {
+        // Parse must clamp dynamic_resolution_min_scale <= resolution_scale.
+        let parsed = OXRSysServerConfig.parse(from: """
+        [streaming]
+        resolution_scale = 0.50
+        dynamic_resolution_min_scale = 0.85
+        """)
+        try expect(parsed.resolutionScale == 0.50, "Expected resolution scale 0.50")
+        try expect(parsed.dynamicResolutionMinScale == 0.50, "Expected dynamic min scale to clamp to resolution_scale on parse")
+
+        // Serialize (merged) must also enforce the invariant if mutated directly.
+        var direct = OXRSysServerConfig()
+        direct.resolutionScale = 0.45
+        direct.dynamicResolutionMinScale = 0.70
+        let serialized = direct.merged(into: OXRSysServerConfig.defaultText)
+        try expect(serialized.contains("resolution_scale = 0.45"), "Expected resolution_scale 0.45")
+        try expect(serialized.contains("dynamic_resolution_min_scale = 0.45"), "Expected merged config to clamp dynamic_resolution_min_scale <= resolution_scale")
+
+        // HomeAppModel edits must clamp automatically whenever resolutionScale drops below dynamicResolutionMinScale.
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "oxrsys-home-scale-invariant-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: root.appendingPathComponent("oxrsys-runtime.toml").path,
+            startBackgroundTasks: false
+        )
+        model.updateStreamingConfig {
+            $0.resolutionScale = 0.80
+            $0.dynamicResolutionMinScale = 0.65
+        }
+        try expect(model.serverConfig.dynamicResolutionMinScale == 0.65, "Expected dynamic floor below scale to remain unchanged")
+
+        model.updateStreamingConfig {
+            $0.resolutionScale = 0.50
+        }
+        try expect(model.serverConfig.resolutionScale == 0.50, "Expected resolution scale update to 0.50")
+        try expect(model.serverConfig.dynamicResolutionMinScale == 0.50, "Expected dynamic floor to clamp automatically when resolution scale decreases")
+
+        model.updateStreamingConfig {
+            $0.dynamicResolutionMinScale = 0.90
+        }
+        try expect(model.serverConfig.dynamicResolutionMinScale == 0.50, "Expected dynamic floor not to exceed resolution scale")
+    }
+
+    func testServerConfigRuntimeKeyRoundTrip() throws {
+        // defaultText should carry all runtime keys to avoid drift.
+        for key in [
+            "send_pacing_ms",
+            "send_pacing_keyframe_ms",
+            "pacing_thread",
+            "stage_height_offset_m",
+            "app_alpha_blend_passthrough",
+            "encoder_helper",
+            "encoder_helper_path",
+        ] {
+            try expect(OXRSysServerConfig.defaultText.contains(key), "Expected defaultText to include \(key)")
+        }
+
+        let source = """
+        [streaming]
+        send_pacing_ms = 3.50 # ms
+        send_pacing_keyframe_ms = 7.25
+        pacing_thread = "realtime"
+        stage_height_offset_m = -0.15
+        app_alpha_blend_passthrough = true
+        encoder_helper = "true"
+        encoder_helper_path = "/opt/oxrsys/oxrsys-encoder-helper"
+        """
+        let parsed = OXRSysServerConfig.parse(from: source)
+        try expect(abs(parsed.sendPacingMs - 3.50) < 0.001, "Expected send_pacing_ms parse")
+        try expect(abs(parsed.sendPacingKeyframeMs - 7.25) < 0.001, "Expected send_pacing_keyframe_ms parse")
+        try expect(parsed.pacingThread == .realtime, "Expected pacing_thread parse")
+        try expect(abs(parsed.stageHeightOffsetM - (-0.15)) < 0.001, "Expected stage_height_offset_m parse")
+        try expect(parsed.appAlphaBlendPassthrough == true, "Expected app_alpha_blend_passthrough parse")
+        try expect(parsed.encoderHelper == .enabled, "Expected encoder_helper parse")
+        try expect(parsed.encoderHelperPath == "/opt/oxrsys/oxrsys-encoder-helper", "Expected encoder_helper_path parse")
+
+        let merged = parsed.merged(into: OXRSysServerConfig.defaultText)
+        try expect(merged.contains("send_pacing_ms = 3.50"), "Expected send_pacing_ms serialization")
+        try expect(merged.contains("send_pacing_keyframe_ms = 7.25"), "Expected send_pacing_keyframe_ms serialization")
+        try expect(merged.contains("pacing_thread = \"realtime\""), "Expected pacing_thread serialization")
+        try expect(merged.contains("stage_height_offset_m = -0.15"), "Expected stage_height_offset_m serialization")
+        try expect(merged.contains("app_alpha_blend_passthrough = true"), "Expected app_alpha_blend_passthrough serialization")
+        try expect(merged.contains("encoder_helper = \"true\""), "Expected encoder_helper serialization")
+        try expect(
+            merged.contains("encoder_helper_path = \"/opt/oxrsys/oxrsys-encoder-helper\""),
+            "Expected encoder_helper_path serialization"
+        )
+
+        let reparsed = OXRSysServerConfig.parse(from: merged)
+        try expect(reparsed == parsed, "Expected lossless round-trip of all runtime keys")
+
+        // Verify pacing clamps match Config.cpp bounds.
+        let outOfRange = OXRSysServerConfig.parse(from: """
+        [streaming]
+        send_pacing_ms = 25.0
+        send_pacing_keyframe_ms = 99.0
+        encoder_helper = "no"
+        """)
+        try expect(outOfRange.sendPacingMs == 10.0, "Expected send_pacing_ms clamped to 10.0")
+        try expect(outOfRange.sendPacingKeyframeMs == 20.0, "Expected send_pacing_keyframe_ms clamped to 20.0")
+        try expect(outOfRange.encoderHelper == .disabled, "Expected encoder_helper alias parsing")
+    }
+
+    func testRuntimeStatsEncoder10BitActiveParsing() throws {
+        let tenBit = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "vision_pro",
+          "client_name": "OXRSys visionOS",
+          "streaming_stats": {
+            "video_codec": "h265",
+            "encoder_10bit_active": true
+          }
+        }
+        """.utf8))
+        try expect(tenBit?.streamingStats?.encoder10BitActive == true, "Expected encoder_10bit_active true")
+        try expect(tenBit?.streamingStats?.codecDisplayName == "HEVC 10-bit", "Expected HEVC 10-bit display name")
+
+        let eightBit = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "quest",
+          "client_name": "Meta Quest 3",
+          "streaming_stats": {
+            "video_codec": "h265",
+            "encoder_10bit_active": false
+          }
+        }
+        """.utf8))
+        try expect(eightBit?.streamingStats?.encoder10BitActive == false, "Expected encoder_10bit_active false")
+        try expect(eightBit?.streamingStats?.codecDisplayName == "HEVC 8-bit", "Expected HEVC 8-bit display name")
+
+        let absent = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "quest",
+          "client_name": "Meta Quest 3",
+          "streaming_stats": {
+            "video_codec": "h265"
+          }
+        }
+        """.utf8))
+        try expect(absent?.streamingStats?.encoder10BitActive == nil, "Expected missing encoder_10bit_active to parse as nil")
+        try expect(absent?.streamingStats?.codecDisplayName == "H265 stream", "Expected graceful fallback when encoder_10bit_active is absent")
+    }
+
+    func testSmartAutoTransportReadiness() throws {
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let wifiOff = MacWifiStatus(interfaceName: "en0", isPoweredOn: false, message: "WiFi is off on en0.")
+        let usbNetDisconnected = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "No Quest is connected over USB.")
+        let usbNetReady = QuestUsbNetworkStatus(
+            interfaceName: "en16",
+            isReady: true,
+            message: "USB network ready on en16: Mac 192.168.42.1, headset 192.168.42.2."
+        )
+        let avpDisconnected = AVPUSBLinkStatus.disconnected("", message: AVPUSBEthernetLink.emptyAddressMessage)
+
+        // First launch: Wi-Fi on, no USB cable, no adb -> green Ready on Wi-Fi, never red "Action needed".
+        let wifiFallback = SmartTransportPolicy.resolve(
+            questUsbDevices: [],
+            selectedQuestUsbSerial: nil,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .missing,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(wifiFallback.preferredTransport == .wifi, "Expected Wi-Fi fallback when no USB headset is connected")
+        try expect(wifiFallback.readiness.isReady, "Expected green Ready when Wi-Fi is on and no USB cable is plugged")
+        try expect(!wifiFallback.readiness.canConfigureUsb, "Expected no Configure button when no USB cable is plugged")
+
+        // No USB cable and Wi-Fi off -> not ready.
+        let offline = SmartTransportPolicy.resolve(
+            questUsbDevices: [],
+            selectedQuestUsbSerial: nil,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .missing,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOff,
+            runtimeActivity: .idle
+        )
+        try expect(!offline.readiness.isReady, "Expected not ready when both USB and Wi-Fi are unavailable")
+
+        // Quest 3 connected over USB -> prefers USB Network (usb_ncm).
+        let quest3Device = QuestUsbDevice(
+            serial: "2G0YC1ZF000001",
+            state: "device",
+            details: "usb:336592896X product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        try expect(quest3Device.isQuest3, "Expected Quest 3 detection")
+
+        let quest3NeedsSetup = SmartTransportPolicy.resolve(
+            questUsbDevices: [quest3Device],
+            selectedQuestUsbSerial: quest3Device.serial,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .nativeUsb,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(quest3NeedsSetup.preferredTransport == .usbNetwork, "Expected Quest 3 USB to prefer USB Network (usb_ncm)")
+        try expect(quest3NeedsSetup.usbSetupTarget == .usbNetwork, "Expected Configure target to be USB Network")
+        try expect(quest3NeedsSetup.readiness.canConfigureUsb, "Expected Configure action for Quest 3 USB Net")
+        try expect(quest3NeedsSetup.readiness.isReady, "Expected Wi-Fi failover to keep Auto Ready while USB Net is unconfigured")
+
+        let quest3Ready = SmartTransportPolicy.resolve(
+            questUsbDevices: [quest3Device],
+            selectedQuestUsbSerial: quest3Device.serial,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .nativeUsb,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetReady,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(quest3Ready.preferredTransport == .usbNetwork, "Expected Quest 3 USB Net ready preference")
+        try expect(quest3Ready.readiness.isReady, "Expected Ready when Quest 3 USB Net is configured")
+        try expect(!quest3Ready.readiness.canConfigureUsb, "Expected no Configure button when Quest 3 USB Net is already ready")
+
+        // Quest 2 / Pico connected over USB -> prefers USB ADB (usb_adb).
+        let quest2Device = QuestUsbDevice(
+            serial: "1WMHH000000001",
+            state: "device",
+            details: "usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        )
+        try expect(!quest2Device.isQuest3, "Expected Quest 2 not to match Quest 3")
+
+        let quest2NeedsReverse = SmartTransportPolicy.resolve(
+            questUsbDevices: [quest2Device],
+            selectedQuestUsbSerial: quest2Device.serial,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .nativeServer,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(quest2NeedsReverse.preferredTransport == .usbAdb, "Expected non-Quest-3 USB headset to prefer USB ADB")
+        try expect(quest2NeedsReverse.usbSetupTarget == .usbAdb, "Expected Configure target to be USB ADB")
+        try expect(quest2NeedsReverse.readiness.canConfigureUsb, "Expected Configure action for Quest 2 USB ADB")
+        try expect(quest2NeedsReverse.readiness.isReady, "Expected Wi-Fi failover to keep Auto Ready while USB reverse is unconfigured")
+
+        let quest2Ready = SmartTransportPolicy.resolve(
+            questUsbDevices: [quest2Device],
+            selectedQuestUsbSerial: quest2Device.serial,
+            selectedQuestUsbReversePorts: Set(QuestUsbBridge.reversePorts),
+            adbStatus: .nativeServer,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: false,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(quest2Ready.preferredTransport == .usbAdb, "Expected Quest 2 USB ADB ready preference")
+        try expect(quest2Ready.readiness.isReady, "Expected Ready when Quest 2 USB reverse ports are active")
+        try expect(!quest2Ready.readiness.canConfigureUsb, "Expected no Configure button when USB reverse is already configured")
+
+        // Vision Pro USB Ethernet detected -> prefers AVP USB.
+        let avpDetected = SmartTransportPolicy.resolve(
+            questUsbDevices: [],
+            selectedQuestUsbSerial: nil,
+            selectedQuestUsbReversePorts: [],
+            adbStatus: .missing,
+            isUsbSetupInProgress: false,
+            usbNetworkStatus: usbNetDisconnected,
+            isUsbNetworkSetupInProgress: false,
+            avpUsbDetected: true,
+            avpUsbLinkStatus: avpDisconnected,
+            wifiStatus: wifiOn,
+            runtimeActivity: .idle
+        )
+        try expect(avpDetected.preferredTransport == .avpUsb, "Expected Vision Pro USB Ethernet to prefer AVP USB")
+        try expect(avpDetected.readiness.isReady, "Expected Vision Pro USB Ethernet to be Ready")
+
+        // Verify HomeAppModel default .auto state uses Smart Auto instead of forcing .usbAdb red error.
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "oxrsys-home-smart-auto-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: root.appendingPathComponent("oxrsys-runtime.toml").path,
+            startBackgroundTasks: false
+        )
+        model.wifiStatus = wifiOn
+        model.adbStatus = .missing
+        model.questUsbDevices = []
+        try expect(model.mainTransportSelection == .auto, "Expected default transport selection to be .auto, not forced .usbAdb")
+        try expect(model.mainTransportReadiness.isReady, "Expected default .auto launch with Wi-Fi on to be Ready")
+
+        // Verify Dynamic Resolution USB ADB applicability helper.
+        model.serverConfig.renderDevice = .quest3
+        model.serverConfig.transport = .wifi
+        try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable on Wi-Fi")
+        model.serverConfig.transport = .usbNcm
+        try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable on USB Network")
+        model.serverConfig.transport = .usbAdb
+        try expect(model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor available on USB ADB")
+        model.serverConfig.renderDevice = .avp
+        try expect(!model.isUsbAdbApplicableForDynamicResolution, "Expected Dynamic Resolution Floor unavailable for Vision Pro")
+    }
+
+    func testNonWifiInterfaceFilteringAndHeaderDevicePresentation() throws {
+        // On a Mac Studio where en0 is wired Ethernet and en1 is Wi-Fi, en0 must NOT be dropped.
+        let candidates = [
+            MacNetworkInterfaceAddress(interface: "lo0", address: "127.0.0.1"),
+            MacNetworkInterfaceAddress(interface: "en0", address: "192.168.1.50"),
+            MacNetworkInterfaceAddress(interface: "en1", address: "192.168.1.51"),
+            MacNetworkInterfaceAddress(interface: "en17", address: "169.254.34.12"),
+        ]
+        let filtered = HomeNetworkInterfaces.filterNonWifiIPv4Addresses(candidates, wifiInterfaceName: "en1")
+        try expect(filtered.map(\.interface) == ["en0", "en17"], "Expected loopback and Wi-Fi (en1) excluded while preserving wired en0 and USB en17")
+
+        let visionProDevice = MacWifiBridge.visionProUsbDevice(from: """
+        Hardware Port: Wi-Fi
+        Device: en1
+
+        Hardware Port: Vision Pro
+        Device: en17
+        Ethernet Address: 12:f9:c3:45:1c:9d
+        """)
+        try expect(visionProDevice == "en17", "Expected Vision Pro USB device detection from hardware ports")
+
+        let quest3Activity = HomeRuntimeActivity(
+            state: .streaming,
+            transport: .usbNcm,
+            deviceType: .quest,
+            clientName: "Meta Quest 3"
+        )
+        try expect(quest3Activity.deviceDisplayName == "Quest (Meta Quest 3)", "Expected clientName alongside deviceDisplayName")
+        try expect(quest3Activity.deviceSymbolName != "visionpro", "Expected Quest not to use visionpro SF Symbol")
+
+        let avpActivity = HomeRuntimeActivity(
+            state: .streaming,
+            transport: .wifi,
+            deviceType: .visionPro,
+            clientName: "OXRSys visionOS"
+        )
+        try expect(avpActivity.deviceDisplayName == "Vision Pro (OXRSys visionOS)", "Expected Vision Pro clientName")
+        try expect(avpActivity.deviceSymbolName == "visionpro", "Expected Vision Pro SF Symbol")
+
+        try expect(
+            RenderDeviceSetting.quest3.formattedScaleReadout(0.75) == "75% (1136×1264 / eye)",
+            "Expected Quest 3 75% encoded eye resolution readout to match runtime 16px alignment"
+        )
+        try expect(
+            RenderDeviceSetting.avp.formattedScaleReadout(1.0) == "100% (3024×3360 / eye)",
+            "Expected Vision Pro 100% encoded eye resolution readout"
+        )
+        try expect(AbrModeSetting.off.displayName == "Off (Fixed)", "Expected Adaptive Quality Off label")
+        try expect(AbrModeSetting.bitrate.displayName == "Adaptive Bitrate", "Expected Adaptive Bitrate label")
+        try expect(
+            AbrModeSetting.full.displayName == "Adaptive Bitrate + Resolution (Quest USB ADB)",
+            "Expected Adaptive Bitrate + Resolution label"
+        )
+    }
+
     private func makeAppBundle(
         at appURL: URL,
         bundleIdentifier: String,

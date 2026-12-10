@@ -16,6 +16,43 @@ enum EncoderPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum PacingThreadSetting: String, CaseIterable, Identifiable {
+    case defaultPolicy = "default"
+    case realtime
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .defaultPolicy:
+            return "Default"
+        case .realtime:
+            return "Realtime"
+        }
+    }
+}
+
+enum EncoderHelperSetting: String, CaseIterable, Identifiable {
+    case auto
+    case enabled = "true"
+    case disabled = "false"
+
+    var id: String { rawValue }
+
+    static func parse(_ rawValue: String) -> EncoderHelperSetting? {
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "auto":
+            return .auto
+        case "true", "yes", "on", "1":
+            return .enabled
+        case "false", "no", "off", "0":
+            return .disabled
+        default:
+            return nil
+        }
+    }
+}
+
 enum VideoCodecSetting: String, CaseIterable, Identifiable {
     case h265
     case h264
@@ -54,6 +91,37 @@ enum RenderDeviceSetting: String, CaseIterable, Identifiable {
         case .avp:
             return "Vision Pro (3024×3360)"
         }
+    }
+
+    var baseEyeResolution: (width: Int, height: Int) {
+        switch self {
+        case .quest2:
+            return (1440, 1584)
+        case .quest3:
+            return (1512, 1680)
+        case .quest3Native:
+            return (2064, 2208)
+        case .avp:
+            return (3024, 3360)
+        }
+    }
+
+    /// Matches runtime BuildStreamLayout() 16-pixel alignment per eye.
+    func encodedEyeResolution(at scale: Double) -> (width: Int, height: Int) {
+        let clamped = min(max(scale, 0.25), 1.0)
+        let base = baseEyeResolution
+        let rawWidth = Int(Double(base.width) * clamped)
+        let rawHeight = Int(Double(base.height) * clamped)
+        let alignedWidth = max((rawWidth + 15) & ~15, 16)
+        let alignedHeight = max((rawHeight + 15) & ~15, 16)
+        return (alignedWidth, alignedHeight)
+    }
+
+    func formattedScaleReadout(_ scale: Double) -> String {
+        let clamped = min(max(scale, 0.25), 1.0)
+        let percent = Int((clamped * 100.0).rounded())
+        let eye = encodedEyeResolution(at: clamped)
+        return "\(percent)% (\(eye.width)×\(eye.height) / eye)"
     }
 }
 
@@ -158,11 +226,22 @@ enum AbrModeSetting: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .off:
-            return "Off"
+            return "Off (Fixed)"
         case .bitrate:
-            return "Bitrate"
+            return "Adaptive Bitrate"
         case .full:
-            return "Full"
+            return "Adaptive Bitrate + Resolution (Quest USB ADB)"
+        }
+    }
+
+    var descriptionText: String {
+        switch self {
+        case .off:
+            return "Keeps bitrate and encode resolution fixed."
+        case .bitrate:
+            return "Lowers bitrate automatically under congestion and recovers gradually."
+        case .full:
+            return "Also steps down encode resolution to the floor below over Quest USB ADB; falls back to Adaptive Bitrate on Wi-Fi, USB Network, and Vision Pro."
         }
     }
 }
@@ -237,6 +316,19 @@ enum RuntimeDeviceType: String {
             return "Unknown"
         }
     }
+
+    var systemImageName: String {
+        switch self {
+        case .visionPro:
+            return "visionpro"
+        case .quest, .pico:
+            return "sunglasses"
+        case .simulator:
+            return "display"
+        case .unknown:
+            return "view.3d"
+        }
+    }
 }
 
 struct HomeRuntimeStreamingStats: Equatable {
@@ -285,6 +377,7 @@ struct HomeRuntimeStreamingStats: Equatable {
     var encodedHeight: Int = 0
     var videoCodec: String = ""
     var encoderPreset: String = ""
+    var encoder10BitActive: Bool? = nil
     var foveatedEncodingPreset: String = ""
     var foveatedEncodingRequestedPreset: String = ""
     var foveatedEncodingStatus: String = ""
@@ -330,6 +423,7 @@ struct HomeRuntimeStreamingStats: Equatable {
             encodedHeight: intValue(object["encoded_height"]) ?? 0,
             videoCodec: stringValue(object["video_codec"]) ?? "",
             encoderPreset: stringValue(object["encoder_preset"]) ?? "",
+            encoder10BitActive: boolValue(object["encoder_10bit_active"]),
             foveatedEncodingPreset: stringValue(object["foveated_encoding_preset"]) ?? "",
             foveatedEncodingRequestedPreset: stringValue(object["foveated_encoding_requested_preset"]) ?? "",
             foveatedEncodingStatus: stringValue(object["foveated_encoding_status"]) ?? "",
@@ -382,6 +476,17 @@ struct HomeRuntimeStreamingStats: Equatable {
                 renderPoseFallbacksDelta: intValue(countersObject["render_pose_fallbacks_delta"]) ?? 0
             )
         )
+    }
+
+    var codecDisplayName: String {
+        let normalized = videoCodec.lowercased()
+        if normalized == "h265" || normalized == "hevc" {
+            if let encoder10BitActive {
+                return encoder10BitActive ? "HEVC 10-bit" : "HEVC 8-bit"
+            }
+            return "H265 stream"
+        }
+        return videoCodec.isEmpty ? "Encoded stream" : "\(videoCodec.uppercased()) stream"
     }
 
     private static func intValue(_ value: Any?) -> Int? {
@@ -471,7 +576,25 @@ struct HomeRuntimeActivity: Equatable {
         guard state == .streaming else {
             return "None"
         }
-        return deviceType?.displayName ?? "Unknown"
+        let baseName = deviceType?.displayName ?? "Unknown"
+        guard let trimmedClientName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmedClientName.isEmpty else {
+            return baseName
+        }
+        if trimmedClientName.caseInsensitiveCompare(baseName) == .orderedSame {
+            return baseName
+        }
+        if deviceType == nil || deviceType == .unknown {
+            return trimmedClientName
+        }
+        return "\(baseName) (\(trimmedClientName))"
+    }
+
+    var deviceSymbolName: String {
+        guard state == .streaming else {
+            return "view.3d"
+        }
+        return deviceType?.systemImageName ?? "view.3d"
     }
 
     static func read(from path: String = HomePaths.runtimeStatusPath) -> HomeRuntimeActivity {
@@ -557,7 +680,8 @@ struct HomeRuntimeActivity: Equatable {
     }
 }
 
-enum HomePrimaryTransport: String, CaseIterable, Identifiable {
+enum HomePrimaryTransport: String, CaseIterable, Identifiable, Sendable {
+    case auto
     case wifi
     case usbAdb
     case usbNetwork
@@ -567,6 +691,8 @@ enum HomePrimaryTransport: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .auto:
+            return "Auto"
         case .wifi:
             return "WiFi"
         case .usbAdb:
@@ -580,6 +706,8 @@ enum HomePrimaryTransport: String, CaseIterable, Identifiable {
 
     var configTransport: StreamingTransportSetting {
         switch self {
+        case .auto:
+            return .auto
         case .wifi:
             return .wifi
         case .usbAdb:
@@ -623,35 +751,58 @@ struct MacWifiStatus: Equatable {
 
 enum MacWifiBridge {
     static func status() -> MacWifiStatus {
+        networkProbe().wifi
+    }
+
+    static func networkProbe() -> (wifi: MacWifiStatus, avpUsbDetected: Bool) {
         do {
             let hardwareOutput = try Shell.run("/usr/sbin/networksetup", ["-listallhardwareports"])
+            let avpUsbDetected: Bool
+            if let avpDevice = visionProUsbDevice(from: hardwareOutput) {
+                avpUsbDetected = AVPUSBEthernetLink.isUsbAttachedInterface(avpDevice)
+            } else {
+                avpUsbDetected = false
+            }
+
             guard let device = wifiDevice(from: hardwareOutput) else {
-                return MacWifiStatus(
-                    interfaceName: nil,
-                    isPoweredOn: nil,
-                    message: "No WiFi interface found."
+                return (
+                    wifi: MacWifiStatus(
+                        interfaceName: nil,
+                        isPoweredOn: nil,
+                        message: "No WiFi interface found."
+                    ),
+                    avpUsbDetected: avpUsbDetected
                 )
             }
 
             let powerOutput = try Shell.run("/usr/sbin/networksetup", ["-getairportpower", device])
             guard let poweredOn = parsePowerOutput(powerOutput) else {
-                return MacWifiStatus(
-                    interfaceName: device,
-                    isPoweredOn: nil,
-                    message: "WiFi status unavailable for \(device)."
+                return (
+                    wifi: MacWifiStatus(
+                        interfaceName: device,
+                        isPoweredOn: nil,
+                        message: "WiFi status unavailable for \(device)."
+                    ),
+                    avpUsbDetected: avpUsbDetected
                 )
             }
 
-            return MacWifiStatus(
-                interfaceName: device,
-                isPoweredOn: poweredOn,
-                message: poweredOn ? "WiFi is on on \(device)." : "WiFi is off on \(device)."
+            return (
+                wifi: MacWifiStatus(
+                    interfaceName: device,
+                    isPoweredOn: poweredOn,
+                    message: poweredOn ? "WiFi is on on \(device)." : "WiFi is off on \(device)."
+                ),
+                avpUsbDetected: avpUsbDetected
             )
         } catch {
-            return MacWifiStatus(
-                interfaceName: nil,
-                isPoweredOn: nil,
-                message: "WiFi status unavailable: \(error.localizedDescription)"
+            return (
+                wifi: MacWifiStatus(
+                    interfaceName: nil,
+                    isPoweredOn: nil,
+                    message: "WiFi status unavailable: \(error.localizedDescription)"
+                ),
+                avpUsbDetected: false
             )
         }
     }
@@ -666,6 +817,23 @@ enum MacWifiBridge {
             } else if line.hasPrefix("Device:"),
                       let currentPort,
                       isWifiPortName(currentPort) {
+                return String(line.dropFirst("Device:".count))
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    static func visionProUsbDevice(from output: String) -> String? {
+        var currentPort: String?
+        for rawLine in output.split(whereSeparator: { $0.isNewline }) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Hardware Port:") {
+                currentPort = String(line.dropFirst("Hardware Port:".count))
+                    .trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Device:"),
+                      let currentPort,
+                      currentPort.lowercased().contains("vision pro") {
                 return String(line.dropFirst("Device:".count))
                     .trimmingCharacters(in: .whitespaces)
             }
@@ -692,6 +860,333 @@ enum MacWifiBridge {
         return normalized.contains("wi-fi") ||
                normalized.contains("wifi") ||
                normalized.contains("airport")
+    }
+}
+
+struct MacNetworkInterfaceAddress: Identifiable, Equatable, Sendable {
+    let id: String
+    let interface: String
+    let address: String
+
+    init(interface: String, address: String) {
+        self.id = "\(interface)-\(address)"
+        self.interface = interface
+        self.address = address
+    }
+}
+
+enum HomeNetworkInterfaces {
+    /// Returns active IPv4 addresses on non-loopback, non-Wi-Fi local interfaces.
+    static func nonWifiIPv4Addresses(wifiInterfaceName: String?) -> [MacNetworkInterfaceAddress] {
+        var candidates: [MacNetworkInterfaceAddress] = []
+        var interfaceList: UnsafeMutablePointer<ifaddrs>?
+
+        guard getifaddrs(&interfaceList) == 0, let firstInterface = interfaceList else {
+            return []
+        }
+        defer {
+            freeifaddrs(interfaceList)
+        }
+
+        for pointer in sequence(first: firstInterface, next: { $0.pointee.ifa_next }) {
+            let interface = pointer.pointee
+            let flags = interface.ifa_flags
+            guard (flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING),
+                  (flags & UInt32(IFF_LOOPBACK)) == 0,
+                  let socketAddress = interface.ifa_addr,
+                  socketAddress.pointee.sa_family == UInt8(AF_INET) else {
+                continue
+            }
+
+            let interfaceName = String(cString: interface.ifa_name)
+            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let result = getnameinfo(
+                socketAddress,
+                socklen_t(socketAddress.pointee.sa_len),
+                &hostname,
+                socklen_t(hostname.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            )
+            guard result == 0 else { continue }
+            let address = String(cString: hostname)
+            candidates.append(MacNetworkInterfaceAddress(interface: interfaceName, address: address))
+        }
+
+        return filterNonWifiIPv4Addresses(candidates, wifiInterfaceName: wifiInterfaceName)
+    }
+
+    /// Excludes loopback and the detected Wi-Fi interface instead of hardcoding en0.
+    static func filterNonWifiIPv4Addresses(
+        _ candidates: [MacNetworkInterfaceAddress],
+        wifiInterfaceName: String?
+    ) -> [MacNetworkInterfaceAddress] {
+        var seen = Set<String>()
+        var filtered: [MacNetworkInterfaceAddress] = []
+        for candidate in candidates {
+            // Exclude loopback and the detected Wi-Fi interface.
+            if candidate.interface.hasPrefix("lo") {
+                continue
+            }
+            if let wifiInterfaceName, !wifiInterfaceName.isEmpty, candidate.interface == wifiInterfaceName {
+                continue
+            }
+            if seen.insert(candidate.id).inserted {
+                filtered.append(candidate)
+            }
+        }
+        return filtered.sorted {
+            if $0.interface == $1.interface {
+                return $0.address < $1.address
+            }
+            return $0.interface < $1.interface
+        }
+    }
+}
+
+struct SmartTransportResolution: Equatable, Sendable {
+    var preferredTransport: HomePrimaryTransport
+    var readiness: HomeTransportReadiness
+    var usbSetupTarget: HomePrimaryTransport?
+}
+
+enum SmartTransportPolicy {
+    /// Resolves Smart Auto transport priority (USB preferred when plugged in, with Wi-Fi fallback).
+    static func resolve(
+        questUsbDevices: [QuestUsbDevice],
+        selectedQuestUsbSerial: String?,
+        selectedQuestUsbReversePorts: Set<Int>,
+        adbStatus: HomeAdbStatus,
+        isUsbSetupInProgress: Bool,
+        usbNetworkStatus: QuestUsbNetworkStatus,
+        isUsbNetworkSetupInProgress: Bool,
+        avpUsbDetected: Bool,
+        avpUsbLinkStatus: AVPUSBLinkStatus,
+        wifiStatus: MacWifiStatus,
+        runtimeActivity: HomeRuntimeActivity
+    ) -> SmartTransportResolution {
+        if runtimeActivity.state == .streaming {
+            switch runtimeActivity.transport {
+            case .usbNcm:
+                return SmartTransportResolution(
+                    preferredTransport: .usbNetwork,
+                    readiness: HomeTransportReadiness(
+                        isReady: true,
+                        message: "Auto: streaming over USB Network (Wi-Fi fallback enabled)."
+                    ),
+                    usbSetupTarget: nil
+                )
+            case .usbAdb:
+                return SmartTransportResolution(
+                    preferredTransport: .usbAdb,
+                    readiness: HomeTransportReadiness(
+                        isReady: true,
+                        message: "Auto: streaming over USB ADB (Wi-Fi fallback enabled)."
+                    ),
+                    usbSetupTarget: nil
+                )
+            case .avpUsb:
+                return SmartTransportResolution(
+                    preferredTransport: .avpUsb,
+                    readiness: HomeTransportReadiness(
+                        isReady: true,
+                        message: "Auto: streaming over Vision Pro USB (Wi-Fi fallback enabled)."
+                    ),
+                    usbSetupTarget: nil
+                )
+            case .wifi, nil:
+                return SmartTransportResolution(
+                    preferredTransport: .wifi,
+                    readiness: HomeTransportReadiness(
+                        isReady: true,
+                        message: "Auto: streaming over Wi-Fi (plug in USB to prioritize wired)."
+                    ),
+                    usbSetupTarget: nil
+                )
+            }
+        }
+
+        let usableDevices = questUsbDevices.filter(\.isUsable)
+        let hasQuest3Usb = usbNetworkStatus.isReady
+            || usbNetworkStatus.interfaceName != nil
+            || usableDevices.contains(where: \.isQuest3)
+        let hasOtherUsbHeadset = !usableDevices.isEmpty && !hasQuest3Usb
+        let hasAvpUsb = avpUsbDetected || avpUsbLinkStatus.isReachable
+        let wifiReady = wifiStatus.isPoweredOn == true
+
+        if hasQuest3Usb {
+            if isUsbNetworkSetupInProgress {
+                return SmartTransportResolution(
+                    preferredTransport: .usbNetwork,
+                    readiness: HomeTransportReadiness(
+                        isReady: false,
+                        message: "Setting up the USB network. If macOS asks to allow the accessory, click Allow."
+                    ),
+                    usbSetupTarget: .usbNetwork
+                )
+            }
+            if usbNetworkStatus.isReady {
+                let message = wifiReady
+                    ? "Auto (USB Net): \(usbNetworkStatus.message) Wi-Fi fallback ready."
+                    : "Auto (USB Net): \(usbNetworkStatus.message)"
+                return SmartTransportResolution(
+                    preferredTransport: .usbNetwork,
+                    readiness: HomeTransportReadiness(isReady: true, message: message),
+                    usbSetupTarget: nil
+                )
+            }
+            let message = wifiReady
+                ? "Auto: Quest 3 on USB — click Configure for USB Net (Wi-Fi fallback ready)."
+                : "Auto: Quest 3 on USB — click Configure for USB Net or turn on Wi-Fi."
+            return SmartTransportResolution(
+                preferredTransport: .usbNetwork,
+                readiness: HomeTransportReadiness(
+                    isReady: wifiReady,
+                    message: message,
+                    canConfigureUsb: true
+                ),
+                usbSetupTarget: .usbNetwork
+            )
+        }
+
+        if hasOtherUsbHeadset {
+            if isUsbSetupInProgress {
+                return SmartTransportResolution(
+                    preferredTransport: .usbAdb,
+                    readiness: HomeTransportReadiness(
+                        isReady: false,
+                        message: "Configuring USB ADB reverse..."
+                    ),
+                    usbSetupTarget: .usbAdb
+                )
+            }
+
+            let activeSerial = selectedQuestUsbSerial.flatMap { serial in
+                usableDevices.contains(where: { $0.serial == serial }) ? serial : nil
+            } ?? (usableDevices.count == 1 ? usableDevices.first?.serial : nil)
+            let expectedPorts = Set(QuestUsbBridge.reversePorts)
+
+            if let activeSerial, expectedPorts.isSubset(of: selectedQuestUsbReversePorts) {
+                let message = wifiReady
+                    ? "Auto (USB ADB): reverse ready for \(activeSerial) (Wi-Fi fallback ready)."
+                    : "Auto (USB ADB): reverse ready for \(activeSerial)."
+                return SmartTransportResolution(
+                    preferredTransport: .usbAdb,
+                    readiness: HomeTransportReadiness(isReady: true, message: message),
+                    usbSetupTarget: nil
+                )
+            }
+
+            if !adbStatus.isAvailable {
+                let message = wifiReady
+                    ? "Auto: USB headset detected; install adb for USB reverse (Wi-Fi fallback ready)."
+                    : adbStatus.message
+                return SmartTransportResolution(
+                    preferredTransport: .usbAdb,
+                    readiness: HomeTransportReadiness(isReady: wifiReady, message: message),
+                    usbSetupTarget: nil
+                )
+            }
+
+            if activeSerial == nil {
+                let message = wifiReady
+                    ? "Auto: multiple USB headsets found; select one in Settings for USB ADB (Wi-Fi fallback ready)."
+                    : "Multiple USB headsets found; select one in Settings or turn on Wi-Fi."
+                return SmartTransportResolution(
+                    preferredTransport: .usbAdb,
+                    readiness: HomeTransportReadiness(isReady: wifiReady, message: message),
+                    usbSetupTarget: nil
+                )
+            }
+
+            let message = wifiReady
+                ? "Auto: USB headset detected — click Configure for USB ADB (Wi-Fi fallback ready)."
+                : "Auto: USB headset detected — click Configure for USB ADB or turn on Wi-Fi."
+            return SmartTransportResolution(
+                preferredTransport: .usbAdb,
+                readiness: HomeTransportReadiness(
+                    isReady: wifiReady,
+                    message: message,
+                    canConfigureUsb: true
+                ),
+                usbSetupTarget: .usbAdb
+            )
+        }
+
+        if hasAvpUsb {
+            if avpUsbLinkStatus.isReachable {
+                let message = wifiReady
+                    ? "Auto (AVP USB): \(avpUsbLinkStatus.message) Wi-Fi fallback ready."
+                    : "Auto (AVP USB): \(avpUsbLinkStatus.message)"
+                return SmartTransportResolution(
+                    preferredTransport: .avpUsb,
+                    readiness: HomeTransportReadiness(isReady: true, message: message),
+                    usbSetupTarget: nil
+                )
+            }
+            let message = wifiReady
+                ? "Auto (AVP USB): Vision Pro USB Ethernet detected (Wi-Fi fallback ready)."
+                : "Auto (AVP USB): Vision Pro USB Ethernet detected."
+            return SmartTransportResolution(
+                preferredTransport: .avpUsb,
+                readiness: HomeTransportReadiness(isReady: true, message: message),
+                usbSetupTarget: nil
+            )
+        }
+
+        let wifiInterfaceSuffix = wifiStatus.interfaceName.map { " on \($0)" } ?? ""
+        if !questUsbDevices.isEmpty {
+            if wifiReady {
+                return SmartTransportResolution(
+                    preferredTransport: .wifi,
+                    readiness: HomeTransportReadiness(
+                        isReady: true,
+                        message: "Auto (Wi-Fi): ready\(wifiInterfaceSuffix). Authorize USB debugging in headset for wired USB."
+                    ),
+                    usbSetupTarget: nil
+                )
+            }
+            return SmartTransportResolution(
+                preferredTransport: .wifi,
+                readiness: HomeTransportReadiness(
+                    isReady: false,
+                    message: "Authorize USB debugging in the headset, or turn on Wi-Fi."
+                ),
+                usbSetupTarget: nil
+            )
+        }
+
+        if wifiReady {
+            return SmartTransportResolution(
+                preferredTransport: .wifi,
+                readiness: HomeTransportReadiness(
+                    isReady: true,
+                    message: "Auto (Wi-Fi): ready\(wifiInterfaceSuffix). Plug in USB anytime for wired priority."
+                ),
+                usbSetupTarget: nil
+            )
+        }
+
+        if wifiStatus.isPoweredOn == false {
+            return SmartTransportResolution(
+                preferredTransport: .wifi,
+                readiness: HomeTransportReadiness(
+                    isReady: false,
+                    message: "Auto: \(wifiStatus.message) Turn on Wi-Fi or connect a headset over USB."
+                ),
+                usbSetupTarget: nil
+            )
+        }
+
+        return SmartTransportResolution(
+            preferredTransport: .wifi,
+            readiness: HomeTransportReadiness(
+                isReady: false,
+                message: "Auto: no USB headset detected. \(wifiStatus.message)"
+            ),
+            usbSetupTarget: nil
+        )
     }
 }
 
@@ -777,6 +1272,15 @@ struct QuestUsbDevice: Identifiable, Equatable, Sendable {
 
     var id: String { serial }
     nonisolated var isUsable: Bool { state == "device" }
+    nonisolated var isQuest3: Bool {
+        let normalized = details.lowercased()
+        return normalized.contains("quest_3")
+            || normalized.contains("quest 3")
+            || normalized.contains("device:eureka")
+            || normalized.contains("product:eureka")
+            || normalized.contains("device:panther")
+            || normalized.contains("product:panther")
+    }
     nonisolated var displayName: String {
         if details.isEmpty {
             return "\(serial) (\(state))"

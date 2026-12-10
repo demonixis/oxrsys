@@ -17,6 +17,11 @@ struct OXRSysServerConfig: Equatable {
     var videoCodec: VideoCodecSetting = .h265
     var encoderPreset: EncoderPreset = .balanced
     var encoder10Bit = false
+    var pacingThread: PacingThreadSetting = .defaultPolicy
+    var sendPacingMs = 0.0
+    var sendPacingKeyframeMs = 0.0
+    var encoderHelper: EncoderHelperSetting = .auto
+    var encoderHelperPath = ""
     var transport: StreamingTransportSetting = .auto
     var foveatedEncodingPreset: FoveationPresetSetting = .off
     var clientFoveationPreset: ClientFoveationPresetSetting = .auto
@@ -28,6 +33,7 @@ struct OXRSysServerConfig: Equatable {
     var appAlphaBlendPassthrough = false
     var occlusionMode: OcclusionModeSetting = .off
     var headsetAudio = false
+    var stageHeightOffsetM = 0.0
     var spatialEnabled = false
     var spatialAnchors = false
     var spatialScene = false
@@ -81,6 +87,21 @@ struct OXRSysServerConfig: Equatable {
     # Encode HEVC Main10 for capable H.265 clients. H.264 remains 8-bit.
     encoder_10bit = false
 
+    # Scheduling of the app thread waiting in xrWaitFrame: "default" or "realtime".
+    pacing_thread = "default"
+
+    # UDP video pacing window in ms (0-10, 0 = burst). Applies to Wi-Fi and usb_ncm.
+    send_pacing_ms = 0.00
+
+    # Keyframe UDP pacing window in ms (0-20, 0 = twice send_pacing_ms).
+    send_pacing_keyframe_ms = 0.00
+
+    # Out-of-process native-arm64 hardware encoder helper: "auto", "true", or "false".
+    encoder_helper = "auto"
+
+    # Optional path to oxrsys-encoder-helper (empty = next to runtime dylib).
+    encoder_helper_path = ""
+
     # Streaming transport: "auto", "wifi", "usb_adb", "usb_ncm".
     transport = "auto"
 
@@ -119,6 +140,9 @@ struct OXRSysServerConfig: Equatable {
     # a platform capture/playback path is attached.
     headset_audio = false
 
+    # Manual floor-height offset in meters (-1.0 to 1.0) for STAGE and LOCAL_FLOOR spaces.
+    stage_height_offset_m = 0.00
+
     [spatial]
     # Spatial features stay disabled unless the headset client and runtime path support them.
     enabled = false
@@ -134,6 +158,11 @@ struct OXRSysServerConfig: Equatable {
     # Requires adb in PATH and a connected device.
     quest_logcat = false
     """
+
+    mutating func clampScaleInvariants() {
+        resolutionScale = min(max(resolutionScale, 0.25), 1.0)
+        dynamicResolutionMinScale = min(max(dynamicResolutionMinScale, 0.25), resolutionScale)
+    }
 
     static func parse(from text: String) -> OXRSysServerConfig {
         var config = OXRSysServerConfig()
@@ -168,6 +197,22 @@ struct OXRSysServerConfig: Equatable {
         }
         if let value = boolValue("encoder_10bit", in: text) {
             config.encoder10Bit = value
+        }
+        if let value = stringValue("pacing_thread", in: text) {
+            config.pacingThread = PacingThreadSetting(rawValue: value) ?? .defaultPolicy
+        }
+        if let value = doubleValue("send_pacing_ms", in: text), value.isFinite {
+            config.sendPacingMs = min(max(value, 0.0), 10.0)
+        }
+        if let value = doubleValue("send_pacing_keyframe_ms", in: text), value.isFinite {
+            config.sendPacingKeyframeMs = min(max(value, 0.0), 20.0)
+        }
+        if let value = stringValue("encoder_helper", in: text),
+           let helper = EncoderHelperSetting.parse(value) {
+            config.encoderHelper = helper
+        }
+        if let value = stringValue("encoder_helper_path", in: text) {
+            config.encoderHelperPath = value
         }
         if let value = stringValue("transport", in: text), let transport = StreamingTransportSetting(rawValue: value) {
             config.transport = transport
@@ -204,6 +249,9 @@ struct OXRSysServerConfig: Equatable {
         if let value = boolValue("headset_audio", in: text) {
             config.headsetAudio = value
         }
+        if let value = doubleValue("stage_height_offset_m", in: text), value.isFinite, value >= -1.0, value <= 1.0 {
+            config.stageHeightOffsetM = value
+        }
         if let value = boolValue("enabled", in: text) {
             config.spatialEnabled = value
         }
@@ -223,10 +271,14 @@ struct OXRSysServerConfig: Equatable {
             config.questLogcat = value
         }
 
+        config.clampScaleInvariants()
         return config
     }
 
     func merged(into currentText: String) -> String {
+        var normalized = self
+        normalized.clampScaleInvariants()
+
         var text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty {
             text = Self.defaultText
@@ -235,39 +287,45 @@ struct OXRSysServerConfig: Equatable {
 
         let sectionValues: [(name: String, keys: [(key: String, value: String)])] = [
             ("general", [
-                ("runtime_enabled", boolString(runtimeEnabled)),
+                ("runtime_enabled", boolString(normalized.runtimeEnabled)),
             ]),
             ("streaming", [
-                ("bitrate_mbps", "\(bitrateMbps)"),
-                ("refresh_rate_hz", "\(refreshRateHz)"),
-                ("resolution_scale", decimalString(resolutionScale)),
-                ("dynamic_resolution_min_scale", decimalString(dynamicResolutionMinScale)),
-                ("render_device", "\"\(renderDevice.rawValue)\""),
-                ("keyframe_interval_sec", "\(keyframeIntervalSec)"),
-                ("video_codec", "\"\(videoCodec.rawValue)\""),
-                ("encoder_preset", "\"\(encoderPreset.rawValue)\""),
-                ("encoder_10bit", boolString(encoder10Bit)),
-                ("transport", "\"\(transport.rawValue)\""),
-                ("foveated_encoding_preset", "\"\(foveatedEncodingPreset.rawValue)\""),
-                ("client_foveation_preset", "\"\(clientFoveationPreset.rawValue)\""),
-                ("client_upscaling", boolString(clientUpscaling)),
-                ("client_sharpening", decimalString(clientSharpening)),
-                ("client_reprojection", "\"\(clientReprojection.rawValue)\""),
-                ("abr_mode", "\"\(abrMode.rawValue)\""),
-                ("passthrough_enabled", boolString(passthroughEnabled)),
-                ("app_alpha_blend_passthrough", boolString(appAlphaBlendPassthrough)),
-                ("occlusion_mode", "\"\(occlusionMode.rawValue)\""),
-                ("headset_audio", boolString(headsetAudio)),
+                ("bitrate_mbps", "\(normalized.bitrateMbps)"),
+                ("refresh_rate_hz", "\(normalized.refreshRateHz)"),
+                ("resolution_scale", decimalString(normalized.resolutionScale)),
+                ("dynamic_resolution_min_scale", decimalString(normalized.dynamicResolutionMinScale)),
+                ("render_device", "\"\(normalized.renderDevice.rawValue)\""),
+                ("keyframe_interval_sec", "\(normalized.keyframeIntervalSec)"),
+                ("video_codec", "\"\(normalized.videoCodec.rawValue)\""),
+                ("encoder_preset", "\"\(normalized.encoderPreset.rawValue)\""),
+                ("encoder_10bit", boolString(normalized.encoder10Bit)),
+                ("pacing_thread", "\"\(normalized.pacingThread.rawValue)\""),
+                ("send_pacing_ms", decimalString(min(max(normalized.sendPacingMs, 0.0), 10.0))),
+                ("send_pacing_keyframe_ms", decimalString(min(max(normalized.sendPacingKeyframeMs, 0.0), 20.0))),
+                ("encoder_helper", "\"\(normalized.encoderHelper.rawValue)\""),
+                ("encoder_helper_path", "\"\(normalized.encoderHelperPath)\""),
+                ("transport", "\"\(normalized.transport.rawValue)\""),
+                ("foveated_encoding_preset", "\"\(normalized.foveatedEncodingPreset.rawValue)\""),
+                ("client_foveation_preset", "\"\(normalized.clientFoveationPreset.rawValue)\""),
+                ("client_upscaling", boolString(normalized.clientUpscaling)),
+                ("client_sharpening", decimalString(normalized.clientSharpening)),
+                ("client_reprojection", "\"\(normalized.clientReprojection.rawValue)\""),
+                ("abr_mode", "\"\(normalized.abrMode.rawValue)\""),
+                ("passthrough_enabled", boolString(normalized.passthroughEnabled)),
+                ("app_alpha_blend_passthrough", boolString(normalized.appAlphaBlendPassthrough)),
+                ("occlusion_mode", "\"\(normalized.occlusionMode.rawValue)\""),
+                ("headset_audio", boolString(normalized.headsetAudio)),
+                ("stage_height_offset_m", decimalString(min(max(normalized.stageHeightOffsetM, -1.0), 1.0))),
             ]),
             ("spatial", [
-                ("enabled", boolString(spatialEnabled)),
-                ("anchors", boolString(spatialAnchors)),
-                ("scene", boolString(spatialScene)),
-                ("persistence", boolString(spatialPersistence)),
+                ("enabled", boolString(normalized.spatialEnabled)),
+                ("anchors", boolString(normalized.spatialAnchors)),
+                ("scene", boolString(normalized.spatialScene)),
+                ("persistence", boolString(normalized.spatialPersistence)),
             ]),
             ("logging", [
-                ("file_logging", boolString(fileLogging)),
-                ("quest_logcat", boolString(questLogcat)),
+                ("file_logging", boolString(normalized.fileLogging)),
+                ("quest_logcat", boolString(normalized.questLogcat)),
             ]),
         ]
 
@@ -279,10 +337,18 @@ struct OXRSysServerConfig: Equatable {
     }
 }
 
+private func strippingInlineComment(_ value: String) -> String {
+    if let commentIndex = value.firstIndex(of: "#") {
+        return String(value[..<commentIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return value.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 private func boolValue(_ key: String, in text: String) -> Bool? {
-    guard let value = rawValue(key, in: text)?.lowercased() else {
+    guard let raw = rawValue(key, in: text) else {
         return nil
     }
+    let value = strippingInlineComment(raw).lowercased()
     if ["true", "1", "yes"].contains(value) {
         return true
     }
@@ -293,27 +359,30 @@ private func boolValue(_ key: String, in text: String) -> Bool? {
 }
 
 private func intValue(_ key: String, in text: String) -> Int? {
-    guard let value = rawValue(key, in: text) else {
+    guard let raw = rawValue(key, in: text) else {
         return nil
     }
-    return Int(value)
+    return Int(strippingInlineComment(raw))
 }
 
 private func doubleValue(_ key: String, in text: String) -> Double? {
-    guard let value = rawValue(key, in: text) else {
+    guard let raw = rawValue(key, in: text) else {
         return nil
     }
-    return Double(value)
+    return Double(strippingInlineComment(raw))
 }
 
 private func stringValue(_ key: String, in text: String) -> String? {
     guard let value = rawValue(key, in: text) else {
         return nil
     }
-    if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 {
-        return String(value.dropFirst().dropLast())
+    if value.hasPrefix("\"") {
+        let rest = value.dropFirst()
+        if let closingQuote = rest.firstIndex(of: "\"") {
+            return String(rest[..<closingQuote])
+        }
     }
-    return value
+    return strippingInlineComment(value)
 }
 
 private func rawValue(_ key: String, in text: String) -> String? {
@@ -330,7 +399,8 @@ private func rawValue(_ key: String, in text: String) -> String? {
 }
 
 private func decimalString(_ value: Double) -> String {
-    String(format: "%.2f", value)
+    let normalized = abs(value) < 0.0005 ? 0.0 : value
+    return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), normalized)
 }
 
 private func boolString(_ value: Bool) -> String {

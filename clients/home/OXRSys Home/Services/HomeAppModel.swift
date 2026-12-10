@@ -65,6 +65,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var isUsbSetupInProgress = false
     @Published var usbNetworkStatus = QuestUsbNetworkStatus.unknown
     @Published var isUsbNetworkSetupInProgress = false
+    @Published var isAvpUsbInterfaceDetected = false
     @Published var runtimeActivity = HomeRuntimeActivity.idle
     @Published private(set) var runtimeStatsHistory: [HomeRuntimeStreamingStats] = []
     @Published private(set) var activeLaunchedAppID: String?
@@ -72,11 +73,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var errorMessage: String?
 
     private let fileManager = FileManager.default
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let customConfigFilePath: String?
     private let runtimeManifestPathKey = "runtimeManifestPath"
     private let adbModeKey = "adbMode"
     private let customAdbPathKey = "customAdbPath"
-    let avpUsbLink = AVPUSBEthernetLinkModel()
+    let avpUsbLink: AVPUSBEthernetLinkModel
     private var avpUsbLinkObserver: AnyCancellable?
     private let launcherScanner = LauncherAppScanner()
     private let maxLogCharacters = 30_000
@@ -98,14 +100,18 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private var hasPresentedRuntimeSetupGuidanceThisLaunch = false
     private let maxRuntimeStatsSamples = 60
 
-    init() {
+    init(
+        defaults: UserDefaults = .standard,
+        configFilePath: String? = nil,
+        startBackgroundTasks: Bool = true
+    ) {
+        self.defaults = defaults
+        self.customConfigFilePath = configFilePath
+        self.avpUsbLink = AVPUSBEthernetLinkModel(defaults: defaults)
         runtimeManifestPath = defaults.string(forKey: runtimeManifestPathKey) ?? SourceDefaults.defaultRuntimeManifestPath()
         customAdbPath = defaults.string(forKey: customAdbPathKey) ?? ""
         avpUsbLinkObserver = avpUsbLink.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
-        }
-        if avpUsbLink.isSelected {
-            mainTransportOverride = .avpUsb
         }
         if let rawMode = defaults.string(forKey: adbModeKey),
            let storedMode = HomeAdbMode(rawValue: rawMode) {
@@ -113,12 +119,16 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         } else if !customAdbPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             adbMode = .custom
         }
-        loadAll()
-        if mainTransportSelection == .avpUsb {
-            testAvpUsbConnection()
+        if startBackgroundTasks {
+            loadAll()
+            if mainTransportSelection == .avpUsb {
+                testAvpUsbConnection()
+            }
+            configureUsbOnStartupIfNeeded()
+            startPolling()
+        } else {
+            loadConfigFromDisk()
         }
-        configureUsbOnStartupIfNeeded()
-        startPolling()
     }
 
     deinit {
@@ -130,7 +140,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     var configFilePath: String {
-        HomePaths.configFilePath
+        customConfigFilePath ?? HomePaths.configFilePath
     }
 
     var activeRuntimePath: String {
@@ -192,34 +202,71 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         if let mainTransportOverride {
             return mainTransportOverride
         }
-        if runtimeActivity.state == .streaming {
-            switch runtimeActivity.transport {
-            case .wifi:
-                return .wifi
-            case .usbAdb:
-                return .usbAdb
-            case .usbNcm:
-                return .usbNetwork
-            case .avpUsb:
-                return .avpUsb
-            case nil:
-                break
-            }
+        if avpUsbLink.isSelected && serverConfig.transport == .auto {
+            return .avpUsb
         }
         switch serverConfig.transport {
+        case .auto:
+            return .auto
         case .wifi:
             return .wifi
         case .usbAdb:
             return .usbAdb
         case .usbNcm:
             return .usbNetwork
+        }
+    }
+
+    var smartTransportResolution: SmartTransportResolution {
+        SmartTransportPolicy.resolve(
+            questUsbDevices: questUsbDevices,
+            selectedQuestUsbSerial: selectedQuestUsbSerial,
+            selectedQuestUsbReversePorts: selectedQuestUsbReversePorts,
+            adbStatus: adbStatus,
+            isUsbSetupInProgress: isUsbSetupInProgress,
+            usbNetworkStatus: usbNetworkStatus,
+            isUsbNetworkSetupInProgress: isUsbNetworkSetupInProgress,
+            avpUsbDetected: isAvpUsbInterfaceDetected,
+            avpUsbLinkStatus: avpUsbLink.status,
+            wifiStatus: wifiStatus,
+            runtimeActivity: runtimeActivity
+        )
+    }
+
+    var isUsbAdbApplicableForDynamicResolution: Bool {
+        guard serverConfig.renderDevice != .avp else {
+            return false
+        }
+        switch mainTransportSelection {
+        case .usbAdb:
+            return true
         case .auto:
-            return .usbAdb
+            let preferred = smartTransportResolution.preferredTransport
+            return preferred != .usbNetwork && preferred != .avpUsb
+        case .wifi, .usbNetwork, .avpUsb:
+            return false
+        }
+    }
+
+    var isQuestWifiBitrateCapApplicable: Bool {
+        guard serverConfig.renderDevice != .avp,
+              serverConfig.bitrateMbps > 100 else {
+            return false
+        }
+        switch mainTransportSelection {
+        case .wifi:
+            return true
+        case .auto:
+            return smartTransportResolution.preferredTransport == .wifi
+        case .usbAdb, .usbNetwork, .avpUsb:
+            return false
         }
     }
 
     var mainTransportReadiness: HomeTransportReadiness {
         switch mainTransportSelection {
+        case .auto:
+            return smartTransportResolution.readiness
         case .wifi:
             return HomeTransportReadiness(
                 isReady: wifiStatus.isPoweredOn == true,
@@ -402,8 +449,27 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 lastKnownConfigModificationDate = nil
             }
             serverConfig = OXRSysServerConfig.parse(from: currentConfigText)
+            syncTransportSelectionWithConfig()
         } catch {
             errorMessage = "Failed to load config: \(error.localizedDescription)"
+        }
+    }
+
+    private func syncTransportSelectionWithConfig() {
+        if serverConfig.transport != .auto {
+            if avpUsbLink.isSelected {
+                avpUsbLink.cancelPendingTest()
+                avpUsbLink.setSelected(false)
+            }
+            if !isUsbSetupInProgress && !isUsbNetworkSetupInProgress,
+               let override = mainTransportOverride,
+               override.configTransport != serverConfig.transport {
+                mainTransportOverride = nil
+            }
+        } else if !isUsbSetupInProgress && !isUsbNetworkSetupInProgress {
+            if mainTransportOverride == .wifi {
+                mainTransportOverride = nil
+            }
         }
     }
 
@@ -423,6 +489,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func updateStreamingConfig(_ update: (inout OXRSysServerConfig) -> Void) {
         update(&serverConfig)
+        serverConfig.clampScaleInvariants()
         scheduleStructuredConfigAutosave()
     }
 
@@ -437,8 +504,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func resetStreamingConfigToDefaults() {
         configAutosaveTask?.cancel()
+        avpUsbLink.cancelPendingTest()
+        avpUsbLink.setSelected(false)
+        mainTransportOverride = nil
         serverConfig = OXRSysServerConfig()
         saveStructuredConfig(statusMessage: "Restored default streaming configuration.")
+        refreshTransportHealth(force: true)
     }
 
     func revealRuntimeLogsDirectory() {
@@ -477,11 +548,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             return
         }
         lastTransportHealthRefreshDate = now
-        wifiStatus = MacWifiBridge.status()
+        let networkProbe = MacWifiBridge.networkProbe()
+        wifiStatus = networkProbe.wifi
+        isAvpUsbInterfaceDetected = networkProbe.avpUsbDetected
         if !isUsbSetupInProgress {
             startUsbTransportRefresh(showCheckingStatus: force)
         }
-        if mainTransportSelection == .usbNetwork && !isUsbNetworkSetupInProgress {
+        if (mainTransportSelection == .usbNetwork || mainTransportSelection == .auto) && !isUsbNetworkSetupInProgress {
             startUsbNetworkRefresh()
         }
         // AVP USB is not polled. While the link is reachable it is re-checked silently so a
@@ -502,6 +575,26 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func configureQuestUsbNetwork() {
         startUsbNetworkSetup(persistTransportOnSuccess: mainTransportSelection == .usbNetwork)
+    }
+
+    func configurePreferredUsbTransport() {
+        switch mainTransportSelection {
+        case .usbNetwork:
+            configureQuestUsbNetwork()
+        case .usbAdb:
+            configureQuestUsbReverse()
+        case .auto:
+            switch smartTransportResolution.usbSetupTarget {
+            case .usbNetwork:
+                startUsbNetworkSetup(persistTransportOnSuccess: false)
+            case .usbAdb:
+                startUsbTransportSetup(requireSelectedDevice: false, persistTransportOnSuccess: false)
+            default:
+                break
+            }
+        case .wifi, .avpUsb:
+            break
+        }
     }
 
     func restoreQuestUsbMode() {
@@ -551,7 +644,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             return
         }
 
-        mainTransportOverride = selection
+        mainTransportOverride = nil
         // AVP USB selects nothing in the runtime: the config falls back to auto.
         serverConfig.transport = selection.configTransport
         saveStructuredConfig()
@@ -829,11 +922,12 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
             self.isUsbNetworkSetupInProgress = false
             guard self.adbSelectionIdentity == selectionIdentity,
-                  self.mainTransportSelection == .usbNetwork else { return }
+                  self.mainTransportSelection == .usbNetwork || self.mainTransportSelection == .auto else { return }
             let (status, succeeded) = result
             self.usbNetworkStatus = status
             if succeeded {
                 if persistTransportOnSuccess {
+                    self.mainTransportOverride = nil
                     self.serverConfig.transport = .usbNcm
                     self.saveStructuredConfig(statusMessage: "Selected USB network transport.")
                 } else {
@@ -1005,6 +1099,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         switch result.outcome {
         case .configured:
             if persistTransportOnSuccess {
+                mainTransportOverride = nil
                 serverConfig.transport = .usbAdb
                 saveStructuredConfig(statusMessage: "Selected USB ADB transport.")
             } else {
