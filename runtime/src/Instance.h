@@ -65,6 +65,22 @@ public:
     }
     bool IsSystemIdValid(XrSystemId systemId) const;
     bool SupportsLocalFloor() const;
+    static bool SupportsLocalFloor(XrVersion apiVersion,
+                                   const std::vector<std::string>& enabledExtensions)
+    {
+        if (apiVersion >= XR_MAKE_VERSION(1, 1, 0))
+        {
+            return true;
+        }
+        for (const auto& ext : enabledExtensions)
+        {
+            if (ext == XR_EXT_LOCAL_FLOOR_EXTENSION_NAME)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     bool SupportsPassthroughBlendMode() const { return passthroughBlendModeEnabled_; }
     void MarkMetalGraphicsRequirementsQueried();
     bool HasQueriedMetalGraphicsRequirements() const;
@@ -77,6 +93,8 @@ public:
 
     static constexpr uint32_t EyeWidth = 1512;   // Quest 3 base per-eye (default device)
     static constexpr uint32_t EyeHeight = 1680;
+    static constexpr uint32_t MaxSwapchainImageWidth = 8192;
+    static constexpr uint32_t MaxSwapchainImageHeight = 8192;
 
 private:
     struct DebugUtilsObjectKey

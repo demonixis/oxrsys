@@ -2,6 +2,7 @@
 
 #include "Swapchain.h"
 #include "Runtime.h"
+#include "SwapchainCreateValidation.h"
 #include <spdlog/spdlog.h>
 
 #import <Metal/Metal.h>
@@ -171,6 +172,8 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
         return;
     }
 
+    const bool isDepth = oxrsys::swapchain::IsDepthFormat(GraphicsApi::Metal, format_);
+
     id<MTLDevice> device = (__bridge id<MTLDevice>)metalDevice;
 
     MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format_
@@ -179,6 +182,12 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
                                                                                 mipmapped:(mipCount_ > 1)];
     desc.mipmapLevelCount = mipCount_;
     desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    if (!isDepth && (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) != 0)
+    {
+        // Allows compute passes (such as post-processing / tonemapping) to write
+        // directly to color swapchain textures.
+        desc.usage |= MTLTextureUsageShaderWrite;
+    }
     if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT) != 0)
     {
         // Lets the application create texture views with a compatible pixel format, such as
@@ -214,7 +223,10 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
         return;
     }
 
-    InitMetalStaging(metalDevice);
+    if (!isDepth)
+    {
+        InitMetalStaging(metalDevice);
+    }
 
     Runtime::Get().RegisterHandle(handle_, this);
     spdlog::info("OXRSys: Metal swapchain created {}x{} format={} arraySize={} mips={} images={}",
@@ -223,7 +235,8 @@ void Swapchain::InitMetal(void* metalDevice, const XrSwapchainCreateInfo* create
 
 void Swapchain::InitMetalStaging(void* metalDevice)
 {
-    if (imageCount_ <= 1 || metalCommandQueue_ == nullptr)
+    if (imageCount_ <= 1 || metalCommandQueue_ == nullptr ||
+        oxrsys::swapchain::IsDepthFormat(GraphicsApi::Metal, format_))
     {
         return;
     }
@@ -321,7 +334,7 @@ void Swapchain::SnapshotMetalReleasedImage(bool requested)
     lastSnapshotValue_ = 0;
     lastSnapshotLease_.reset();
 
-    if (!requested)
+    if (!requested || oxrsys::swapchain::IsDepthFormat(GraphicsApi::Metal, format_))
     {
         return;
     }
@@ -408,7 +421,8 @@ void* Swapchain::GetLastReleasedMetalTextureSlice(uint32_t arrayIndex) const
 
 FrameImageSource Swapchain::SnapshotMetalFrameImageSource(uint32_t arrayIndex) const
 {
-    if (!hasReleasedImage_ || textures_.empty())
+    if (!hasReleasedImage_ || textures_.empty() ||
+        oxrsys::swapchain::IsDepthFormat(GraphicsApi::Metal, format_))
     {
         return {};
     }

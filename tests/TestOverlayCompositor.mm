@@ -3,12 +3,17 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "CompositionOverlay.h"
+#include "OpenXRPlatform.h"
 #include "OverlayCompositor.h"
+#include "Swapchain.h"
+#include "VulkanDispatch.h"
 
 #import <Metal/Metal.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 using namespace oxrsys::runtime;
@@ -396,5 +401,497 @@ TEST_CASE("Overlay sampler uses linear mipmap filtering on minified quads", "[ov
         [eye release];
         [mipTex release];
         [queue release];
+    }
+}
+
+@interface OxrsysCountingMetalDevice : NSObject
+{
+    id<MTLDevice> inner_;
+}
+@property (nonatomic, assign) uint32_t textureAllocCount;
+@property (nonatomic, assign) uint32_t sharedEventAllocCount;
+- (instancetype)initWithDevice:(id<MTLDevice>)device;
+@end
+
+@implementation OxrsysCountingMetalDevice
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+{
+    self = [super init];
+    if (self != nil)
+    {
+        inner_ = [device retain];
+    }
+    return self;
+}
+- (void)dealloc
+{
+    [inner_ release];
+    [super dealloc];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)descriptor
+{
+    ++_textureAllocCount;
+    return [inner_ newTextureWithDescriptor:descriptor];
+}
+- (id<MTLSharedEvent>)newSharedEvent
+{
+    ++_sharedEventAllocCount;
+    return [inner_ newSharedEvent];
+}
+- (id)forwardingTargetForSelector:(SEL)selector
+{
+    return inner_;
+}
+@end
+
+@interface OxrsysCountingMetalQueue : NSObject
+{
+    id<MTLCommandQueue> inner_;
+}
+@property (nonatomic, assign) uint32_t commandBufferCount;
+- (instancetype)initWithQueue:(id<MTLCommandQueue>)queue;
+@end
+
+@implementation OxrsysCountingMetalQueue
+- (instancetype)initWithQueue:(id<MTLCommandQueue>)queue
+{
+    self = [super init];
+    if (self != nil)
+    {
+        inner_ = [queue retain];
+    }
+    return self;
+}
+- (void)dealloc
+{
+    [inner_ release];
+    [super dealloc];
+}
+- (id<MTLCommandBuffer>)commandBuffer
+{
+    ++_commandBufferCount;
+    return [inner_ commandBuffer];
+}
+- (id)forwardingTargetForSelector:(SEL)selector
+{
+    return inner_;
+}
+@end
+
+namespace
+{
+
+struct MockVulkanCapture
+{
+    std::vector<VkImageCreateInfo> imageCreateInfos;
+    uint64_t nextHandle = 1;
+};
+
+MockVulkanCapture* gMockVulkanCapture = nullptr;
+
+VkResult VKAPI_PTR MockVkCreateImage(VkDevice,
+                                     const VkImageCreateInfo* pCreateInfo,
+                                     const VkAllocationCallbacks*,
+                                     VkImage* pImage)
+{
+    if (gMockVulkanCapture != nullptr && pCreateInfo != nullptr)
+    {
+        gMockVulkanCapture->imageCreateInfos.push_back(*pCreateInfo);
+    }
+    *pImage = reinterpret_cast<VkImage>(
+        gMockVulkanCapture != nullptr ? ++gMockVulkanCapture->nextHandle : 1u);
+    return VK_SUCCESS;
+}
+
+void VKAPI_PTR MockVkDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks*) {}
+
+void VKAPI_PTR MockVkGetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* pReqs)
+{
+    pReqs->size = 4096;
+    pReqs->alignment = 16;
+    pReqs->memoryTypeBits = 1;
+}
+
+VkResult VKAPI_PTR MockVkAllocateMemory(VkDevice,
+                                        const VkMemoryAllocateInfo*,
+                                        const VkAllocationCallbacks*,
+                                        VkDeviceMemory* pMemory)
+{
+    *pMemory = reinterpret_cast<VkDeviceMemory>(
+        gMockVulkanCapture != nullptr ? ++gMockVulkanCapture->nextHandle : 2u);
+    return VK_SUCCESS;
+}
+
+void VKAPI_PTR MockVkFreeMemory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
+
+VkResult VKAPI_PTR MockVkBindImageMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize)
+{
+    return VK_SUCCESS;
+}
+
+void VKAPI_PTR MockVkExportMetalObjectsEXT(VkDevice, VkExportMetalObjectsInfoEXT*) {}
+
+void VKAPI_PTR MockVkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties* pProperties)
+{
+    *pProperties = {};
+    pProperties->memoryTypeCount = 1;
+    pProperties->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+}
+
+PFN_vkVoidFunction VKAPI_PTR MockVkGetDeviceProcAddr(VkDevice, const char* pName)
+{
+    if (std::strcmp(pName, "vkCreateImage") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkCreateImage);
+    }
+    if (std::strcmp(pName, "vkDestroyImage") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkDestroyImage);
+    }
+    if (std::strcmp(pName, "vkGetImageMemoryRequirements") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkGetImageMemoryRequirements);
+    }
+    if (std::strcmp(pName, "vkAllocateMemory") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkAllocateMemory);
+    }
+    if (std::strcmp(pName, "vkFreeMemory") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkFreeMemory);
+    }
+    if (std::strcmp(pName, "vkBindImageMemory") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkBindImageMemory);
+    }
+    if (std::strcmp(pName, "vkExportMetalObjectsEXT") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(MockVkExportMetalObjectsEXT);
+    }
+    return nullptr;
+}
+
+struct ScopedMockVulkanDispatch
+{
+    VulkanDispatch previous;
+    MockVulkanCapture capture;
+
+    ScopedMockVulkanDispatch() : previous(gVulkanDispatch)
+    {
+        gMockVulkanCapture = &capture;
+        gVulkanDispatch = {};
+        gVulkanDispatch.getDeviceProcAddr = MockVkGetDeviceProcAddr;
+        gVulkanDispatch.getPhysicalDeviceMemoryProperties =
+            MockVkGetPhysicalDeviceMemoryProperties;
+    }
+
+    ~ScopedMockVulkanDispatch()
+    {
+        gVulkanDispatch = previous;
+        gMockVulkanCapture = nullptr;
+    }
+};
+
+} // namespace
+
+TEST_CASE("Metal swapchain maps UNORDERED_ACCESS_BIT to MTLTextureUsageShaderWrite",
+          "[graphics][swapchain][metal]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        REQUIRE(device != nil);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        REQUIRE(queue != nil);
+        GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                          (__bridge void*)queue);
+
+        XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        createInfo.format = MTLPixelFormatBGRA8Unorm;
+        createInfo.sampleCount = 1;
+        createInfo.width = 16;
+        createInfo.height = 16;
+        createInfo.faceCount = 1;
+        createInfo.arraySize = 1;
+        createInfo.mipCount = 1;
+
+        createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                                XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                                XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+        Swapchain withoutUav(graphics, &createInfo);
+        REQUIRE(withoutUav.InitializationResult() == XR_SUCCESS);
+        std::vector<XrSwapchainImageMetalKHR> images(
+            withoutUav.GetImageCount(), {XR_TYPE_SWAPCHAIN_IMAGE_METAL_KHR});
+        uint32_t imageCount = 0;
+        REQUIRE(withoutUav.EnumerateImages(static_cast<uint32_t>(images.size()), &imageCount,
+                                           reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())) ==
+                XR_SUCCESS);
+        REQUIRE(imageCount > 0);
+        for (uint32_t i = 0; i < imageCount; ++i)
+        {
+            id<MTLTexture> tex = (__bridge id<MTLTexture>)images[i].texture;
+            REQUIRE(tex != nil);
+            CHECK((tex.usage & MTLTextureUsageShaderWrite) == 0);
+        }
+
+        createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
+        Swapchain withUav(graphics, &createInfo);
+        REQUIRE(withUav.InitializationResult() == XR_SUCCESS);
+        REQUIRE(withUav.EnumerateImages(static_cast<uint32_t>(images.size()), &imageCount,
+                                        reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data())) ==
+                XR_SUCCESS);
+        for (uint32_t i = 0; i < imageCount; ++i)
+        {
+            id<MTLTexture> tex = (__bridge id<MTLTexture>)images[i].texture;
+            REQUIRE(tex != nil);
+            CHECK((tex.usage & MTLTextureUsageShaderWrite) != 0);
+            CHECK((tex.usage & MTLTextureUsageRenderTarget) != 0);
+            CHECK((tex.usage & MTLTextureUsageShaderRead) != 0);
+        }
+
+        [queue release];
+        [device release];
+    }
+}
+
+TEST_CASE("Metal depth swapchains skip staging pool allocation and release blits",
+          "[graphics][swapchain][metal]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> realDevice = MTLCreateSystemDefaultDevice();
+        REQUIRE(realDevice != nil);
+        id<MTLCommandQueue> realQueue = [realDevice newCommandQueue];
+        REQUIRE(realQueue != nil);
+
+        auto demand = std::make_shared<std::atomic_bool>(true);
+
+        // Baseline: dynamic color swapchain allocates 3 swapchain + 4 staging textures and blits.
+        {
+            OxrsysCountingMetalDevice* countingDevice =
+                [[OxrsysCountingMetalDevice alloc] initWithDevice:realDevice];
+            OxrsysCountingMetalQueue* countingQueue =
+                [[OxrsysCountingMetalQueue alloc] initWithQueue:realQueue];
+            GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)countingDevice,
+                                                              (__bridge void*)countingQueue);
+
+            XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                                    XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+            createInfo.format = MTLPixelFormatBGRA8Unorm;
+            createInfo.sampleCount = 1;
+            createInfo.width = 16;
+            createInfo.height = 16;
+            createInfo.faceCount = 1;
+            createInfo.arraySize = 1;
+            createInfo.mipCount = 1;
+
+            Swapchain colorSwapchain(graphics, &createInfo);
+            REQUIRE(colorSwapchain.InitializationResult() == XR_SUCCESS);
+            colorSwapchain.SetStreamingSnapshotDemand(demand);
+            CHECK(countingDevice.textureAllocCount == Swapchain::SwapchainImageCount + (Swapchain::SwapchainImageCount + 1));
+            CHECK(countingDevice.sharedEventAllocCount == 1);
+
+            uint32_t index = 0;
+            REQUIRE(colorSwapchain.AcquireImage(nullptr, &index) == XR_SUCCESS);
+            XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            waitInfo.timeout = XR_INFINITE_DURATION;
+            REQUIRE(colorSwapchain.WaitImage(&waitInfo) == XR_SUCCESS);
+            REQUIRE(colorSwapchain.ReleaseImage(nullptr) == XR_SUCCESS);
+            CHECK(countingQueue.commandBufferCount == 1);
+            CHECK(colorSwapchain.GetLastReleasedFrameImageSource(0).IsValid());
+
+            [countingQueue release];
+            [countingDevice release];
+        }
+
+        // Depth swapchains must never allocate staging textures or submit release blits.
+        for (MTLPixelFormat depthFormat : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth32Float_Stencil8})
+        {
+            OxrsysCountingMetalDevice* countingDevice =
+                [[OxrsysCountingMetalDevice alloc] initWithDevice:realDevice];
+            OxrsysCountingMetalQueue* countingQueue =
+                [[OxrsysCountingMetalQueue alloc] initWithQueue:realQueue];
+            GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)countingDevice,
+                                                              (__bridge void*)countingQueue);
+
+            XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+            createInfo.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                    XR_SWAPCHAIN_USAGE_SAMPLED_BIT |
+                                    XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+            createInfo.format = static_cast<int64_t>(depthFormat);
+            createInfo.sampleCount = 1;
+            createInfo.width = 16;
+            createInfo.height = 16;
+            createInfo.faceCount = 1;
+            createInfo.arraySize = 1;
+            createInfo.mipCount = 1;
+
+            Swapchain depthSwapchain(graphics, &createInfo);
+            REQUIRE(depthSwapchain.InitializationResult() == XR_SUCCESS);
+            depthSwapchain.SetStreamingSnapshotDemand(demand);
+            CHECK(countingDevice.textureAllocCount == Swapchain::SwapchainImageCount);
+            CHECK(countingDevice.sharedEventAllocCount == 0);
+
+            uint32_t index = 0;
+            REQUIRE(depthSwapchain.AcquireImage(nullptr, &index) == XR_SUCCESS);
+            XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            waitInfo.timeout = XR_INFINITE_DURATION;
+            REQUIRE(depthSwapchain.WaitImage(&waitInfo) == XR_SUCCESS);
+            REQUIRE(depthSwapchain.ReleaseImage(nullptr) == XR_SUCCESS);
+            depthSwapchain.SnapshotLastReleasedImageIfMissing();
+            CHECK(countingQueue.commandBufferCount == 0);
+            CHECK_FALSE(depthSwapchain.GetLastReleasedFrameImageSource(0).IsValid());
+
+            [countingQueue release];
+            [countingDevice release];
+        }
+
+        [realQueue release];
+        [realDevice release];
+    }
+}
+
+TEST_CASE("Vulkan swapchain maps UNORDERED_ACCESS_BIT and TRANSFER_SRC_BIT to VkImageUsageFlags",
+          "[graphics][swapchain][vulkan]")
+{
+    ScopedMockVulkanDispatch mockVulkan;
+
+    VulkanGraphicsContext vkCtx = {};
+    vkCtx.device = reinterpret_cast<void*>(static_cast<uintptr_t>(0x100));
+    vkCtx.physicalDevice = reinterpret_cast<void*>(static_cast<uintptr_t>(0x200));
+    GraphicsContext graphics = GraphicsContext::Vulkan(vkCtx);
+
+    XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    createInfo.sampleCount = 1;
+    createInfo.width = 16;
+    createInfo.height = 16;
+    createInfo.faceCount = 1;
+    createInfo.arraySize = 1;
+    createInfo.mipCount = 1;
+
+    // Color without UNORDERED_ACCESS_BIT: has TRANSFER_SRC, no STORAGE_BIT.
+    createInfo.format = VK_FORMAT_B8G8R8A8_SRGB;
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                            XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    mockVulkan.capture.imageCreateInfos.clear();
+    {
+        Swapchain colorNoUav(graphics, &createInfo);
+        REQUIRE(colorNoUav.InitializationResult() == XR_SUCCESS);
+        REQUIRE(mockVulkan.capture.imageCreateInfos.size() == Swapchain::SwapchainImageCount);
+        const VkImageUsageFlags usage = mockVulkan.capture.imageCreateInfos.front().usage;
+        CHECK((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+        CHECK((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0);
+    }
+
+    // Color with UNORDERED_ACCESS_BIT and TRANSFER_SRC_BIT: has STORAGE_BIT and TRANSFER_SRC.
+    createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT |
+                             XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+    mockVulkan.capture.imageCreateInfos.clear();
+    {
+        Swapchain colorWithUav(graphics, &createInfo);
+        REQUIRE(colorWithUav.InitializationResult() == XR_SUCCESS);
+        REQUIRE(mockVulkan.capture.imageCreateInfos.size() == Swapchain::SwapchainImageCount);
+        const VkImageUsageFlags usage = mockVulkan.capture.imageCreateInfos.front().usage;
+        CHECK((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+        CHECK((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
+    }
+
+    // Depth without TRANSFER_SRC_BIT: neither TRANSFER_SRC nor STORAGE_BIT.
+    createInfo.format = VK_FORMAT_D32_SFLOAT;
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                            XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    mockVulkan.capture.imageCreateInfos.clear();
+    {
+        Swapchain depthNoSrc(graphics, &createInfo);
+        REQUIRE(depthNoSrc.InitializationResult() == XR_SUCCESS);
+        REQUIRE(mockVulkan.capture.imageCreateInfos.size() == Swapchain::SwapchainImageCount);
+        const VkImageUsageFlags usage = mockVulkan.capture.imageCreateInfos.front().usage;
+        CHECK((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0);
+        CHECK((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0);
+    }
+
+    // Depth with TRANSFER_SRC_BIT: gets TRANSFER_SRC_BIT and never STORAGE_BIT.
+    createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+    mockVulkan.capture.imageCreateInfos.clear();
+    {
+        Swapchain depthWithSrc(graphics, &createInfo);
+        REQUIRE(depthWithSrc.InitializationResult() == XR_SUCCESS);
+        REQUIRE(mockVulkan.capture.imageCreateInfos.size() == Swapchain::SwapchainImageCount);
+        const VkImageUsageFlags usage = mockVulkan.capture.imageCreateInfos.front().usage;
+        CHECK((usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0);
+        CHECK((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0);
+    }
+}
+
+TEST_CASE("Swapchain keeps release and snapshot atomic under concurrent readers",
+          "[graphics][swapchain][metal][threading]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        REQUIRE(device != nil);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        REQUIRE(queue != nil);
+        GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                          (__bridge void*)queue);
+
+        auto demand = std::make_shared<std::atomic_bool>(true);
+        XrSwapchainCreateInfo createInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        createInfo.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                                XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+        createInfo.format = MTLPixelFormatBGRA8Unorm;
+        createInfo.sampleCount = 1;
+        createInfo.width = 16;
+        createInfo.height = 16;
+        createInfo.faceCount = 1;
+        createInfo.arraySize = 1;
+        createInfo.mipCount = 1;
+
+        Swapchain swapchain(graphics, &createInfo);
+        REQUIRE(swapchain.InitializationResult() == XR_SUCCESS);
+        swapchain.SetStreamingSnapshotDemand(demand);
+
+        // First release establishes a valid snapshot.
+        uint32_t firstIndex = 0;
+        REQUIRE(swapchain.AcquireImage(nullptr, &firstIndex) == XR_SUCCESS);
+        XrSwapchainImageWaitInfo waitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        waitInfo.timeout = XR_INFINITE_DURATION;
+        REQUIRE(swapchain.WaitImage(&waitInfo) == XR_SUCCESS);
+        REQUIRE(swapchain.ReleaseImage(nullptr) == XR_SUCCESS);
+        REQUIRE(swapchain.GetLastReleasedFrameImageSource(0).IsValid());
+
+        std::atomic_bool done{false};
+        std::atomic_bool sawMissingSnapshot{false};
+        std::thread reader([&] {
+            while (!done.load(std::memory_order_acquire))
+            {
+                // Release drops the previous lease before taking the next snapshot, all
+                // under stateMutex_; a concurrent EndFrame reader must always observe a
+                // valid snapshot (never a half-released state).
+                const FrameImageSource src = swapchain.GetLastReleasedFrameImageSource(0);
+                if (!src.IsValid())
+                {
+                    sawMissingSnapshot.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        });
+
+        for (int i = 0; i < 40; ++i)
+        {
+            uint32_t index = 0;
+            REQUIRE(swapchain.AcquireImage(nullptr, &index) == XR_SUCCESS);
+            REQUIRE(swapchain.WaitImage(&waitInfo) == XR_SUCCESS);
+            REQUIRE(swapchain.ReleaseImage(nullptr) == XR_SUCCESS);
+        }
+
+        done.store(true, std::memory_order_release);
+        reader.join();
+        CHECK_FALSE(sawMissingSnapshot.load(std::memory_order_acquire));
+
+        [queue release];
+        [device release];
     }
 }

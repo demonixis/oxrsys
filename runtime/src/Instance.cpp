@@ -59,8 +59,8 @@ XrResult Instance::GetSystemProperties(XrSystemId systemId, XrSystemProperties* 
     properties->systemId = 1;
     properties->vendorId = 0;
     std::strncpy(properties->systemName, "OXRSys Runtime", XR_MAX_SYSTEM_NAME_SIZE);
-    properties->graphicsProperties.maxSwapchainImageWidth = 4096;
-    properties->graphicsProperties.maxSwapchainImageHeight = 4096;
+    properties->graphicsProperties.maxSwapchainImageWidth = MaxSwapchainImageWidth;
+    properties->graphicsProperties.maxSwapchainImageHeight = MaxSwapchainImageHeight;
     properties->graphicsProperties.maxLayerCount = 16;
     properties->trackingProperties.orientationTracking = XR_TRUE;
     properties->trackingProperties.positionTracking = XR_TRUE;
@@ -186,9 +186,9 @@ XrResult Instance::EnumerateViewConfigurationViews(XrSystemId systemId,
         views[i].type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
         views[i].next = nullptr;
         views[i].recommendedImageRectWidth = recommendedWidth;
-        views[i].maxImageRectWidth = 4096;
+        views[i].maxImageRectWidth = MaxSwapchainImageWidth;
         views[i].recommendedImageRectHeight = recommendedHeight;
-        views[i].maxImageRectHeight = 4096;
+        views[i].maxImageRectHeight = MaxSwapchainImageHeight;
         views[i].recommendedSwapchainSampleCount = 1;
         views[i].maxSwapchainSampleCount = 1;
     }
@@ -276,6 +276,10 @@ void Instance::RemoveEventsForSession(XrSession session)
 
 bool Instance::IsExtensionEnabled(const char* extensionName) const
 {
+    if (extensionName == nullptr)
+    {
+        return false;
+    }
     for (const auto& ext : enabledExtensions_)
     {
         if (ext == extensionName)
@@ -288,7 +292,7 @@ bool Instance::IsExtensionEnabled(const char* extensionName) const
 
 bool Instance::SupportsLocalFloor() const
 {
-    return apiVersion_ >= XR_MAKE_VERSION(1, 1, 0);
+    return SupportsLocalFloor(apiVersion_, enabledExtensions_);
 }
 
 bool Instance::IsSystemIdValid(XrSystemId systemId) const

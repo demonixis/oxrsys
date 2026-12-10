@@ -223,9 +223,17 @@ void Swapchain::InitVulkan(void* /*metalDevice*/, const VulkanGraphicsContext& v
     {
         imageCI.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     }
+    if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT) != 0)
+    {
+        imageCI.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     if ((createInfo->usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT) != 0)
     {
         imageCI.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+    if (!isDepth && (createInfo->usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) != 0)
+    {
+        imageCI.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
 #if defined(__APPLE__)

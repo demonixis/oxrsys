@@ -122,3 +122,35 @@ TEST_CASE("Vulkan v1 requires MoltenVK Metal interop",
 
     XR_CHECK(xrDestroyInstance(instance));
 }
+
+TEST_CASE("System properties and view limits advertise 8192 swapchain dimensions",
+          "[runtime][loader][graphics]")
+{
+    XrInstance instance = CreateInstanceWithExtensions({});
+
+    XrSystemGetInfo systemGetInfo = {XR_TYPE_SYSTEM_GET_INFO};
+    systemGetInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    XrSystemId systemId = XR_NULL_SYSTEM_ID;
+    XR_CHECK(xrGetSystem(instance, &systemGetInfo, &systemId));
+
+    XrSystemProperties systemProperties = {XR_TYPE_SYSTEM_PROPERTIES};
+    XR_CHECK(xrGetSystemProperties(instance, systemId, &systemProperties));
+    CHECK(systemProperties.graphicsProperties.maxSwapchainImageWidth >= 8192);
+    CHECK(systemProperties.graphicsProperties.maxSwapchainImageHeight >= 8192);
+
+    uint32_t viewCount = 0;
+    XR_CHECK(xrEnumerateViewConfigurationViews(
+        instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr));
+    REQUIRE(viewCount == 2);
+    std::vector<XrViewConfigurationView> views(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    XR_CHECK(xrEnumerateViewConfigurationViews(
+        instance, systemId, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+        viewCount, &viewCount, views.data()));
+    for (const auto& view : views)
+    {
+        CHECK(view.maxImageRectWidth >= 8192);
+        CHECK(view.maxImageRectHeight >= 8192);
+    }
+
+    XR_CHECK(xrDestroyInstance(instance));
+}

@@ -17,11 +17,14 @@ constexpr XrSwapchainUsageFlags SupportedUsageFlags(GraphicsApi api)
     XrSwapchainUsageFlags flags =
         XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
         XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT |
+        XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT |
         XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
     if (api == GraphicsApi::Metal)
     {
-        // Metal blit destinations do not require an MTLTextureUsage flag. Blender
-        // copies its rendered view into the OpenXR texture and declares that use.
+        // Metal blit sources and destinations do not require extra MTLTextureUsage flags.
+        // Applications such as Blender and Unreal declare transfer usages when copying
+        // into or out of OpenXR swapchain textures.
         flags |= XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
         // Godot's Metal driver renders through a view of the swapchain texture with the
         // sibling sRGB/UNORM pixel format. SwapchainMetal maps this to
@@ -117,6 +120,12 @@ constexpr XrResult ValidateCreateInfo(GraphicsApi api,
     {
         // Mutable format exists for UNORM color images viewed as sRGB; depth formats
         // have no compatible view format the runtime could offer.
+        return XR_ERROR_FEATURE_UNSUPPORTED;
+    }
+    if (isDepth && (createInfo.usageFlags & XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT) != 0)
+    {
+        // Depth/stencil formats do not support unordered-access storage writes on
+        // Metal or Vulkan/MoltenVK.
         return XR_ERROR_FEATURE_UNSUPPORTED;
     }
     return XR_SUCCESS;

@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 #include <chrono>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <ctime>
@@ -113,6 +114,128 @@ public:
     void GetDebugUtilsLabels(std::vector<XrDebugUtilsLabelEXT>& labels, std::vector<std::string>& labelNames) const;
     XrResult Shutdown();
 
+    // Derives the world-space cyclopean head pose from submitted projection views
+    // (expressed in the projection layer's space) and that space's world pose.
+    // Returns false if inputs are missing or non-finite.
+    static bool DeriveRenderHeadPose(const XrPosef& spaceWorldPose,
+                                     const XrCompositionLayerProjectionView* views,
+                                     uint32_t viewCount,
+                                     XrPosef& outHeadPose)
+    {
+        if (views == nullptr || viewCount == 0)
+        {
+            return false;
+        }
+
+        auto isFiniteVec3 = [](const XrVector3f& v) {
+            return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+        };
+        auto normalizeQuat = [](const XrQuaternionf& q, XrQuaternionf& out) {
+            if (!std::isfinite(q.x) || !std::isfinite(q.y) ||
+                !std::isfinite(q.z) || !std::isfinite(q.w))
+            {
+                return false;
+            }
+            const float lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (!(lenSq > 0.0f) || !std::isfinite(lenSq))
+            {
+                return false;
+            }
+            const float invLen = 1.0f / std::sqrt(lenSq);
+            out = {q.x * invLen, q.y * invLen, q.z * invLen, q.w * invLen};
+            return true;
+        };
+
+        XrQuaternionf spaceRot = {};
+        if (!isFiniteVec3(spaceWorldPose.position) ||
+            !normalizeQuat(spaceWorldPose.orientation, spaceRot))
+        {
+            return false;
+        }
+
+        XrQuaternionf q0 = {};
+        if (!isFiniteVec3(views[0].pose.position) ||
+            !normalizeQuat(views[0].pose.orientation, q0))
+        {
+            return false;
+        }
+
+        XrVector3f localPos = views[0].pose.position;
+        XrQuaternionf localRot = q0;
+
+        if (viewCount >= 2)
+        {
+            XrQuaternionf q1 = {};
+            if (!isFiniteVec3(views[1].pose.position) ||
+                !normalizeQuat(views[1].pose.orientation, q1))
+            {
+                return false;
+            }
+
+            localPos = {
+                0.5f * (views[0].pose.position.x + views[1].pose.position.x),
+                0.5f * (views[0].pose.position.y + views[1].pose.position.y),
+                0.5f * (views[0].pose.position.z + views[1].pose.position.z),
+            };
+
+            // For two unit quaternions with dot(q0, q1) >= 0, slerp(q0, q1, 0.5) is
+            // identically normalize(q0 + q1), avoiding any small-angle singularity.
+            const float dot = q0.x * q1.x + q0.y * q1.y + q0.z * q1.z + q0.w * q1.w;
+            if (dot < 0.0f)
+            {
+                q1 = {-q1.x, -q1.y, -q1.z, -q1.w};
+            }
+            const XrQuaternionf sum = {
+                q0.x + q1.x,
+                q0.y + q1.y,
+                q0.z + q1.z,
+                q0.w + q1.w,
+            };
+            if (!normalizeQuat(sum, localRot))
+            {
+                return false;
+            }
+        }
+
+        // Transform the cyclopean pose from the projection layer's space into world space:
+        // worldRot = spaceRot * localRot, worldPos = spacePos + spaceRot * localPos.
+        const XrQuaternionf rawWorldRot = {
+            spaceRot.w * localRot.x + spaceRot.x * localRot.w +
+                spaceRot.y * localRot.z - spaceRot.z * localRot.y,
+            spaceRot.w * localRot.y - spaceRot.x * localRot.z +
+                spaceRot.y * localRot.w + spaceRot.z * localRot.x,
+            spaceRot.w * localRot.z + spaceRot.x * localRot.y -
+                spaceRot.y * localRot.x + spaceRot.z * localRot.w,
+            spaceRot.w * localRot.w - spaceRot.x * localRot.x -
+                spaceRot.y * localRot.y - spaceRot.z * localRot.z,
+        };
+        XrQuaternionf worldRot = {};
+        if (!normalizeQuat(rawWorldRot, worldRot))
+        {
+            return false;
+        }
+
+        const float tx = 2.0f * (spaceRot.y * localPos.z - spaceRot.z * localPos.y);
+        const float ty = 2.0f * (spaceRot.z * localPos.x - spaceRot.x * localPos.z);
+        const float tz = 2.0f * (spaceRot.x * localPos.y - spaceRot.y * localPos.x);
+        const XrVector3f worldPos = {
+            spaceWorldPose.position.x + localPos.x + spaceRot.w * tx +
+                (spaceRot.y * tz - spaceRot.z * ty),
+            spaceWorldPose.position.y + localPos.y + spaceRot.w * ty +
+                (spaceRot.z * tx - spaceRot.x * tz),
+            spaceWorldPose.position.z + localPos.z + spaceRot.w * tz +
+                (spaceRot.x * ty - spaceRot.y * tx),
+        };
+        if (!isFiniteVec3(worldPos))
+        {
+            return false;
+        }
+
+        outHeadPose.orientation = worldRot;
+        outHeadPose.position = worldPos;
+        return true;
+    }
+
 private:
     struct DebugUtilsLabelState
     {
@@ -127,7 +250,8 @@ private:
     bool OwnsSwapchain(const Swapchain* swapchain) const;
     XrResult ValidateSwapchainSubImage(const XrSwapchainSubImage& subImage) const;
     XrResult ValidateProjectionLayer(const XrCompositionLayerProjection& layer,
-                                     FrameSource& frameSource) const;
+                                     FrameSource& frameSource,
+                                     std::optional<XrPosef>* renderHeadPose = nullptr) const;
     XrResult ValidateQuadLayer(const XrCompositionLayerQuad& layer) const;
     XrResult ValidateCylinderLayer(const XrCompositionLayerCylinderKHR& layer) const;
     // Turns the quad and cylinder layers submitted after the projection layer
@@ -167,8 +291,9 @@ private:
     std::shared_ptr<std::atomic_bool> streamingSnapshotDemand_ =
         std::make_shared<std::atomic_bool>(false);
 
-    // Head pose returned by the most recent xrLocateViews — the exact pose the application renders
-    // the current frame for. Captured here so the streamed frame is tagged with it at submission.
+    // Fallback head pose from the most recent xrLocateViews, used only if EndFrame
+    // cannot derive a world head pose from the submitted projection layer.
+    mutable std::mutex renderPoseMutex_;
     XrPosef lastRenderHeadPose_ = {{0, 0, 0, 1}, {0, 0, 0}};
     bool lastRenderHasPose_ = false;
     std::vector<std::unique_ptr<Swapchain>> swapchains_;

@@ -201,25 +201,25 @@ XrResult Swapchain::ReleaseImage(const XrSwapchainImageReleaseInfo* releaseInfo)
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
-    uint32_t releaseIndex = 0;
+    // Keep stateMutex_ held across marking the image available and snapshotting it so
+    // another thread cannot re-acquire and overwrite the image or observe the new release
+    // before its snapshot is recorded.
+    std::scoped_lock lock(stateMutex_);
+    if (acquiredImageOrder_.empty())
     {
-        std::scoped_lock lock(stateMutex_);
-        if (acquiredImageOrder_.empty())
-        {
-            return XR_ERROR_CALL_ORDER_INVALID;
-        }
-
-        releaseIndex = acquiredImageOrder_.front();
-        if (imageStates_[releaseIndex] != ImageState::Waited)
-        {
-            return XR_ERROR_CALL_ORDER_INVALID;
-        }
-
-        lastReleasedIndex_ = releaseIndex;
-        imageStates_[releaseIndex] = ImageState::Available;
-        hasReleasedImage_ = true;
-        acquiredImageOrder_.pop_front();
+        return XR_ERROR_CALL_ORDER_INVALID;
     }
+
+    const uint32_t releaseIndex = acquiredImageOrder_.front();
+    if (imageStates_[releaseIndex] != ImageState::Waited)
+    {
+        return XR_ERROR_CALL_ORDER_INVALID;
+    }
+
+    lastReleasedIndex_ = releaseIndex;
+    imageStates_[releaseIndex] = ImageState::Available;
+    hasReleasedImage_ = true;
+    acquiredImageOrder_.pop_front();
 
     // A static image can only be released once. Capture it even before a
     // client connects, otherwise a later connection could never stream it.
@@ -228,8 +228,6 @@ XrResult Swapchain::ReleaseImage(const XrSwapchainImageReleaseInfo* releaseInfo)
         (streamingSnapshotDemand_ != nullptr &&
          streamingSnapshotDemand_->load(std::memory_order_acquire));
 
-    // xrEndFrame may take a missing snapshot from another thread.
-    std::scoped_lock lock(stateMutex_);
 #ifdef XR_USE_GRAPHICS_API_METAL
     if (graphicsApi_ == GraphicsApi::Metal)
     {

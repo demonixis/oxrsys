@@ -715,6 +715,7 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
     XrCompositionLayerFlags projectionLayerFlags = 0;
 
     FrameSource frameSource = {};
+    std::optional<XrPosef> submittedRenderHeadPose;
     bool hasProjectionLayer = false;
     uint32_t projectionLayerIndex = 0;
 
@@ -748,7 +749,8 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
                     }
                     break;
                 }
-                XrResult result = ValidateProjectionLayer(projectionLayer, frameSource);
+                XrResult result =
+                    ValidateProjectionLayer(projectionLayer, frameSource, &submittedRenderHeadPose);
                 if (result != XR_SUCCESS)
                 {
                     return result;
@@ -820,20 +822,30 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
         }
     }
 
+    std::optional<XrPosef> renderHeadPose = submittedRenderHeadPose;
+    if (!renderHeadPose.has_value())
+    {
+        std::scoped_lock lock(renderPoseMutex_);
+        if (lastRenderHasPose_)
+        {
+            renderHeadPose = lastRenderHeadPose_;
+        }
+    }
+
     // Send to connected headset client if streaming
     std::shared_lock streamingLock(streamingServerMutex_);
     CheckStreamingConnection();
     if (streamingServer_ && streamingServer_->IsClientConnected())
     {
         auto sendStart = Clock::now();
-        if (lastRenderHasPose_)
+        if (renderHeadPose.has_value())
         {
             const float renderHeadOrientation[4] = {
-                lastRenderHeadPose_.orientation.x, lastRenderHeadPose_.orientation.y,
-                lastRenderHeadPose_.orientation.z, lastRenderHeadPose_.orientation.w};
+                renderHeadPose->orientation.x, renderHeadPose->orientation.y,
+                renderHeadPose->orientation.z, renderHeadPose->orientation.w};
             const float renderHeadPosition[3] = {
-                lastRenderHeadPose_.position.x, lastRenderHeadPose_.position.y,
-                lastRenderHeadPose_.position.z};
+                renderHeadPose->position.x, renderHeadPose->position.y,
+                renderHeadPose->position.z};
             streamingServer_->SendFrame(std::move(frameSource), renderHeadOrientation,
                                         renderHeadPosition);
         }
@@ -915,7 +927,8 @@ XrResult Session::ValidateSwapchainSubImage(const XrSwapchainSubImage& subImage)
 }
 
 XrResult Session::ValidateProjectionLayer(const XrCompositionLayerProjection& layer,
-                                          FrameSource& frameSource) const
+                                          FrameSource& frameSource,
+                                          std::optional<XrPosef>* renderHeadPose) const
 {
     auto* space = Runtime::Get().FromHandle<Space>(reinterpret_cast<uint64_t>(layer.space));
     if (space == nullptr || space->GetSession() != this)
@@ -964,6 +977,17 @@ XrResult Session::ValidateProjectionLayer(const XrCompositionLayerProjection& la
         else
         {
             frameSource.right = std::move(imageSource);
+        }
+    }
+
+    if (renderHeadPose != nullptr)
+    {
+        XrPosef spaceWorldPose = {};
+        XrPosef derivedHeadPose = {};
+        if (space->TryGetWorldPose(spaceWorldPose) &&
+            DeriveRenderHeadPose(spaceWorldPose, layer.views, layer.viewCount, derivedHeadPose))
+        {
+            *renderHeadPose = derivedHeadPose;
         }
     }
 
@@ -1187,6 +1211,10 @@ XrResult Session::LocateViews(const XrViewLocateInfo* viewLocateInfo, XrViewStat
 
     *viewCountOutput = 2;
 
+    // Refresh input tracking so render-thread late-latching gets the freshest
+    // streamed pose rather than the pose captured earlier in WaitFrame.
+    inputManager_->Update(0.0f);
+
     const XrSpaceLocation location = baseSpace->LocateWorldPose(inputManager_->GetHeadPose());
     viewState->type = XR_TYPE_VIEW_STATE;
     viewState->viewStateFlags = location.locationFlags != 0
@@ -1220,10 +1248,14 @@ XrResult Session::LocateViews(const XrViewLocateInfo* viewLocateInfo, XrViewStat
         views[i].pose = baseSpace->LocateWorldPose(views[i].pose).pose;
     }
 
-    // Remember the exact head pose this frame is being rendered for, so the streamed frame can be
-    // tagged with it at submission instead of a later re-prediction.
-    lastRenderHeadPose_ = inputManager_->GetHeadPose();
-    lastRenderHasPose_ = true;
+    // Keep a synchronized fallback head pose in case EndFrame cannot derive one
+    // from the submitted projection layer.
+    const XrPosef headPose = inputManager_->GetHeadPose();
+    {
+        std::scoped_lock lock(renderPoseMutex_);
+        lastRenderHeadPose_ = headPose;
+        lastRenderHasPose_ = true;
+    }
 
     return XR_SUCCESS;
 }
