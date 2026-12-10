@@ -329,12 +329,13 @@ final class AppModel {
                 )
 
                 for (index, joint) in leftHand.joints.enumerated() {
+                    let radius = index < leftHand.jointRadii.count ? leftHand.jointRadii[index] : 0.01
                     packet.leftHandJoints.setJoint(
                         index: index,
                         x: joint.x,
                         y: joint.y,
                         z: joint.z,
-                        radius: 0.01
+                        radius: radius
                     )
                 }
             }
@@ -354,12 +355,13 @@ final class AppModel {
                 )
 
                 for (index, joint) in rightHand.joints.enumerated() {
+                    let radius = index < rightHand.jointRadii.count ? rightHand.jointRadii[index] : 0.01
                     packet.rightHandJoints.setJoint(
                         index: index,
                         x: joint.x,
                         y: joint.y,
                         z: joint.z,
-                        radius: 0.01
+                        radius: radius
                     )
                 }
             }
@@ -434,8 +436,13 @@ final class AppModel {
         }
     }
 
+    /// Apple Vision Pro CompositorServices display refresh rate. Reported directly rather than
+    /// echoing `discoveredServer?.refreshRate` (which defaults to 72 Hz on the server and causes
+    /// 4:5 cadence judder on Vision Pro's 90 Hz display).
+    private static let displayRefreshRateHz = 90
+
     var refreshRate: Int {
-        Int(discoveredServer?.refreshRate ?? 90)
+        Self.displayRefreshRateHz
     }
 
     var directServerHostIsValid: Bool {
@@ -522,6 +529,8 @@ final class AppModel {
 
         let keyframeErrorThreshold = keyframeErrorThreshold
         let keyframeRequestCooldownNs = keyframeRequestCooldownNs
+        // Allow 10-bit output surfaces for HEVC Main10 streams; VideoDecoder inspects the HEVC
+        // format description / SPS bit depth so 8-bit Main streams still decode directly to 8-bit.
         decoder.setPrefer10Bit(true)
         decoder.configure { [weak self] pixelBuffer, presentationTime in
             guard let self else { return }

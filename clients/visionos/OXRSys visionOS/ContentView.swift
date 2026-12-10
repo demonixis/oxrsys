@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import SwiftUI
 import Darwin
+import Network
+import SwiftUI
 
 struct ContentView: View {
     @Environment(AppModel.self) private var appModel
@@ -10,6 +11,7 @@ struct ContentView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @State private var networkAddresses: [InterfaceAddress] = []
+    @State private var nonEthernetInterfaces: Set<String> = []
     
     var body: some View {
         @Bindable var appModel = appModel
@@ -84,14 +86,19 @@ struct ContentView: View {
         .frame(width: 360)
         .onAppear {
             VisionTrackingManager.logLaunchDiagnostics()
+            refreshNetworkAddresses()
         }
         .task {
+            refreshNetworkAddresses()
             // Start looking for a server immediately, like the Android client, so a launch with
             // the runtime already streaming connects and enters the view without any tapping.
             if appModel.connectionState == .disconnected && appModel.discoveredServer == nil {
                 appModel.startDiscovery()
             }
             await synchronizePresentationState()
+        }
+        .task {
+            await monitorNetworkInterfaces()
         }
         .onChange(of: appModel.connectionState) { _, _ in
             Task {
@@ -284,13 +291,13 @@ struct ContentView: View {
         }
     }
     
-    /// Returns the numeric IPv4 and IPv6 addresses assigned to local interfaces.
     private struct InterfaceAddress: Identifiable {
         let id: String
         let interface: String
         let address: String
     }
 
+    /// Returns active non-loopback, non-wireless IPv4 interface addresses (such as USB-Ethernet).
     private func getAllInterfaceAddresses() -> [InterfaceAddress] {
         var addresses: [InterfaceAddress] = []
         var interfaceList: UnsafeMutablePointer<ifaddrs>?
@@ -311,10 +318,19 @@ struct ContentView: View {
                 continue
             }
 
+            let flags = UInt32(interface.ifa_flags)
+            let isUpAndRunning = (flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING)
+            let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
+            let isPointToPoint = (flags & UInt32(IFF_POINTOPOINT)) != 0
+            guard isUpAndRunning, !isLoopback, !isPointToPoint else {
+                continue
+            }
+
             let interfaceName = String(cString: interface.ifa_name)
 
-            // Loopback und WLAN ausschließen
-            if interfaceName == "lo0" || interfaceName == "en0" {
+            // Exclude wireless, cellular, and loopback interfaces identified by NWPathMonitor
+            // instead of hardcoding interface names such as en0.
+            if nonEthernetInterfaces.contains(interfaceName) {
                 continue
             }
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -346,7 +362,30 @@ struct ContentView: View {
             return $0.interface < $1.interface
         }
     }
-    
+
+    private func monitorNetworkInterfaces() async {
+        let stream = AsyncStream<Set<String>> { continuation in
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { path in
+                let excluded = Set(
+                    path.availableInterfaces
+                        .filter { $0.type == .wifi || $0.type == .cellular || $0.type == .loopback }
+                        .map(\.name)
+                )
+                continuation.yield(excluded)
+            }
+            continuation.onTermination = { _ in
+                monitor.cancel()
+            }
+            monitor.start(queue: DispatchQueue(label: "oxr.visionos.network-monitor"))
+        }
+
+        for await excluded in stream {
+            nonEthernetInterfaces = excluded
+            refreshNetworkAddresses()
+        }
+    }
+
     private func refreshNetworkAddresses() {
         networkAddresses = getAllInterfaceAddresses()
     }

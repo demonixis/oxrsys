@@ -45,8 +45,8 @@ public final class VideoDecoder: @unchecked Sendable {
 
     public init() {}
 
-    /// Requests a 10-bit VideoToolbox output surface for HEVC Main10 streams.
-    /// H.264 remains on the standard 8-bit output path.
+    /// Requests a 10-bit VideoToolbox output surface when the decoded HEVC stream is >8-bit
+    /// (e.g. Main10). 8-bit HEVC Main and H.264 streams remain on the standard 8-bit output path.
     public func setPrefer10Bit(_ value: Bool) {
         locked { prefer10Bit = value }
     }
@@ -367,12 +367,12 @@ public final class VideoDecoder: @unchecked Sendable {
             return
         }
 
-        // Prefer a 10-bit output surface for HEVC Main10, but fall back to 8-bit if the decoder
-        // refuses one — e.g. an 8-bit Main stream from a server with 10-bit disabled (the default).
-        // Without this fallback a rejected 10-bit request fails session creation outright → black
-        // screen. The renderer picks its color conversion from the buffer's actual format, so
-        // whichever surface we get displays correctly.
-        let want10Bit = locked { prefer10Bit && codec == .h265 }
+        // Use a 10-bit output surface only when the client opted in AND the HEVC stream itself
+        // is >8-bit (detected from the format description / SPS bit depth). 8-bit HEVC Main streams
+        // decode directly to 8-bit surfaces without a failed 10-bit session retry or 2x bandwidth,
+        // while Main10 still keeps an 8-bit fallback if VideoToolbox refuses 10-bit output.
+        let streamIs10Bit = codec == .h265 && Self.isHEVC10BitStream(formatDescription: fmt, sps: currentSps)
+        let want10Bit = locked { prefer10Bit && streamIs10Bit }
         let candidateFormats: [OSType] = want10Bit
             ? [kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
@@ -551,6 +551,145 @@ public final class VideoDecoder: @unchecked Sendable {
             return [data]
         }
         return units
+    }
+
+    /// Determines whether an HEVC stream requires a >8-bit output surface by inspecting CoreMedia's
+    /// format description bit-depth extension first and falling back to parsing the HEVC SPS RBSP.
+    static func isHEVC10BitStream(formatDescription: CMFormatDescription, sps: Data) -> Bool {
+        if let bitsPerComponent = CMFormatDescriptionGetExtension(
+            formatDescription,
+            extensionKey: kCMFormatDescriptionExtension_BitsPerComponent
+        ) as? NSNumber, bitsPerComponent.intValue > 0 {
+            return bitsPerComponent.intValue > 8
+        }
+        return hevcSpsIs10Bit(sps)
+    }
+
+    /// Parses an HEVC SPS NAL unit (ITU-T H.265 Section 7.3.2.2.1) to determine whether
+    /// `bit_depth_luma_minus8` or `bit_depth_chroma_minus8` indicates a >8-bit stream.
+    static func hevcSpsIs10Bit(_ sps: Data) -> Bool {
+        // Need 2-byte HEVC NAL header + at least the profile_tier_level header.
+        guard sps.count > 4 else { return false }
+        let nalType = (sps[sps.startIndex] >> 1) & 0x3F
+        guard nalType == 33 else { return false }
+
+        // Strip Annex-B emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00) after the 2-byte header.
+        var rbsp: [UInt8] = []
+        rbsp.reserveCapacity(sps.count - 2)
+        var zeroCount = 0
+        for byte in sps.dropFirst(2) {
+            if zeroCount >= 2 && byte == 0x03 {
+                zeroCount = 0
+                continue
+            }
+            rbsp.append(byte)
+            zeroCount = (byte == 0) ? (zeroCount + 1) : 0
+        }
+
+        var reader = HevcBitReader(bytes: rbsp)
+        guard reader.skipBits(4), // sps_video_parameter_set_id
+              let maxSubLayersMinus1 = reader.readBits(3),
+              reader.skipBits(1) // sps_temporal_id_nesting_flag
+        else { return false }
+
+        // profile_tier_level(1, sps_max_sub_layers_minus1)
+        guard reader.skipBits(3), // general_profile_space(2) + general_tier_flag(1)
+              let generalProfileIdc = reader.readBits(5),
+              reader.skipBits(32 + 48 + 8) // compatibility + constraint flags + general_level_idc
+        else { return false }
+
+        let subLayerCount = Int(maxSubLayersMinus1)
+        if subLayerCount > 0 {
+            var subLayerProfilePresent: [Bool] = []
+            var subLayerLevelPresent: [Bool] = []
+            subLayerProfilePresent.reserveCapacity(subLayerCount)
+            subLayerLevelPresent.reserveCapacity(subLayerCount)
+            for _ in 0..<subLayerCount {
+                guard let profileFlag = reader.readBits(1),
+                      let levelFlag = reader.readBits(1) else {
+                    return generalProfileIdc == 2
+                }
+                subLayerProfilePresent.append(profileFlag != 0)
+                subLayerLevelPresent.append(levelFlag != 0)
+            }
+            if subLayerCount < 8 {
+                guard reader.skipBits((8 - subLayerCount) * 2) else {
+                    return generalProfileIdc == 2
+                }
+            }
+            for i in 0..<subLayerCount {
+                if subLayerProfilePresent[i], !reader.skipBits(88) {
+                    return generalProfileIdc == 2
+                }
+                if subLayerLevelPresent[i], !reader.skipBits(8) {
+                    return generalProfileIdc == 2
+                }
+            }
+        }
+
+        guard reader.readUE() != nil, // sps_seq_parameter_set_id
+              let chromaFormatIdc = reader.readUE() else {
+            return generalProfileIdc == 2
+        }
+        if chromaFormatIdc == 3, !reader.skipBits(1) { // separate_colour_plane_flag
+            return generalProfileIdc == 2
+        }
+        guard reader.readUE() != nil, // pic_width_in_luma_samples
+              reader.readUE() != nil, // pic_height_in_luma_samples
+              let conformanceWindowFlag = reader.readBits(1) else {
+            return generalProfileIdc == 2
+        }
+        if conformanceWindowFlag != 0 {
+            for _ in 0..<4 {
+                guard reader.readUE() != nil else { return generalProfileIdc == 2 }
+            }
+        }
+
+        guard let bitDepthLumaMinus8 = reader.readUE(),
+              let bitDepthChromaMinus8 = reader.readUE() else {
+            return generalProfileIdc == 2
+        }
+        return bitDepthLumaMinus8 > 0 || bitDepthChromaMinus8 > 0
+    }
+
+    private struct HevcBitReader {
+        private let bytes: [UInt8]
+        private var bitOffset: Int = 0
+
+        init(bytes: [UInt8]) {
+            self.bytes = bytes
+        }
+
+        mutating func readBits(_ count: Int) -> UInt32? {
+            guard count >= 0, count <= 32, bitOffset + count <= bytes.count * 8 else { return nil }
+            var value: UInt32 = 0
+            for _ in 0..<count {
+                let byteIndex = bitOffset >> 3
+                let bitIndex = 7 - (bitOffset & 7)
+                value = (value << 1) | UInt32((bytes[byteIndex] >> bitIndex) & 1)
+                bitOffset += 1
+            }
+            return value
+        }
+
+        mutating func skipBits(_ count: Int) -> Bool {
+            guard count >= 0, bitOffset + count <= bytes.count * 8 else { return false }
+            bitOffset += count
+            return true
+        }
+
+        mutating func readUE() -> UInt32? {
+            var leadingZeros = 0
+            while true {
+                guard let bit = readBits(1) else { return nil }
+                if bit == 1 { break }
+                leadingZeros += 1
+                if leadingZeros >= 31 { return nil }
+            }
+            if leadingZeros == 0 { return 0 }
+            guard let suffix = readBits(leadingZeros) else { return nil }
+            return ((UInt32(1) << UInt32(leadingZeros)) - 1) + suffix
+        }
     }
 
     private func nalTypeDescription(_ nal: Data, codec: VideoCodec) -> String {

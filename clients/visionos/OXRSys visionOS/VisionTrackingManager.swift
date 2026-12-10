@@ -8,19 +8,18 @@ import QuartzCore
 import simd
 import Spatial
 
-/// Orientation correction for emulated (hand-derived) controller poses. The hand frame points
-/// +Z toward the fingertips, opposite the OpenXR grip pose's forward (−Z), so an uncorrected
-/// controller can appear to point the wrong way. `.meta` applies the flip that matches Touch.
+/// Orientation correction for emulated (hand-derived) controller poses.
+/// `makeWristRotation` produces a right-handed OpenXR hand/grip frame (-Z distal toward the
+/// middle knuckle, +Y dorsal, +X right-handed), which already matches both Khronos and Meta
+/// Touch grip pose conventions without an extra yaw flip.
 enum ControllerOrientationLayout: String, CaseIterable, Sendable {
     case khronos
     case meta
 
     var correction: simd_quatf {
         switch self {
-        case .khronos:
-            return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) // identity (raw hand frame)
-        case .meta:
-            return simd_quatf(angle: .pi, axis: SIMD3<Float>(0, 1, 0)) // 180° yaw flip
+        case .khronos, .meta:
+            return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         }
     }
 }
@@ -29,6 +28,13 @@ struct VisionHandState: Sendable {
     let wristPosition: SIMD3<Float>
     let wristRotation: simd_quatf
     let joints: [SIMD3<Float>]
+    /// Per-joint world orientations in OpenXR XR_EXT_hand_tracking axes (-Z distal along the bone,
+    /// +Y dorsal, +X = +Y x +Z, det = +1) for all 26 joints.
+    let jointOrientations: [simd_quatf]
+    /// Anatomically proportioned per-joint radii in meters for all 26 joints, scaled by hand size.
+    let jointRadii: [Float]
+    /// Bitmask of tracked joints (bits 0..25 matching XrHandJointEXT).
+    let validMask: UInt32
 }
 
 struct VisionControllerState: Sendable {
@@ -524,94 +530,242 @@ final class VisionTrackingManager: @unchecked Sendable {
         return simd_dot(previous.vector, normalized.vector) < 0 ? simd_quatf(vector: -normalized.vector) : normalized
     }
 
+    // ARKit joints corresponding to XrHandJointEXT indices 1..25 (index 0 is PALM, computed as the
+    // midpoint between middleFingerMetacarpal and middleFingerKnuckle).
+    private static let arkitJointNames: [HandSkeleton.JointName] = [
+        .wrist,
+        .thumbKnuckle,
+        .thumbIntermediateBase,
+        .thumbIntermediateTip,
+        .thumbTip,
+        .indexFingerMetacarpal,
+        .indexFingerKnuckle,
+        .indexFingerIntermediateBase,
+        .indexFingerIntermediateTip,
+        .indexFingerTip,
+        .middleFingerMetacarpal,
+        .middleFingerKnuckle,
+        .middleFingerIntermediateBase,
+        .middleFingerIntermediateTip,
+        .middleFingerTip,
+        .ringFingerMetacarpal,
+        .ringFingerKnuckle,
+        .ringFingerIntermediateBase,
+        .ringFingerIntermediateTip,
+        .ringFingerTip,
+        .littleFingerMetacarpal,
+        .littleFingerKnuckle,
+        .littleFingerIntermediateBase,
+        .littleFingerIntermediateTip,
+        .littleFingerTip,
+    ]
+
+    // Baseline anatomical joint radii (meters) for a typical adult palm length (~9.5 cm from
+    // wrist to middle knuckle), ordered by XrHandJointEXT 0..25.
+    private static let referencePalmLength: Float = 0.095
+    private static let baseJointRadii: [Float] = [
+        0.025, 0.024, // palm, wrist
+        0.015, 0.011, 0.009, 0.0075, // thumb
+        0.014, 0.010, 0.0085, 0.0075, 0.0065, // index
+        0.014, 0.010, 0.0085, 0.0075, 0.0065, // middle
+        0.0135, 0.0095, 0.008, 0.007, 0.006, // ring
+        0.0125, 0.0085, 0.0075, 0.0065, 0.0055, // little
+    ]
+
     private func makeHandState(from anchor: HandAnchor) -> VisionHandState? {
         guard anchor.isTracked, let skeleton = anchor.handSkeleton else { return nil }
 
-        let worldFromWrist = anchor.originFromAnchorTransform
-        let wristPosition = worldFromWrist.translation
+        let arkitToOpenXR = Self.arkitToOpenXRBasis(skeleton: skeleton, chirality: anchor.chirality)
+        var positions = [SIMD3<Float>](repeating: .zero, count: OXRProtocol.handJointCount)
+        var orientations = [simd_quatf](
+            repeating: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+            count: OXRProtocol.handJointCount
+        )
+        var validMask: UInt32 = 0
 
-        let joints = makeJointArray(from: anchor, skeleton: skeleton, wristPosition: wristPosition)
-        guard joints.count == 26 else { return nil }
+        for (offset, jointName) in Self.arkitJointNames.enumerated() {
+            let index = offset + 1
+            let joint = skeleton.joint(jointName)
+            let worldFromJoint = anchor.originFromAnchorTransform * joint.anchorFromJointTransform
+            let position = worldFromJoint.translation
+            let rotation = simd_normalize(simd_quatf(worldFromJoint.rotationMatrix * arkitToOpenXR))
 
+            if position.allFinite {
+                positions[index] = position
+            }
+            if rotation.vector.allFinite {
+                orientations[index] = rotation
+            }
+            if joint.isTracked && position.allFinite && rotation.vector.allFinite {
+                validMask |= UInt32(1) << UInt32(index)
+            }
+        }
+
+        // OpenXR PALM (index 0) sits halfway along the middle metacarpal between
+        // MIDDLE_METACARPAL (11) and MIDDLE_PROXIMAL (12), distinct from MIDDLE_METACARPAL.
+        positions[0] = (positions[11] + positions[12]) * 0.5
+        orientations[0] = orientations[11]
+        let middlePairMask: UInt32 = (1 << 11) | (1 << 12)
+        if (validMask & middlePairMask) == middlePairMask,
+           positions[0].allFinite, orientations[0].vector.allFinite {
+            validMask |= 1
+        }
+
+        let wristPosition = positions[1]
         let wristRotation = makeWristRotation(
             wristPosition: wristPosition,
-            indexBase: joints[7],
-            littleBase: joints[22],
-            middleTip: joints[15],
+            indexBase: positions[7],
+            littleBase: positions[22],
+            middleKnuckle: positions[12],
             chirality: anchor.chirality
+        )
+        let jointRadii = Self.makeJointRadii(
+            wristPosition: wristPosition,
+            middleKnuckle: positions[12]
         )
 
         return VisionHandState(
             wristPosition: wristPosition,
             wristRotation: wristRotation,
-            joints: joints
+            joints: positions,
+            jointOrientations: orientations,
+            jointRadii: jointRadii,
+            validMask: validMask
         )
     }
 
-    private func makeJointArray(from anchor: HandAnchor, skeleton: HandSkeleton, wristPosition: SIMD3<Float>) -> [SIMD3<Float>] {
-        func worldPosition(_ name: HandSkeleton.JointName) -> SIMD3<Float> {
-            let joint = skeleton.joint(name)
-            let worldFromJoint = anchor.originFromAnchorTransform * joint.anchorFromJointTransform
-            return worldFromJoint.translation
+    private static func makeJointRadii(
+        wristPosition: SIMD3<Float>,
+        middleKnuckle: SIMD3<Float>
+    ) -> [Float] {
+        let palmLength = simd_distance(middleKnuckle, wristPosition)
+        let scale: Float = (palmLength.isFinite && palmLength > 0.01)
+            ? simd_clamp(palmLength / referencePalmLength, 0.65, 1.45)
+            : 1.0
+        return baseJointRadii.map { $0 * scale }
+    }
+
+    /// Builds a right-handed (det = +1) OpenXR hand/wrist basis:
+    /// +Z proximal (-Z distal), +Y dorsal, and +X = cross(+Y, +Z).
+    private static func makeOpenXRBasis(
+        proximal: SIMD3<Float>,
+        indexRef: SIMD3<Float>,
+        littleRef: SIMD3<Float>,
+        chirality: HandAnchor.Chirality
+    ) -> simd_float3x3? {
+        let proximalLenSq = simd_length_squared(proximal)
+        guard proximalLenSq > 1e-8, proximal.allFinite else { return nil }
+        let zAxis = proximal / proximalLenSq.squareRoot()
+
+        let rawRight = chirality == .left ? (indexRef - littleRef) : (littleRef - indexRef)
+        let rawRightLenSq = simd_length_squared(rawRight)
+        guard rawRightLenSq > 1e-8, rawRight.allFinite else { return nil }
+        let approxRight = rawRight / rawRightLenSq.squareRoot()
+
+        let rawDorsal = simd_cross(zAxis, approxRight)
+        let dorsalLenSq = simd_length_squared(rawDorsal)
+        guard dorsalLenSq > 1e-8, rawDorsal.allFinite else { return nil }
+        let yAxis = rawDorsal / dorsalLenSq.squareRoot()
+
+        let rawX = simd_cross(yAxis, zAxis)
+        let xLenSq = simd_length_squared(rawX)
+        guard xLenSq > 1e-8, rawX.allFinite else { return nil }
+        let xAxis = rawX / xLenSq.squareRoot()
+
+        return simd_float3x3(columns: (xAxis, yAxis, zAxis))
+    }
+
+    private static func defaultARKitToOpenXRBasis(for chirality: HandAnchor.Chirality) -> simd_float3x3 {
+        switch chirality {
+        case .left:
+            // ARKit left hand: +X distal (-Z_xr), +Y dorsal (+Y_xr), +Z radial (+X_xr).
+            return simd_float3x3(columns: (
+                SIMD3<Float>(0, 0, 1),
+                SIMD3<Float>(0, 1, 0),
+                SIMD3<Float>(-1, 0, 0)
+            ))
+        case .right:
+            // ARKit right hand: -X distal (-Z_xr), -Y dorsal (+Y_xr), +Z ulnar (+X_xr).
+            return simd_float3x3(columns: (
+                SIMD3<Float>(0, 0, 1),
+                SIMD3<Float>(0, -1, 0),
+                SIMD3<Float>(1, 0, 0)
+            ))
+        @unknown default:
+            return matrix_identity_float3x3
+        }
+    }
+
+    /// Derives the exact signed-axis permutation C in SO(3) (det = +1) that converts ARKit's local
+    /// joint axes to OpenXR (R_openxr = R_arkit * C) by comparing the middle metacarpal's ARKit
+    /// basis against the anatomical OpenXR reference frame built from anchor-space positions.
+    private static func arkitToOpenXRBasis(
+        skeleton: HandSkeleton,
+        chirality: HandAnchor.Chirality
+    ) -> simd_float3x3 {
+        let midMeta = skeleton.joint(.middleFingerMetacarpal).anchorFromJointTransform
+        let midKnuckle = skeleton.joint(.middleFingerKnuckle).anchorFromJointTransform.translation
+        let idxKnuckle = skeleton.joint(.indexFingerKnuckle).anchorFromJointTransform.translation
+        let litKnuckle = skeleton.joint(.littleFingerKnuckle).anchorFromJointTransform.translation
+
+        guard let openXRRef = makeOpenXRBasis(
+            proximal: midMeta.translation - midKnuckle,
+            indexRef: idxKnuckle,
+            littleRef: litKnuckle,
+            chirality: chirality
+        ) else {
+            return defaultARKitToOpenXRBasis(for: chirality)
         }
 
-        func midpoint(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> SIMD3<Float> {
-            (a + b) * 0.5
+        let arkitT = midMeta.rotationMatrix.transpose
+        let localZ = arkitT * openXRRef.columns.2
+        let localY = arkitT * openXRRef.columns.1
+        guard localZ.allFinite, localY.allFinite else {
+            return defaultARKitToOpenXRBasis(for: chirality)
         }
 
-        let indexKnuckle = worldPosition(.indexFingerKnuckle)
-        let middleKnuckle = worldPosition(.middleFingerKnuckle)
-        let ringKnuckle = worldPosition(.ringFingerKnuckle)
-        let littleKnuckle = worldPosition(.littleFingerKnuckle)
+        let (zIndex, col2) = dominantSignedAxis(of: localZ, excluding: nil)
+        let (_, col1) = dominantSignedAxis(of: localY, excluding: zIndex)
+        let col0 = simd_cross(col1, col2)
+        return simd_float3x3(columns: (col0, col1, col2))
+    }
 
-        return [
-            midpoint(wristPosition, middleKnuckle),
-            wristPosition,
-            worldPosition(.thumbKnuckle),
-            worldPosition(.thumbIntermediateBase),
-            worldPosition(.thumbIntermediateTip),
-            worldPosition(.thumbTip),
-            midpoint(wristPosition, indexKnuckle),
-            indexKnuckle,
-            worldPosition(.indexFingerIntermediateBase),
-            worldPosition(.indexFingerIntermediateTip),
-            worldPosition(.indexFingerTip),
-            midpoint(wristPosition, middleKnuckle),
-            middleKnuckle,
-            worldPosition(.middleFingerIntermediateBase),
-            worldPosition(.middleFingerIntermediateTip),
-            worldPosition(.middleFingerTip),
-            midpoint(wristPosition, ringKnuckle),
-            ringKnuckle,
-            worldPosition(.ringFingerIntermediateBase),
-            worldPosition(.ringFingerIntermediateTip),
-            worldPosition(.ringFingerTip),
-            midpoint(wristPosition, littleKnuckle),
-            littleKnuckle,
-            worldPosition(.littleFingerIntermediateBase),
-            worldPosition(.littleFingerIntermediateTip),
-            worldPosition(.littleFingerTip),
-        ]
+    private static func dominantSignedAxis(
+        of v: SIMD3<Float>,
+        excluding excludedIndex: Int?
+    ) -> (index: Int, axis: SIMD3<Float>) {
+        let components = [v.x, v.y, v.z]
+        var bestIndex = (excludedIndex == 0) ? 1 : 0
+        var bestMag: Float = -1
+        for i in 0..<3 where i != excludedIndex {
+            let mag = abs(components[i])
+            if mag > bestMag {
+                bestMag = mag
+                bestIndex = i
+            }
+        }
+        let sign: Float = components[bestIndex] >= 0 ? 1 : -1
+        var axis = SIMD3<Float>.zero
+        axis[bestIndex] = sign
+        return (bestIndex, axis)
     }
 
     private func makeWristRotation(
         wristPosition: SIMD3<Float>,
         indexBase: SIMD3<Float>,
         littleBase: SIMD3<Float>,
-        middleTip: SIMD3<Float>,
+        middleKnuckle: SIMD3<Float>,
         chirality: HandAnchor.Chirality
     ) -> simd_quatf {
-        let forward = simd_normalize(middleTip - wristPosition)
-        let sign: Float = chirality == .left ? -1 : 1
-        let across = simd_normalize(indexBase - littleBase) * sign
-        let up = simd_normalize(simd_cross(across, forward))
-        let right = simd_normalize(simd_cross(forward, up))
-
-        if !forward.allFinite || !across.allFinite || !up.allFinite || !right.allFinite {
+        guard let basis = Self.makeOpenXRBasis(
+            proximal: wristPosition - middleKnuckle,
+            indexRef: indexBase,
+            littleRef: littleBase,
+            chirality: chirality
+        ) else {
             return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         }
-
-        return simd_quatf(simd_float3x3(columns: (right, up, forward)))
+        return simd_normalize(simd_quatf(basis))
     }
 
     @available(visionOS 26.0, *)
@@ -726,5 +880,11 @@ private extension simd_float4x4 {
 private extension SIMD3 where Scalar == Float {
     var allFinite: Bool {
         x.isFinite && y.isFinite && z.isFinite
+    }
+}
+
+private extension SIMD4 where Scalar == Float {
+    var allFinite: Bool {
+        x.isFinite && y.isFinite && z.isFinite && w.isFinite
     }
 }

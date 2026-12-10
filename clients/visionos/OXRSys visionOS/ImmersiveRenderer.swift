@@ -100,7 +100,8 @@ actor ImmersiveRenderer {
         pipelineDescriptor.fragmentFunction = library.makeFunction(name: "stereoImmersiveFragment")
         pipelineDescriptor.colorAttachments[0].pixelFormat = layerRenderer.configuration.colorFormat
         pipelineDescriptor.depthAttachmentPixelFormat = layerRenderer.configuration.depthFormat
-        pipelineDescriptor.maxVertexAmplificationCount = layerRenderer.properties.viewCount
+        pipelineDescriptor.maxVertexAmplificationCount =
+            layerRenderer.configuration.layout == .layered ? max(layerRenderer.properties.viewCount, 1) : 1
         self.pipelineState = try! device.makeRenderPipelineState(descriptor: pipelineDescriptor)
 
         self.endFrameEvent = device.makeSharedEvent()!
@@ -227,53 +228,12 @@ actor ImmersiveRenderer {
                                           currentPose: currentPose,
                                           renderPose: renderPose)
 
-        let renderPassDescriptor = MTLRenderPassDescriptor()
-        renderPassDescriptor.colorAttachments[0].texture = drawable.colorTextures[0]
-        renderPassDescriptor.colorAttachments[0].loadAction = .clear
-        renderPassDescriptor.colorAttachments[0].storeAction = .store
-        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        // visionOS reprojects each presented frame using drawable.deviceAnchor + the depth buffer,
-        // which is the only client-side compensation for head *translation* (up/down/sway). Clear
-        // depth to a ~2 m head-locked plane so the compositor applies that parallax and translation
-        // feels responsive rather than lagging the full round-trip. The tradeoff is some "swim" on
-        // content far from 2 m; the real fix is streaming a real depth buffer (6DOF timewarp).
-        let clip = drawable.computeProjection(viewIndex: 0)
-            * SIMD4<Float>(0, 0, -ImmersiveRendererConstants.reprojectionPlaneDistance, 1)
-        renderPassDescriptor.depthAttachment.texture = drawable.depthTextures[0]
-        renderPassDescriptor.depthAttachment.loadAction = .clear
-        renderPassDescriptor.depthAttachment.storeAction = .store
-        renderPassDescriptor.depthAttachment.clearDepth = clip.w != 0 ? Double(clip.z / clip.w) : 0
-        renderPassDescriptor.rasterizationRateMap = drawable.rasterizationRateMaps.first
-        if layerRenderer.configuration.layout == .layered {
-            renderPassDescriptor.renderTargetArrayLength = drawable.views.count
-        }
-
-        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
-            return
-        }
-
-        encoder.label = "Vision Stereo Encoder"
-        encoder.setRenderPipelineState(pipelineState)
-
-        let viewports = drawable.views.map { $0.textureMap.viewport }
-        encoder.setViewports(viewports)
-
-        if drawable.views.count > 1 {
-            var viewMappings = (0..<drawable.views.count).map {
-                MTLVertexAmplificationViewMapping(
-                    viewportArrayIndexOffset: UInt32($0),
-                    renderTargetArrayIndexOffset: UInt32($0)
-                )
-            }
-            encoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
-        }
-
-        encoder.setFragmentBytes(&reprojData, length: MemoryLayout<ReprojData>.stride * reprojData.count, index: 0)
-
         // Bind color params unconditionally (default 8-bit) so the fragment shader never reads an
         // unbound buffer(1) on frames that draw before the first decoded pixel buffer arrives.
         var colorParams = VideoColorParams(range: SIMD4<Float>(16.0 / 255.0, 255.0 / 219.0,
                                                                128.0 / 255.0, 255.0 / 224.0))
+        var lumaTexture: MTLTexture?
+        var chromaTexture: MTLTexture?
         if let pixelBuffer = frame.pixelBuffer {
             let is10Bit = CVPixelBufferGetPixelFormatType(pixelBuffer) ==
                 kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -287,30 +247,142 @@ actor ImmersiveRenderer {
             let chromaFormat: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
             if let luma = makeTexture(from: pixelBuffer, plane: 0, format: lumaFormat),
                let chroma = makeTexture(from: pixelBuffer, plane: 1, format: chromaFormat) {
-                encoder.setFragmentTexture(luma, index: 0)
-                encoder.setFragmentTexture(chroma, index: 1)
+                lumaTexture = luma
+                chromaTexture = chroma
             }
         }
-        encoder.setFragmentBytes(&colorParams,
-                                 length: MemoryLayout<VideoColorParams>.stride,
-                                 index: 1)
 
         // Foveation inverse-warp params (passthrough unless the server is foveating). Static per
         // connection; bound every frame so the shader's buffer(2) is always populated.
         var fovParams = appModel.foveationParams()
-        encoder.setFragmentBytes(&fovParams,
-                                 length: MemoryLayout<FoveationShaderParams>.stride,
-                                 index: 2)
 
         // Post-process (contrast-adaptive sharpening); sharpen == 0 is a passthrough.
         var postfx = PostFXParams(sharpen: appModel.sharpenStrength())
-        encoder.setFragmentBytes(&postfx,
-                                 length: MemoryLayout<PostFXParams>.stride,
-                                 index: 3)
 
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        encoder.endEncoding()
+        func encodeStereoDraw(on encoder: MTLRenderCommandEncoder, baseEyeIndex: UInt32) {
+            var eyeIndex = baseEyeIndex
+            encoder.setVertexBytes(&eyeIndex, length: MemoryLayout<UInt32>.stride, index: 0)
+            encoder.setFragmentBytes(&reprojData,
+                                     length: MemoryLayout<ReprojData>.stride * reprojData.count,
+                                     index: 0)
+            if let lumaTexture, let chromaTexture {
+                encoder.setFragmentTexture(lumaTexture, index: 0)
+                encoder.setFragmentTexture(chromaTexture, index: 1)
+            }
+            encoder.setFragmentBytes(&colorParams,
+                                     length: MemoryLayout<VideoColorParams>.stride,
+                                     index: 1)
+            encoder.setFragmentBytes(&fovParams,
+                                     length: MemoryLayout<FoveationShaderParams>.stride,
+                                     index: 2)
+            encoder.setFragmentBytes(&postfx,
+                                     length: MemoryLayout<PostFXParams>.stride,
+                                     index: 3)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        if layerRenderer.configuration.layout == .layered {
+            if let colorTexture = drawable.colorTextures.first,
+               let depthTexture = drawable.depthTextures.first {
+                let renderPassDescriptor = makeRenderPassDescriptor(
+                    drawable: drawable,
+                    colorTexture: colorTexture,
+                    depthTexture: depthTexture,
+                    slice: 0,
+                    loadAction: .clear,
+                    rasterizationRateMap: drawable.rasterizationRateMaps.first,
+                    viewIndex: 0
+                )
+                renderPassDescriptor.renderTargetArrayLength = drawable.views.count
+
+                if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
+                    encoder.label = "Vision Stereo Encoder (Layered)"
+                    encoder.setRenderPipelineState(pipelineState)
+
+                    let viewports = drawable.views.map { $0.textureMap.viewport }
+                    encoder.setViewports(viewports)
+
+                    if drawable.views.count > 1 {
+                        var viewMappings = drawable.views.enumerated().map { index, view in
+                            MTLVertexAmplificationViewMapping(
+                                viewportArrayIndexOffset: UInt32(index),
+                                renderTargetArrayIndexOffset: UInt32(view.textureMap.sliceIndex)
+                            )
+                        }
+                        encoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
+                    }
+
+                    encodeStereoDraw(on: encoder, baseEyeIndex: 0)
+                    encoder.endEncoding()
+                }
+            }
+        } else {
+            // Dedicated (or per-view) fallback: render each view into its mapped color/depth
+            // texture and array slice without vertex amplification.
+            var clearedTargets = Set<Int>()
+            for (viewIndex, view) in drawable.views.enumerated() {
+                let textureIndex = view.textureMap.textureIndex
+                let sliceIndex = view.textureMap.sliceIndex
+                guard textureIndex < drawable.colorTextures.count,
+                      textureIndex < drawable.depthTextures.count else {
+                    continue
+                }
+
+                let targetKey = (textureIndex << 16) | sliceIndex
+                let loadAction: MTLLoadAction = clearedTargets.insert(targetKey).inserted ? .clear : .load
+                let rateMap = textureIndex < drawable.rasterizationRateMaps.count
+                    ? drawable.rasterizationRateMaps[textureIndex]
+                    : nil
+                let renderPassDescriptor = makeRenderPassDescriptor(
+                    drawable: drawable,
+                    colorTexture: drawable.colorTextures[textureIndex],
+                    depthTexture: drawable.depthTextures[textureIndex],
+                    slice: sliceIndex,
+                    loadAction: loadAction,
+                    rasterizationRateMap: rateMap,
+                    viewIndex: viewIndex
+                )
+
+                if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
+                    encoder.label = "Vision Stereo Encoder (View \(viewIndex))"
+                    encoder.setRenderPipelineState(pipelineState)
+                    encoder.setViewport(view.textureMap.viewport)
+                    encodeStereoDraw(on: encoder, baseEyeIndex: UInt32(viewIndex))
+                    encoder.endEncoding()
+                }
+            }
+        }
+
         drawable.encodePresent(commandBuffer: commandBuffer)
+    }
+
+    private func makeRenderPassDescriptor(drawable: LayerRenderer.Drawable,
+                                          colorTexture: MTLTexture,
+                                          depthTexture: MTLTexture,
+                                          slice: Int,
+                                          loadAction: MTLLoadAction,
+                                          rasterizationRateMap: MTLRasterizationRateMap?,
+                                          viewIndex: Int) -> MTLRenderPassDescriptor {
+        let renderPassDescriptor = MTLRenderPassDescriptor()
+        renderPassDescriptor.colorAttachments[0].texture = colorTexture
+        renderPassDescriptor.colorAttachments[0].slice = slice
+        renderPassDescriptor.colorAttachments[0].loadAction = loadAction
+        renderPassDescriptor.colorAttachments[0].storeAction = .store
+        renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        // visionOS reprojects each presented frame using drawable.deviceAnchor + the depth buffer,
+        // which is the only client-side compensation for head *translation* (up/down/sway). Clear
+        // depth to a ~2 m head-locked plane so the compositor applies that parallax and translation
+        // feels responsive rather than lagging the full round-trip. The tradeoff is some "swim" on
+        // content far from 2 m; the real fix is streaming a real depth buffer (6DOF timewarp).
+        let clip = drawable.computeProjection(viewIndex: viewIndex)
+            * SIMD4<Float>(0, 0, -ImmersiveRendererConstants.reprojectionPlaneDistance, 1)
+        renderPassDescriptor.depthAttachment.texture = depthTexture
+        renderPassDescriptor.depthAttachment.slice = slice
+        renderPassDescriptor.depthAttachment.loadAction = loadAction
+        renderPassDescriptor.depthAttachment.storeAction = .store
+        renderPassDescriptor.depthAttachment.clearDepth = clip.w != 0 ? Double(clip.z / clip.w) : 0
+        renderPassDescriptor.rasterizationRateMap = rasterizationRateMap
+        return renderPassDescriptor
     }
 
     /// Frustum tangents (left, right, up, down; positive magnitudes — the same order the

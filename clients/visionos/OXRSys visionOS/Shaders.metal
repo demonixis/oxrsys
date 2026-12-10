@@ -74,11 +74,12 @@ static float decompressAxis(float t, float centerSize, float centerShift, float 
 struct StereoVertexOut {
     float4 position [[position]];
     float2 texCoord; // output-view screen position in [0,1] for this eye
-    float eyeIndex;
+    float eyeIndex [[flat]];
 };
 
 vertex StereoVertexOut stereoImmersiveVertex(uint vertexID [[vertex_id]],
-                                             ushort amp_id [[amplification_id]]) {
+                                             ushort amp_id [[amplification_id]],
+                                             constant uint &baseEyeIndex [[buffer(0)]]) {
     float2 positions[3] = {
         float2(-1.0, -1.0),
         float2( 3.0, -1.0),
@@ -94,7 +95,7 @@ vertex StereoVertexOut stereoImmersiveVertex(uint vertexID [[vertex_id]],
     StereoVertexOut out;
     out.position = float4(positions[vertexID], 0.0, 1.0);
     out.texCoord = texCoords[vertexID];
-    out.eyeIndex = float(amp_id);
+    out.eyeIndex = float(baseEyeIndex + uint(amp_id));
     return out;
 }
 
@@ -153,6 +154,25 @@ static float2 displayToStereoUV(float2 outCoord,
     return float2(sourceUV.x * 0.5 + eyeOffset, sourceUV.y);
 }
 
+// Piecewise sRGB EOTF matching the Quest client and host encoder linear_to_srgb inverse.
+static float3 srgbToLinear(float3 color) {
+    float3 clamped = clamp(color, 0.0, 1.0);
+    float3 linearSegment = clamped / 12.92;
+    float3 powerSegment = pow((clamped + 0.055) / 1.055, float3(2.4));
+    return select(powerSegment, linearSegment, clamped <= float3(0.04045));
+}
+
+// Linear Rec.709/sRGB (D65) -> linear Display P3 (D65) 3x3 matrix (column-major).
+// CompositorServices interprets color attachments in Display P3 on visionOS.
+static float3 rec709ToDisplayP3(float3 linearRec709) {
+    const float3x3 matrix(
+        float3(0.8224620, 0.0331942, 0.0170826),
+        float3(0.1775380, 0.9668058, 0.0723974),
+        float3(0.0000000, 0.0000000, 0.9105199)
+    );
+    return matrix * linearRec709;
+}
+
 fragment float4 stereoImmersiveFragment(
     StereoVertexOut in [[stage_in]],
     texture2d<float> lumaTexture [[texture(0)]],
@@ -199,12 +219,16 @@ fragment float4 stereoImmersiveFragment(
     float2 cbcr = chromaTexture.sample(textureSampler, stereoUV).rg;
 
     // The streaming contract is limited/video-range BT.709 SDR. Expand luma and chroma using
-    // bit-depth-specific normalized code values supplied by the renderer, then convert to RGB.
+    // bit-depth-specific normalized code values supplied by the renderer, convert to gamma-encoded
+    // R'G'B', then linearize and map Rec.709 -> Display P3 for CompositorServices (both
+    // .rgba16Float and sRGB attachments expect linear RGB values from the fragment shader).
     float luma = (yLuma - colorParams.range.x) * colorParams.range.y;
     float cb = (cbcr.x - colorParams.range.z) * colorParams.range.w;
     float cr = (cbcr.y - colorParams.range.z) * colorParams.range.w;
     float3 rgb = float3(luma + 1.5748 * cr,
                         luma - 0.1873 * cb - 0.4681 * cr,
                         luma + 1.8556 * cb);
-    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+    float3 linearRec709 = srgbToLinear(rgb);
+    float3 linearP3 = rec709ToDisplayP3(linearRec709);
+    return float4(clamp(linearP3, 0.0, 1.0), 1.0);
 }
