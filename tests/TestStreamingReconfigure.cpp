@@ -64,6 +64,33 @@ TEST_CASE("Pending stream reconfiguration accepts only the matching ack", "[stre
     CHECK(pending.state() == State::Idle);
 }
 
+TEST_CASE("Streaming transport listener policy enables failover listeners for USB modes",
+          "[streaming][transport]")
+{
+    using oxrsys::streaming_transport::ResolveTransportListeners;
+    using oxrsys::streaming_transport::TransportListenerPolicy;
+
+    const TransportListenerPolicy wifi = ResolveTransportListeners("wifi");
+    CHECK(wifi.wifiEnabled);
+    CHECK_FALSE(wifi.usbAdbEnabled);
+
+    const TransportListenerPolicy usbAdb = ResolveTransportListeners("usb_adb");
+    CHECK(usbAdb.wifiEnabled);
+    CHECK(usbAdb.usbAdbEnabled);
+
+    const TransportListenerPolicy usbNcm = ResolveTransportListeners("usb_ncm");
+    CHECK(usbNcm.wifiEnabled);
+    CHECK(usbNcm.usbAdbEnabled);
+
+    for (const char* fallback : {"auto", "unknown", ""})
+    {
+        CAPTURE(fallback);
+        const TransportListenerPolicy policy = ResolveTransportListeners(fallback);
+        CHECK(policy.wifiEnabled);
+        CHECK_FALSE(policy.usbAdbEnabled);
+    }
+}
+
 TEST_CASE("Reserved spatial TCP listener is optional without a spatial backend", "[streaming][transport]")
 {
     using oxrsys::streaming_transport::UsbAdbTcpListenersReady;

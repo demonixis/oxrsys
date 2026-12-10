@@ -159,6 +159,20 @@ void WriteRuntimeConfig(bool passthroughEnabled, bool appAlphaBlendPassthrough =
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
 }
 
+void WriteRuntimeTransportConfig(const char* transport)
+{
+    const std::filesystem::path path = RuntimeConfigPath();
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path);
+    REQUIRE(file.is_open());
+    file << "[streaming]\n"
+         << "transport = \"" << transport << "\"\n"
+         << "[logging]\n"
+         << "file_logging = false\n";
+    file.close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+}
+
 std::vector<XrEnvironmentBlendMode> EnumerateBlendModes(XrInstance instance,
                                                         XrSystemId systemId)
 {
@@ -1282,6 +1296,9 @@ TEST_CASE("Loopback tracking reaches OpenXR velocities and STAGE bounds", "[runt
 {
     const bool tcp = GENERATE(false, true);
     CAPTURE(tcp);
+
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig(tcp ? "usb_adb" : "wifi");
 
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrReferenceSpaceCreateInfo createInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
@@ -4396,6 +4413,9 @@ TEST_CASE("EndSession waits for a haptics call still using the streaming server"
     const bool tcp = GENERATE(false, true);
     CAPTURE(tcp);
 
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig(tcp ? "usb_adb" : "wifi");
+
     // Hold every haptics send on the live server for 1 s, and end the session inside that window,
     // so the call is always still using the server when xrEndSession stops it. CI runners can take
     // several hundred milliseconds per frame to reach STOPPING, so the window must cover a few frames.
@@ -4600,6 +4620,9 @@ TEST_CASE("RequestExitSession racing the first frame submission still reaches ST
 // so every USB control record must reach the client whole.
 TEST_CASE("Concurrent haptic feedback keeps USB control records whole", "[runtime][actions][haptics][loopback]")
 {
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig("usb_adb");
+
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
 
@@ -4698,6 +4721,9 @@ TEST_CASE("Haptic feedback reaches the connected headset client", "[runtime][act
     const bool tcp = GENERATE(false, true);
     CAPTURE(tcp);
 
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig(tcp ? "usb_adb" : "wifi");
+
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
 
@@ -4786,6 +4812,9 @@ TEST_CASE("Haptic feedback reaches only the hands its action is bound to", "[run
 {
     const bool tcp = GENERATE(false, true);
     CAPTURE(tcp);
+
+    RuntimeConfigRestore restoreConfig;
+    WriteRuntimeTransportConfig(tcp ? "usb_adb" : "wifi");
 
     RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
     XrPath handPaths[2] = {context.Path("/user/hand/left"), context.Path("/user/hand/right")};
@@ -5198,4 +5227,82 @@ TEST_CASE("Hand tracking preserves per-joint orientations and validity masks acr
     XR_CHECK(destroyHandTracker(leftTracker));
     XR_CHECK(xrDestroySpace(viewSpace));
     XR_CHECK(xrDestroySpace(stageSpace));
+}
+
+TEST_CASE("Streaming transport modes expose expected Wi-Fi and USB ADB failover listeners",
+          "[runtime][transport][loopback]")
+{
+    auto udpDiscoveryResponds = []() -> bool {
+        const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0)
+        {
+            return false;
+        }
+        sockaddr_in addr = {};
+        addr.sin_len = sizeof(addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(oxr::protocol::CONTROL_PORT);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0)
+        {
+            close(fd);
+            return false;
+        }
+        const auto request = oxr::protocol::MessageType::DiscoveryRequest;
+        bool receivedAnnounce = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!receivedAnnounce && std::chrono::steady_clock::now() < deadline)
+        {
+            (void)send(fd, &request, sizeof(request), 0);
+            pollfd descriptor = {fd, POLLIN, 0};
+            if (poll(&descriptor, 1, 100) > 0)
+            {
+                std::array<uint8_t, sizeof(oxr::protocol::ServerAnnounce)> buf = {};
+                const ssize_t n = recv(fd, buf.data(), buf.size(), 0);
+                if (n == static_cast<ssize_t>(buf.size()) &&
+                    buf[0] == static_cast<uint8_t>(oxr::protocol::MessageType::ServerAnnounce))
+                {
+                    receivedAnnounce = true;
+                }
+            }
+        }
+        close(fd);
+        return receivedAnnounce;
+    };
+
+    auto usbTcpControlRefused = []() -> bool {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0)
+        {
+            return false;
+        }
+        sockaddr_in addr = {};
+        addr.sin_len = sizeof(addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(oxr::protocol::CONTROL_PORT);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const bool refused = connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0;
+        close(fd);
+        return refused;
+    };
+
+    RuntimeConfigRestore restoreConfig;
+
+    {
+        WriteRuntimeTransportConfig("wifi");
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CHECK(udpDiscoveryResponds());
+        CHECK(usbTcpControlRefused());
+    }
+
+    for (const char* usbMode : {"usb_adb", "usb_ncm"})
+    {
+        CAPTURE(usbMode);
+        WriteRuntimeTransportConfig(usbMode);
+        RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+        CHECK(udpDiscoveryResponds());
+        LoopbackTrackingPeer tcpPeer(true);
+        tcpPeer.Disconnect();
+        CHECK(tcpPeer.WaitForDisconnect());
+    }
 }

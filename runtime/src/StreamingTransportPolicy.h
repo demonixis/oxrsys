@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace oxrsys::streaming_transport
@@ -42,6 +43,23 @@ inline const char* UdpTransportName(UdpTransport transport)
 inline bool IsWiredUsbTransport(UdpTransport transport)
 {
     return transport == UdpTransport::UsbNcm || transport == UdpTransport::AvpUsb;
+}
+
+struct TransportListenerPolicy
+{
+    bool wifiEnabled = true;
+    bool usbAdbEnabled = false;
+};
+
+// Wi-Fi stays enabled in all 3 modes so USB sessions keep Wi-Fi failover and reconnect active,
+// and usb_ncm also keeps USB ADB listeners enabled to fall back cleanly when CDC-NCM is unavailable.
+inline TransportListenerPolicy ResolveTransportListeners(std::string_view transport)
+{
+    if (transport == "usb_adb" || transport == "usb_ncm")
+    {
+        return {/*wifiEnabled=*/true, /*usbAdbEnabled=*/true};
+    }
+    return {/*wifiEnabled=*/true, /*usbAdbEnabled=*/false};
 }
 
 inline bool UsbAdbTcpListenersReady(bool controlReady,

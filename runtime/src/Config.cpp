@@ -356,6 +356,11 @@ static bool IsValidRenderDevice(const std::string& value)
            value == "avp" || value == "custom";
 }
 
+static bool IsValidStreamingTransport(const std::string& value)
+{
+    return value == "wifi" || value == "usb_adb" || value == "usb_ncm";
+}
+
 static std::string ParseString(std::string value)
 {
     value = Trim(value);
@@ -551,7 +556,7 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         else if (key == "transport")
         {
             value = ParseString(value);
-            if (value == "auto" || value == "wifi" || value == "usb_adb" || value == "usb_ncm")
+            if (IsValidStreamingTransport(value))
             {
                 values.streamingTransport = value;
             }
@@ -664,6 +669,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     if (!IsValidRenderDevice(values.renderDevice))
     {
         values.renderDevice = "quest3";
+    }
+    if (!IsValidStreamingTransport(values.streamingTransport))
+    {
+        values.streamingTransport = "wifi";
     }
     values.customRenderWidth = NormalizeCustomRenderDimension(values.customRenderWidth);
     values.customRenderHeight = NormalizeCustomRenderDimension(values.customRenderHeight);

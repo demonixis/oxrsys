@@ -630,9 +630,10 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     const ConfigValues config = Config::Get().GetValues();
     refreshRateHz_ = config.refreshRateHz;
     targetRefreshRateHz_.store(refreshRateHz_);
-    wifiEnabled_ = config.streamingTransport != "usb_adb";
-    // usb_ncm runs the WiFi UDP path over the USB network link.
-    usbAdbEnabled_ = config.streamingTransport != "wifi" && config.streamingTransport != "usb_ncm";
+    const oxrsys::streaming_transport::TransportListenerPolicy listenerPolicy =
+        oxrsys::streaming_transport::ResolveTransportListeners(config.streamingTransport);
+    wifiEnabled_ = listenerPolicy.wifiEnabled;
+    usbAdbEnabled_ = listenerPolicy.usbAdbEnabled;
     foveatedEncodingSupported_ =
         PlatformSupportsFoveatedEncoding() &&
         IsGraphicsContextValid(graphicsContext_) &&

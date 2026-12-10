@@ -73,7 +73,7 @@ quest_logcat = yes
     CHECK(values.spatialAnchors == true);
     CHECK(values.spatialScene == true);
     CHECK(values.spatialPersistence == true);
-    CHECK(values.streamingTransport == "auto");
+    CHECK(values.streamingTransport == "wifi");
     CHECK(values.fileLogging == false);
     CHECK(values.questLogcat == true);
 }
@@ -492,30 +492,39 @@ mixed_reality_mode = "alpha"
     CHECK(values.appAlphaBlendPassthrough == false);
 }
 
-TEST_CASE("Config parser accepts streaming transport", "[config]")
+TEST_CASE("Config parser accepts the 3 streaming transport modes and falls back safely to wifi", "[config]")
 {
-    std::istringstream input(R"TOML(
-[streaming]
-transport = "usb_adb"
-client_foveation_preset = "auto"
-)TOML");
+    CHECK(ConfigValues{}.streamingTransport == "wifi");
 
-    const ConfigValues values = ParseConfigToml(input);
+    for (const char* validTransport : {"wifi", "usb_adb", "usb_ncm"})
+    {
+        CAPTURE(validTransport);
+        std::istringstream input(std::string("[streaming]\ntransport = \"") +
+                                 validTransport + "\"\nclient_foveation_preset = \"auto\"\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.streamingTransport == validTransport);
+        CHECK(values.clientFoveationPreset == "auto");
+    }
 
-    CHECK(values.streamingTransport == "usb_adb");
-    CHECK(values.clientFoveationPreset == "auto");
-}
+    for (const char* invalidTransport : {"auto", "avp_usb", "unknown", ""})
+    {
+        CAPTURE(invalidTransport);
+        std::istringstream input(std::string("[streaming]\ntransport = \"") +
+                                 invalidTransport + "\"\n");
+        CHECK(ParseConfigToml(input).streamingTransport == "wifi");
+    }
 
-TEST_CASE("Config parser accepts the USB network transport", "[config]")
-{
-    std::istringstream input(R"TOML(
-[streaming]
-transport = "usb_ncm"
-)TOML");
+    // An invalid default streamingTransport is normalized to wifi.
+    ConfigValues invalidDefaults;
+    invalidDefaults.streamingTransport = "auto";
+    std::istringstream emptyInput("");
+    CHECK(ParseConfigToml(emptyInput, invalidDefaults).streamingTransport == "wifi");
 
-    const ConfigValues values = ParseConfigToml(input);
-
-    CHECK(values.streamingTransport == "usb_ncm");
+    // A valid provided default is preserved when the TOML value is invalid.
+    ConfigValues usbDefaults;
+    usbDefaults.streamingTransport = "usb_adb";
+    std::istringstream malformedInput("[streaming]\ntransport = \"auto\"\n");
+    CHECK(ParseConfigToml(malformedInput, usbDefaults).streamingTransport == "usb_adb");
 }
 
 TEST_CASE("Config parser enables Quest logcat capture from TOML", "[config]")
