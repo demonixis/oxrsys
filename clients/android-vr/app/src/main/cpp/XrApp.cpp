@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "XrApp.h"
+#include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
 #include <android/hardware_buffer.h>
@@ -82,6 +83,8 @@ namespace
 
 constexpr auto kUsbAdbRetryInterval = std::chrono::seconds(1);
 constexpr uint32_t kUsbAdbRetryLogInterval = 10;
+// The server coalesces keyframe requests; spacing them lets one IDR arrive before asking again.
+constexpr auto kKeyframeRequestCooldown = std::chrono::milliseconds(150);
 
 const char* VideoCodecName(oxr::protocol::VideoCodec codec)
 {
@@ -411,6 +414,11 @@ static int64_t SteadyClockNowNs()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int64_t SteadyClockNs(std::chrono::steady_clock::time_point time)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
 }
 
 static bool SendAll(int socket, const void* data, size_t size)
@@ -1095,6 +1103,13 @@ bool XrApp::Initialize(struct android_app* app)
     if (!CreateSession())
     {
         return false;
+    }
+
+    if (app->activity->internalDataPath != nullptr)
+    {
+        rememberedServerPath_ =
+            std::string(app->activity->internalDataPath) + "/last_wifi_server";
+        LoadRememberedWifiServer();
     }
 
     // Don't create swapchains yet — wait for SESSION_READY
@@ -2204,6 +2219,12 @@ void XrApp::StartNetworking()
     lastLatencyReportTime_ = {};
     lastKeyframeRequestTime_ = {};
     lastObservedDroppedFrames_ = 0;
+    lastObservedPacketsReceived_ = 0;
+    lastPacketProgressNs_ = 0;
+    {
+        std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
+        serverReplies_ = {};
+    }
     latencySamples_ = {};
     lastFrameReceiveTimeNs_ = 0;
     lastFrameSubmitTimeNs_ = 0;
@@ -2243,10 +2264,47 @@ void XrApp::StartNetworking()
     networkReceiver_->StartDiscovery(
         [this](const protocol::ServerAnnounce& server, const char* serverIp) {
             OnServerFound(server, serverIp);
-        });
+        },
+        rememberedServerIp_);
 
     LOGI("Network discovery started, listening for server broadcasts on port %d",
          protocol::DISCOVERY_PORT);
+}
+
+void XrApp::LoadRememberedWifiServer()
+{
+    FILE* file = fopen(rememberedServerPath_.c_str(), "r");
+    if (file == nullptr)
+    {
+        return;
+    }
+    char address[INET_ADDRSTRLEN] = {};
+    const bool read = fgets(address, sizeof(address), file) != nullptr;
+    fclose(file);
+    in_addr parsed = {};
+    if (read && inet_pton(AF_INET, address, &parsed) == 1)
+    {
+        rememberedServerIp_ = address;
+        LOGI("Remembered Wi-Fi server: %s", address);
+    }
+}
+
+void XrApp::RememberWifiServer(const char* serverIp)
+{
+    if (rememberedServerPath_.empty() || rememberedServerIp_ == serverIp)
+    {
+        return;
+    }
+    rememberedServerIp_ = serverIp;
+    FILE* file = fopen(rememberedServerPath_.c_str(), "w");
+    if (file == nullptr)
+    {
+        LOGW("Failed to remember Wi-Fi server %s", serverIp);
+        return;
+    }
+    fputs(serverIp, file);
+    fclose(file);
+    LOGI("Remembered Wi-Fi server %s for direct discovery", serverIp);
 }
 
 void XrApp::StopNetworking()
@@ -2257,6 +2315,7 @@ void XrApp::StopNetworking()
 void XrApp::ResetConnection(const char* reason)
 {
     LOGI("Resetting connection: %s", reason != nullptr ? reason : "unspecified");
+    DiscardUsbAdbProbe();
     StopControlReceiver();
     StopStreamConfigWorker();
     CloseControlSocket();
@@ -2340,6 +2399,12 @@ void XrApp::ResetConnection(const char* reason)
     lastLatencyReportTime_ = {};
     lastKeyframeRequestTime_ = {};
     lastObservedDroppedFrames_ = 0;
+    lastObservedPacketsReceived_ = 0;
+    lastPacketProgressNs_ = 0;
+    {
+        std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
+        serverReplies_ = {};
+    }
     {
         std::lock_guard<std::mutex> pendingLock(pendingStreamConfigMutex_);
         pendingStreamConfigUpdate_ = {};
@@ -2358,6 +2423,7 @@ void XrApp::ResetConnection(const char* reason)
     latencySamples_ = {};
     nalUnitsReceived_ = 0;
     pendingDecoderSubmitFailures_.store(0);
+    decoderAwaitingKeyframe_.store(false);
     decodedFrameCount_ = 0;
 }
 
@@ -2371,6 +2437,7 @@ void XrApp::OnConnectionLost(const char* reason)
 
     LOGI("Connection lost: %s", reason != nullptr ? reason : "unspecified");
     shellStatusText_ = reason != nullptr ? reason : "Connection lost";
+    lastConnectionLossReason_.store(reason);
     connectionState_.store(ConnectionState::Disconnected);
     needsReconnect_.store(true);
 }
@@ -2410,37 +2477,30 @@ bool XrApp::OpenControlSocket(const char* serverIp)
     return true;
 }
 
-bool XrApp::OpenUsbControlSocket()
+int XrApp::OpenUsbControlSocket()
 {
-    if (controlTcpSocket_ >= 0)
-    {
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-    }
-
-    controlTcpSocket_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (controlTcpSocket_ < 0)
+    int controlSocket = socket(AF_INET, SOCK_STREAM, 0);
+    if (controlSocket < 0)
     {
         LOGE("Failed to create USB TCP control socket");
-        return false;
+        return -1;
     }
-    ConfigureTcpSocket(controlTcpSocket_);
+    ConfigureTcpSocket(controlSocket);
     timeval timeout = {0, 250000};
-    setsockopt(controlTcpSocket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(controlSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
     sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(protocol::CONTROL_PORT);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (connect(controlTcpSocket_, (sockaddr*)&addr, sizeof(addr)) < 0)
+    if (connect(controlSocket, (sockaddr*)&addr, sizeof(addr)) < 0)
     {
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-        return false;
+        close(controlSocket);
+        return -1;
     }
 
-    return true;
+    return controlSocket;
 }
 
 void XrApp::CloseControlSocket()
@@ -2511,27 +2571,22 @@ void XrApp::OnServerFound(const protocol::ServerAnnounce& server, const char* se
                                   : TransportMode::WifiUdp);
 }
 
-bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
+XrApp::UsbAdbProbe XrApp::ProbeUsbAdbServer(bool logUnavailable)
 {
-    if (IsConnected() || needsReconnect_.load())
-    {
-        return false;
-    }
-
-    ConnectionState previousState = connectionState_.load();
-    if (!OpenUsbControlSocket())
+    UsbAdbProbe probe;
+    const int controlSocket = OpenUsbControlSocket();
+    if (controlSocket < 0)
     {
         if (logUnavailable)
         {
             LOGI("USB ADB control socket not available; adb reverse may not be configured");
         }
-        connectionState_.store(previousState);
-        return false;
+        return probe;
     }
 
     protocol::TcpRecordHeader header = {};
     std::vector<uint8_t> payload;
-    if (!ReadTcpRecord(controlTcpSocket_, header, payload) ||
+    if (!ReadTcpRecord(controlSocket, header, payload) ||
         header.type != protocol::TcpRecordType::ServerAnnounce ||
         payload.size() < protocol::SERVER_ANNOUNCE_BASE_SIZE)
     {
@@ -2539,20 +2594,74 @@ bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
         {
             LOGW("USB ADB control connected but no valid ServerAnnounce was received");
         }
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
-        connectionState_.store(previousState);
+        close(controlSocket);
+        return probe;
+    }
+
+    memcpy(&probe.server, payload.data(), std::min(payload.size(), sizeof(probe.server)));
+    probe.socket = controlSocket;
+    return probe;
+}
+
+bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
+{
+    if (probe.socket < 0)
+    {
+        return false;
+    }
+    if (IsConnected() || needsReconnect_.load())
+    {
+        close(probe.socket);
         return false;
     }
 
-    protocol::ServerAnnounce server = {};
-    memcpy(&server, payload.data(), std::min(payload.size(), sizeof(server)));
-    ConfigureServerConnection(server, "127.0.0.1", TransportMode::UsbAdbTcp);
+    if (controlTcpSocket_ >= 0)
+    {
+        close(controlTcpSocket_);
+    }
+    controlTcpSocket_ = probe.socket;
+    ConfigureServerConnection(probe.server, "127.0.0.1", TransportMode::UsbAdbTcp);
     return IsConnected();
+}
+
+void XrApp::DiscardUsbAdbProbe()
+{
+    if (usbAdbProbe_.valid())
+    {
+        const UsbAdbProbe probe = usbAdbProbe_.get();
+        if (probe.socket >= 0)
+        {
+            close(probe.socket);
+        }
+    }
+}
+
+bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
+{
+    if (IsConnected() || needsReconnect_.load())
+    {
+        return false;
+    }
+    return AdoptUsbAdbProbe(ProbeUsbAdbServer(logUnavailable));
 }
 
 void XrApp::RetryUsbAdbTransportIfNeeded()
 {
+    // The probe connects and waits up to 250 ms for a ServerAnnounce, so it runs off the XR frame
+    // thread; its result is adopted here once it is ready.
+    if (usbAdbProbe_.valid())
+    {
+        if (usbAdbProbe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return;
+        }
+        if (AdoptUsbAdbProbe(usbAdbProbe_.get()))
+        {
+            LOGI("USB ADB transport selected after retry");
+        }
+        return;
+    }
+
     if (IsConnected() || needsReconnect_.load())
     {
         return;
@@ -2578,10 +2687,7 @@ void XrApp::RetryUsbAdbTransportIfNeeded()
         LOGI("Retrying USB ADB transport (attempt %u)", usbAdbRetryAttempts_);
     }
 
-    if (TryStartUsbAdbTransport(logAttempt))
-    {
-        LOGI("USB ADB transport selected after retry");
-    }
+    usbAdbProbe_ = std::async(std::launch::async, &XrApp::ProbeUsbAdbServer, logAttempt);
 }
 
 void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
@@ -2639,6 +2745,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     videoHeight_ = server.renderHeight;
     strncpy(serverIp_, serverIp, sizeof(serverIp_) - 1);
     serverIp_[sizeof(serverIp_) - 1] = '\0';
+    strncpy(serverName_, server.serverName, sizeof(serverName_) - 1);
+    serverName_[sizeof(serverName_) - 1] = '\0';
     connectionTime_ = std::chrono::steady_clock::now();
 
     serverFoveatedEncodingEnabled_ =
@@ -2891,7 +2999,8 @@ void XrApp::SendClientConnect(const char* serverIp)
         protocol::CLIENT_CAPABILITY_FOVEATED_ENCODING |
         protocol::CLIENT_CAPABILITY_FOVEATION_EYE_CENTER |
         protocol::CLIENT_CAPABILITY_CLIENT_UPSCALING |
-        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE;
+        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE |
+        protocol::CLIENT_CAPABILITY_CONTROL_REPLIES;
     if (foveationAvailable_ && foveationConfigurationAvailable_ && swapchainUpdateAvailable_)
     {
         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CLIENT_FOVEATION;
@@ -2914,6 +3023,7 @@ void XrApp::SendClientConnect(const char* serverIp)
     {
         send(controlSocket_, &connect, sizeof(connect), MSG_DONTWAIT);
     }
+    lastClientConnectSentNs_ = SteadyClockNowNs();
 
     LOGI("Sent ClientConnect via %s to %s:%d (device='%s' refresh=%uHz maxBitrate=%u capabilities=0x%x passthrough=%d)",
          usbAdb ? "USB ADB" : "WiFi", serverIp, protocol::CONTROL_PORT,
@@ -3027,6 +3137,19 @@ void XrApp::HandleControlPayload(const uint8_t* data, size_t size)
     if (data == nullptr || size < 1)
     {
         return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(serverRepliesMutex_);
+        if (quest_link::ApplyControlReply(serverReplies_, data, size, SteadyClockNowNs()))
+        {
+            if (data[0] == static_cast<uint8_t>(protocol::MessageType::ConnectResult))
+            {
+                LOGI("ConnectResult %u from server (owner='%s')",
+                     static_cast<uint32_t>(serverReplies_.connectResult),
+                     serverReplies_.ownerName.c_str());
+            }
+            return;
+        }
     }
     const auto type = static_cast<protocol::ControlType>(data[0]);
     if (type == protocol::ControlType::StreamConfigUpdate &&
@@ -3465,7 +3588,7 @@ void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
 
     auto now = std::chrono::steady_clock::now();
     if (lastKeyframeRequestTime_.time_since_epoch().count() != 0 &&
-        now - lastKeyframeRequestTime_ < std::chrono::milliseconds(100))
+        now - lastKeyframeRequestTime_ < kKeyframeRequestCooldown)
     {
         return;
     }
@@ -3708,12 +3831,20 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         activeVideoCodec_.store(videoCodec);
     }
 
+    const bool keyframe = (flags & protocol::VIDEO_FLAG_KEYFRAME) != 0;
+    if (decoderAwaitingKeyframe_.load() && !keyframe)
+    {
+        // A frame the decoder never received is referenced by this one.
+        return;
+    }
+
     if (videoDecoder_ && videoDecoder_->IsInitialized())
     {
         const bool alphaBlend = (flags & protocol::VIDEO_FLAG_ALPHA_BLEND) != 0;
         streamHasPackedAlpha_.store((flags & protocol::VIDEO_FLAG_PACKED_ALPHA) != 0);
         bool submitted = videoDecoder_->SubmitNalUnit(
             data, size, timestampNs / 1000, receiveTimeNs, alphaBlend);
+        decoderAwaitingKeyframe_.store(!submitted);
         if (!submitted)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
@@ -3742,6 +3873,9 @@ void XrApp::RunFrame()
     if (needsReconnect_.load())
     {
         needsReconnect_.store(false);
+        // Keep the reason on the shell through the reconnect, until video plays again.
+        shellHint_ = quest_link::HintForConnectionLoss(lastConnectionLossReason_.exchange(nullptr),
+                                                       serverName_);
         LOGI("Reconnecting to server...");
         ResetConnection("connection lost");
         StartNetworking();
@@ -3767,13 +3901,70 @@ void XrApp::RunFrame()
     }
 
     if (connectionState_.load() == ConnectionState::Connected &&
-        !hasVideoTexture_ &&
-        connectionTime_ != std::chrono::steady_clock::time_point{})
+        connectionTime_ != std::chrono::steady_clock::time_point{} &&
+        networkReceiver_)
     {
-        auto noInitialVideoFor = std::chrono::steady_clock::now() - connectionTime_;
-        if (std::chrono::duration_cast<std::chrono::seconds>(noInitialVideoFor).count() >= 5)
+        const int64_t nowNs = SteadyClockNowNs();
+        const uint32_t packets = networkReceiver_->GetPacketsReceived();
+        if (packets != lastObservedPacketsReceived_)
         {
+            lastObservedPacketsReceived_ = packets;
+            lastPacketProgressNs_ = nowNs;
+        }
+        quest_link::ServerReplies replies;
+        {
+            std::lock_guard<std::mutex> lock(serverRepliesMutex_);
+            replies = serverReplies_;
+        }
+        // A single UDP ClientConnect can be lost; repeat it until the server starts streaming.
+        // A refused one is retried over USB too.
+        if ((transportMode_ != TransportMode::UsbAdbTcp || replies.Refused()) &&
+            quest_link::ShouldResendClientConnect(packets, lastClientConnectSentNs_, nowNs, replies))
+        {
+            SendClientConnect(serverIp_);
+        }
+
+        quest_link::VideoActivity activity;
+        activity.connectedNs = SteadyClockNs(connectionTime_);
+        activity.lastPacketNs = lastPacketProgressNs_;
+        activity.lastDecodedNs = hasVideoTexture_ ? SteadyClockNs(lastVideoFrameTime_) : 0;
+        activity.lastServerReplyNs = replies.lastReplyNs;
+        activity.lastStreamIdleNs = replies.lastStreamIdleNs;
+        const quest_link::VideoHealth health = quest_link::EvaluateVideoHealth(activity, nowNs);
+        const quest_link::ServerWaitText waitText =
+            quest_link::TextForServerWait(replies, health, serverName_);
+        if (!waitText.status.empty())
+        {
+            shellStatusText_ = waitText.status;
+            shellHint_ = waitText.hint;
+        }
+        switch (health)
+        {
+        case quest_link::VideoHealth::NoInitialVideo:
             OnConnectionLost("no initial video frames for 5 seconds");
+            break;
+        case quest_link::VideoHealth::StreamLost:
+            // Stream lost (app closed, Mac disconnected, etc.)
+            hasVideoTexture_ = false;
+            hasCurrentRenderPose_ = false;
+            presentedVideoFrame_ = {};
+            OnConnectionLost("no video packets for 2 seconds");
+            break;
+        case quest_link::VideoHealth::Stalled:
+            // Packets still arrive but nothing decodes: the link is lossy, not gone.
+            if (std::chrono::steady_clock::now() - lastKeyframeRequestTime_ >=
+                kKeyframeRequestCooldown)
+            {
+                const int64_t sinceNs =
+                    nowNs - (activity.lastDecodedNs != 0 ? activity.lastDecodedNs
+                                                         : activity.connectedNs);
+                RequestKeyframe(protocol::KEYFRAME_REASON_DECODE_STALL,
+                                static_cast<uint32_t>(sinceNs / 1000000));
+            }
+            break;
+        case quest_link::VideoHealth::WaitingForApp:
+        case quest_link::VideoHealth::Healthy:
+            break;
         }
     }
 
@@ -4024,28 +4215,15 @@ void XrApp::RunFrame()
     {
         uint32_t droppedFrames = networkReceiver_->GetFramesDropped();
         auto now = std::chrono::steady_clock::now();
-        if (pendingDecoderSubmitFailures_.load() > 0 &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
+        // A lost frame breaks the reference chain: frames are held back until a keyframe, so keep
+        // asking for one (spaced by the cooldown) in case a request or the IDR itself is lost.
+        if ((decoderAwaitingKeyframe_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
+            now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
         {
-            const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0);
+            const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0) +
+                                    (droppedFrames - lastObservedDroppedFrames_);
             RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS, losses);
-        }
-        if (droppedFrames > lastObservedDroppedFrames_ &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
-        {
-            RequestKeyframe(protocol::KEYFRAME_REASON_FRAME_LOSS,
-                            droppedFrames - lastObservedDroppedFrames_);
-        }
-        lastObservedDroppedFrames_ = droppedFrames;
-
-        auto sinceVideo = now - lastVideoFrameTime_;
-        if (IsConnected() && hasVideoTexture_ &&
-            sinceVideo >= std::chrono::milliseconds(200) &&
-            now - lastKeyframeRequestTime_ >= std::chrono::milliseconds(100))
-        {
-            RequestKeyframe(protocol::KEYFRAME_REASON_DECODE_STALL,
-                            static_cast<uint32_t>(
-                                std::chrono::duration_cast<std::chrono::milliseconds>(sinceVideo).count()));
+            lastObservedDroppedFrames_ = droppedFrames;
         }
     }
 
@@ -4208,6 +4386,11 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
                         }
                         hasVideoTexture_ = true;
                         lastVideoFrameTime_ = std::chrono::steady_clock::now();
+                        shellHint_ = {};
+                        if (transportMode_ == TransportMode::WifiUdp)
+                        {
+                            RememberWifiServer(serverIp_);
+                        }
                         presentedVideoFrame_.valid = true;
                         presentedVideoFrame_.texture = videoTexture_;
                         presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;
@@ -4253,42 +4436,27 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
             }
 
         }
-        else if (hasVideoTexture_)
+        else if (hasVideoTexture_ && presentedVideoFrame_.valid)
         {
-            // Check if the stream has been lost (no new frames for 2 seconds)
-            auto elapsed = std::chrono::steady_clock::now() - lastVideoFrameTime_;
-            if (std::chrono::duration_cast<std::chrono::seconds>(elapsed).count() >= 2)
+            // No new frame: keep showing the last one. RunFrame() decides when the stream is lost.
+            hasVideo = true;
+            reusingPresentedFrame = true;
+            presentedVideoFrame_.consecutiveReuses++;
+            staleFrameReusesSinceLastReport_++;
+
+            const bool canUseReprojectedPose =
+                clientReprojectionMode_ != protocol::ClientReprojectionMode::Off &&
+                presentedVideoFrame_.hasRenderPose;
+            if (canUseReprojectedPose)
             {
-                // Stream lost (Godot closed, Mac disconnected, etc.)
-                hasVideoTexture_ = false;
-                hasCurrentRenderPose_ = false;
-                presentedVideoFrame_ = {};
-                OnConnectionLost("no video frames for 2 seconds");
+                currentRenderPose_ = presentedVideoFrame_.renderPose;
+                hasCurrentRenderPose_ = true;
+                reprojectedFramesSinceLastReport_++;
             }
             else
             {
-                if (presentedVideoFrame_.valid)
-                {
-                    hasVideo = true;
-                    reusingPresentedFrame = true;
-                    presentedVideoFrame_.consecutiveReuses++;
-                    staleFrameReusesSinceLastReport_++;
-
-                    const bool canUseReprojectedPose =
-                        clientReprojectionMode_ != protocol::ClientReprojectionMode::Off &&
-                        presentedVideoFrame_.hasRenderPose;
-                    if (canUseReprojectedPose)
-                    {
-                        currentRenderPose_ = presentedVideoFrame_.renderPose;
-                        hasCurrentRenderPose_ = true;
-                        reprojectedFramesSinceLastReport_++;
-                    }
-                    else
-                    {
-                        currentRenderPose_ = {};
-                        hasCurrentRenderPose_ = false;
-                    }
-                }
+                currentRenderPose_ = {};
+                hasCurrentRenderPose_ = false;
             }
         }
     }
@@ -4624,6 +4792,10 @@ void XrApp::RenderShellToSwapchain(int eye, bool transparentBackground)
         : "MODE 3D GRID";
     AppendPanelText(triangles, shellPanelLayout_, -0.335f, 0.015f, 0.0055f,
                     modeText, dimText);
+    AppendPanelText(triangles, shellPanelLayout_, -0.335f, -0.038f, 0.0042f,
+                    UppercaseAscii(shellHint_.line1, quest_link::ShellHintLineChars), text);
+    AppendPanelText(triangles, shellPanelLayout_, -0.335f, -0.072f, 0.0042f,
+                    UppercaseAscii(shellHint_.line2, quest_link::ShellHintLineChars), text);
     AppendPanelTextCentered(triangles, shellPanelLayout_,
                             shellPanelLayout_.buttons[0].centerX,
                             shellPanelLayout_.buttons[0].centerY,

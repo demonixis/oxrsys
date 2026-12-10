@@ -44,6 +44,13 @@ struct VisionControllerState: Sendable {
     var aimOrientation: simd_quatf? = nil
 }
 
+private struct TrackedControllerPose {
+    let position: SIMD3<Float>
+    let orientation: simd_quatf
+    var aimPosition: SIMD3<Float>?
+    var aimOrientation: simd_quatf?
+}
+
 struct VisionTrackingSnapshot: Sendable {
     var position: SIMD3<Float> = .zero
     var orientation: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
@@ -78,16 +85,18 @@ final class VisionTrackingManager: @unchecked Sendable {
     private var sessionGeneration: UInt64 = 0
     private var runTask: Task<Void, Never>?
     private var sampleTimer: DispatchSourceTimer?
+    /// Tracking sample period: the display's measured refresh interval once the renderer has
+    /// reported it, 90 Hz until then. Read and written on `queue`.
+    private var sampleIntervalNs = 11_111_111
     private var running = false
-    private var accessoryTrackingProvider: Any?
+    /// The last head pose sent, repeated while ARKit has no device anchor (the immersive view is
+    /// paused) so the server keeps the session instead of timing the headset out.
+    private var lastSnapshot: VisionTrackingSnapshot?
     private var accessoryAnchorLogCounter = 0
-    // Accessory anchors from the provider's async update stream, kept fresh per hand ([0]=left,
-    // [1]=right). AccessoryTrackingProvider.latestAnchors does NOT update with the controller — it
-    // returns the anchor captured at connect — so (unlike hand tracking) the live pose must come
-    // from consuming anchorUpdates and predicting the stored anchor to the frame time.
-    private let accessoryAnchorLock = NSLock()
-    private var storedAccessoryAnchors: [AccessoryAnchor?] = [nil, nil]
-    private var accessoryConsumeTask: Task<Void, Never>?
+    // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
+    // rather than on a timer that would usually miss them.
+    private var lastLoggedControllerInput: [String] = ["", ""]
+    private var lastTrackedControllerPose: [TrackedControllerPose?] = [nil, nil]
     private var lastHeadOrientation: simd_quatf?
 
     private var headVelocityEstimator = TrackingVelocityEstimator()
@@ -124,9 +133,29 @@ final class VisionTrackingManager: @unchecked Sendable {
         } else {
             NSLog("[SpatialDiag] visionOS < 26: accessory tracking unavailable")
         }
+        // visionOS 27 added GCSpatialAccessory, a separate GCDevice class with its own discovery
+        // array and its own connect/disconnect notifications. If spatial controllers now surface
+        // there instead of in GCController.controllers(), every lookup keyed on GCController goes
+        // quiet — no accessory provider, no tracking, no buttons — with nothing logged, because an
+        // empty controller list is indistinguishable from "nothing is paired". Dump both lists so
+        // one run says which side the hardware is actually on.
+        func dumpSpatial(_ tag: String) {
+            guard #available(visionOS 27.0, *) else { return }
+            let accessories = GCSpatialAccessory.spatialAccessories
+            NSLog("[SpatialDiag] \(tag): GCSpatialAccessory.spatialAccessories=\(accessories.count)")
+            for accessory in accessories {
+                NSLog("[SpatialDiag]   '\(accessory.vendorName ?? "?")' productCategory='\(accessory.productCategory)' input=\(accessory.input != nil)")
+            }
+        }
+
         dump("launch")
+        dumpSpatial("launch")
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { _ in dump("didConnect") }
         NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { _ in dump("didDisconnect") }
+        if #available(visionOS 27.0, *) {
+            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidConnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidConnect") }
+            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidDisconnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidDisconnect") }
+        }
     }
 
     /// Enable hand-gesture controller emulation (pinch/curl → buttons/trigger/grip, wrist → pose).
@@ -155,12 +184,22 @@ final class VisionTrackingManager: @unchecked Sendable {
             }
 
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-            timer.schedule(deadline: .now(), repeating: .nanoseconds(11_111_111), leeway: .microseconds(500))
+            timer.schedule(deadline: .now(), repeating: .nanoseconds(sampleIntervalNs), leeway: .microseconds(500))
             timer.setEventHandler { [weak self] in
                 self?.sampleTracking()
             }
             sampleTimer = timer
             timer.resume()
+        }
+    }
+
+    /// Sample tracking once per display refresh: visionOS changes the rate on its own.
+    func setSampleInterval(nanoseconds: Int) {
+        queue.async { [self] in
+            guard nanoseconds != sampleIntervalNs else { return }
+            sampleIntervalNs = nanoseconds
+            sampleTimer?.schedule(deadline: .now(), repeating: .nanoseconds(nanoseconds), leeway: .microseconds(500))
+            print("[VisionTracking] Sampling every \(Double(nanoseconds) / 1_000_000) ms")
         }
     }
 
@@ -188,19 +227,16 @@ final class VisionTrackingManager: @unchecked Sendable {
     /// Stop the running session and cancel work. Must be called on `queue`.
     private func tearDownLocked() {
         running = false
+        lastSnapshot = nil
         sessionGeneration &+= 1
         sampleTimer?.cancel()
         sampleTimer = nil
         runTask?.cancel()
         runTask = nil
         session.stop()
-        accessoryConsumeTask?.cancel()
-        accessoryConsumeTask = nil
-        accessoryTrackingProvider = nil
-        accessoryAnchorLock.lock()
-        storedAccessoryAnchors = [nil, nil]
-        accessoryAnchorLock.unlock()
         lastHeadOrientation = nil
+        lastLoggedControllerInput = ["", ""]
+        lastTrackedControllerPose = [nil, nil]
         SpatialControllerSupport.resetDiagnostics()
         headVelocityEstimator.reset()
         gestureEmulator.reset()
@@ -218,21 +254,7 @@ final class VisionTrackingManager: @unchecked Sendable {
                 return
             }
             print("[VisionTracking] Started")
-            if #available(visionOS 26.0, *) {
-                let accessoryProvider = queue.sync { () -> AccessoryTrackingProvider? in
-                    guard sessionGeneration == generation else { return nil }
-                    return accessoryTrackingProvider as? AccessoryTrackingProvider
-                }
-                if let accessoryProvider {
-                    let task: Task<Void, Never> = Task { [weak self] in
-                        await self?.consumeAccessoryAnchors(accessoryProvider)
-                    }
-                    queue.sync {
-                        guard sessionGeneration == generation else { return task.cancel() }
-                        accessoryConsumeTask = task
-                    }
-                }
-            }
+            await AccessoryControllerTracking.shared.restart()
         } catch {
             print("[VisionTracking] Failed to start: \(error)")
         }
@@ -243,8 +265,7 @@ final class VisionTrackingManager: @unchecked Sendable {
     }
 
     /// Builds the provider set for one session start. Returns nil once a teardown has superseded
-    /// this start: requesting authorization and constructing `Accessory(device:)` both suspend for
-    /// long enough that a disconnect/reconnect can recreate the session and providers underneath
+    /// this start: requesting authorization suspends for long enough that a disconnect/reconnect can recreate the session and providers underneath
     /// us, and running the stale array against the new session leaves a dead provider inside a
     /// live one — which showed up as hand tracking reporting "provider is not running" for a whole
     /// session while world and accessory tracking worked.
@@ -259,8 +280,7 @@ final class VisionTrackingManager: @unchecked Sendable {
 
         let authorizationTypes = Set(
             WorldTrackingProvider.requiredAuthorizations +
-            (HandTrackingProvider.isSupported ? HandTrackingProvider.requiredAuthorizations : []) +
-            accessoryAuthorizationTypes()
+            (HandTrackingProvider.isSupported ? HandTrackingProvider.requiredAuthorizations : [])
         )
 
         if !authorizationTypes.isEmpty {
@@ -277,72 +297,7 @@ final class VisionTrackingManager: @unchecked Sendable {
             providers.append(handTracking)
         }
 
-        if #available(visionOS 26.0, *),
-           AccessoryTrackingProvider.isSupported,
-           let accessoryProvider = await makeAccessoryTrackingProvider() {
-            guard isCurrent(generation) else { return nil }
-            queue.sync { accessoryTrackingProvider = accessoryProvider }
-            providers.append(accessoryProvider)
-        } else {
-            guard isCurrent(generation) else { return nil }
-            queue.sync { accessoryTrackingProvider = nil }
-        }
-
         return (session, providers)
-    }
-
-    private func accessoryAuthorizationTypes() -> [ARKitSession.AuthorizationType] {
-        if #available(visionOS 26.0, *), AccessoryTrackingProvider.isSupported {
-            return AccessoryTrackingProvider.requiredAuthorizations
-        }
-        return []
-    }
-
-    @available(visionOS 26.0, *)
-    private func makeAccessoryTrackingProvider() async -> AccessoryTrackingProvider? {
-        // Only spatial controllers (e.g. PSVR2 Sense) can be tracked as accessories; a regular
-        // gamepad (Xbox) is not one, and Accessory(device:) would just throw for it.
-        let controllers = GCController.controllers().filter {
-            $0.productCategory == GCProductCategorySpatialController
-        }
-        print("[VisionTracking] spatial controllers detected: \(controllers.count) "
-              + "\(controllers.map { $0.vendorName ?? "?" })")
-        guard !controllers.isEmpty else { return nil }
-
-        var accessories: [Accessory] = []
-        accessories.reserveCapacity(controllers.count)
-
-        for controller in controllers {
-            do {
-                accessories.append(try await Accessory(device: controller))
-            } catch {
-                print("[VisionTracking] Failed to create accessory for controller \(controller.vendorName ?? "Unknown"): \(error)")
-            }
-        }
-
-        guard !accessories.isEmpty else { return nil }
-        print("[VisionTracking] Tracking \(accessories.count) accessory controllers")
-        return AccessoryTrackingProvider(accessories: accessories)
-    }
-
-    /// Keep a fresh anchor per hand from the provider's async update stream. Required because
-    /// `latestAnchors` does not update for accessories — without this the controller pose freezes
-    /// at the connect pose. sampleTracking predicts these stored anchors to the frame time.
-    @available(visionOS 26.0, *)
-    private func consumeAccessoryAnchors(_ provider: AccessoryTrackingProvider) async {
-        for await update in provider.anchorUpdates {
-            let anchor = update.anchor
-            guard let chirality = controllerHandedness(for: anchor) else { continue }
-            let hand: Int
-            switch chirality {
-            case .left: hand = 0
-            case .right: hand = 1
-            default: continue
-            }
-            accessoryAnchorLock.lock()
-            storedAccessoryAnchors[hand] = (update.event == .removed) ? nil : anchor
-            accessoryAnchorLock.unlock()
-        }
     }
 
     private func sampleTracking() {
@@ -350,6 +305,13 @@ final class VisionTrackingManager: @unchecked Sendable {
         let timestamp = CACurrentMediaTime()
         guard let deviceAnchor = worldTracking.queryDeviceAnchor(atTimestamp: timestamp) else {
             headVelocityEstimator.reset()
+            if let last = lastSnapshot {
+                // Head pose only: no velocities, and no controllers or hands, whose missing
+                // active flags keep the runtime's last valid poses.
+                var held = VisionTrackingSnapshot(position: last.position, orientation: last.orientation)
+                held.timestampNs = Int64(timestamp * 1_000_000_000)
+                onTrackingUpdate?(held)
+            }
             return
         }
 
@@ -400,29 +362,42 @@ final class VisionTrackingManager: @unchecked Sendable {
             snapshot.rightHand = makeHandState(from: rightHandAnchor)
         }
 
-        if #available(visionOS 26.0, *),
-           let accessoryProvider = accessoryTrackingProvider as? AccessoryTrackingProvider {
-            accessoryAnchorLock.lock()
-            let stored = storedAccessoryAnchors
-            accessoryAnchorLock.unlock()
+        if AccessoryTrackingProvider.isSupported {
+            let left = AccessoryControllerTracking.shared.current(isLeftHand: true)
+            let right = AccessoryControllerTracking.shared.current(isLeftHand: false)
 
             // Predict each fresh anchor to the frame's timestamp (the instant the head pose is
             // queried for). The pose itself is read live via accessoryTransform().
+            // Only a tracked anchor can be predicted; visionOS rejects an untracked one with
+            // "A tracked input anchor must be supplied" on every sample, which floods the log
+            // whenever a controller is set down or occluded. Fall back to the stored anchor.
+            func predicted(_ hand: AccessoryControllerTracking.HandController) -> AccessoryAnchor? {
+                guard hand.anchor.isTracked else { return nil }
+                return hand.provider.predictAnchor(for: hand.anchor, at: timestamp)
+            }
+
             var leftPredicted = false
-            if let leftAnchor = stored[0] {
-                let predicted = accessoryProvider.predictAnchor(for: leftAnchor, at: timestamp)
-                leftPredicted = predicted != nil
-                snapshot.leftController = makeControllerState(from: predicted ?? leftAnchor, isLeftHand: true)
+            if let left {
+                let prediction = predicted(left)
+                leftPredicted = prediction != nil
+                snapshot.leftController = makeControllerState(from: prediction ?? left.anchor,
+                                                              controller: left.controller, isLeftHand: true)
             }
-            if let rightAnchor = stored[1] {
-                let predicted = accessoryProvider.predictAnchor(for: rightAnchor, at: timestamp)
-                snapshot.rightController = makeControllerState(from: predicted ?? rightAnchor, isLeftHand: false)
+            if let right {
+                snapshot.rightController = makeControllerState(from: predicted(right) ?? right.anchor,
+                                                               controller: right.controller, isLeftHand: false)
             }
+
+            // Button/axis diagnostics, printed on change so a press is caught between the 2 s
+            // pose logs. Poses streaming while every value here stays zero would place the break
+            // in the input read rather than anywhere downstream.
+            logControllerInputChange(snapshot.leftController, isLeftHand: true)
+            logControllerInputChange(snapshot.rightController, isLeftHand: false)
 
             accessoryAnchorLogCounter += 1
             if accessoryAnchorLogCounter % 180 == 1 {  // ~2 s; a CHANGING Lpos means it is tracking
                 let lp = snapshot.leftController?.position
-                let state = stored[0].map { "\($0.trackingState) isTracked=\($0.isTracked)" } ?? "no-anchor"
+                let state = left.map { "\($0.anchor.trackingState) isTracked=\($0.anchor.isTracked)" } ?? "no-anchor"
                 print("[VisionTracking] accessory L: \(state) predicted=\(leftPredicted) "
                       + "Lpos=\(lp.map { String(format: "(%.2f, %.2f, %.2f)", $0.x, $0.y, $0.z) } ?? "nil")")
             }
@@ -448,6 +423,7 @@ final class VisionTrackingManager: @unchecked Sendable {
             }
         }
 
+        lastSnapshot = snapshot
         onTrackingUpdate?(snapshot)
     }
 
@@ -615,15 +591,6 @@ final class VisionTrackingManager: @unchecked Sendable {
     }
 
     @available(visionOS 26.0, *)
-    private func controllerHandedness(for anchor: AccessoryAnchor) -> Accessory.Chirality? {
-        if let held = anchor.heldChirality {
-            return held
-        }
-        let inherent = anchor.accessory.inherentChirality
-        return inherent == .unspecified ? nil : inherent
-    }
-
-    @available(visionOS 26.0, *)
     /// The controller's LIVE pose.
     ///
     /// `AccessoryAnchor` is a value snapshot: `originFromAnchorTransform` is frozen at the instant
@@ -651,60 +618,54 @@ final class VisionTrackingManager: @unchecked Sendable {
             .ancestorFromSpaceTransformFloat().matrix
     }
 
-    /// The LIVE `GCController` for this hand.
-    ///
-    /// `anchor.accessory.source` captures the controller that existed when the `Accessory` was
-    /// created. A controller that drops and reconnects — which is exactly what happens across a
-    /// stream rejoin — comes back as a NEW `GCController`, leaving that captured reference stale.
-    /// Its `physicalInputProfile` then reports everything released, which shows up as "tracking
-    /// still works but the buttons are dead". Resolve against the currently connected controllers
-    /// instead: prefer the accessory's own device while it is still connected, then fall back to
-    /// the connected spatial controller for this hand.
-    @available(visionOS 26.0, *)
-    private func liveController(for anchor: AccessoryAnchor, isLeftHand: Bool) -> GCController? {
-        let connected = GCController.controllers()
-        if case let .device(device) = anchor.accessory.source,
-           let controller = device as? GCController,
-           connected.contains(where: { $0 === controller }) {
-            return controller
-        }
-
-        let spatial = connected.filter { $0.productCategory == GCProductCategorySpatialController }
-        // The Sense pair distinguishes itself with an "(L)"/"(R)" suffix; fall back to the sole
-        // spatial controller when only one is connected.
-        let suffix = isLeftHand ? "(L)" : "(R)"
-        if let match = spatial.first(where: { ($0.vendorName ?? "").hasSuffix(suffix) }) {
-            return match
-        }
-        return spatial.count == 1 ? spatial.first : nil
+    private func logControllerInputChange(_ state: VisionControllerState?, isLeftHand: Bool) {
+        guard let state else { return }
+        let signature = String(format: "buttons=0x%04X trigger=%.2f grip=%.2f stick=(%.2f, %.2f)",
+                               state.buttonState, state.trigger, state.grip,
+                               state.thumbstick.x, state.thumbstick.y)
+        let index = isLeftHand ? 0 : 1
+        guard lastLoggedControllerInput[index] != signature else { return }
+        lastLoggedControllerInput[index] = signature
+        print("[InputDiag] \(isLeftHand ? "L" : "R") \(signature)")
     }
 
-    private func makeControllerState(from anchor: AccessoryAnchor, isLeftHand: Bool) -> VisionControllerState {
-        let transform = accessoryTransform(anchor)
-        let position = transform.translation
-        // Apply the target profile's grip-convention correction (identity until tuned on-device).
-        let orientation = simd_normalize(
-            simd_quatf(transform.rotationMatrix)
-            * SpatialControllerSupport.gripCorrection(isLeftHand: isLeftHand))
-
-        // PSVR2 Sense buttons/trigger/grip/thumbstick, mapped to Meta Touch (Quest 2) per hand.
-        var input = SpatialControllerSupport.Input()
-        if let controller = liveController(for: anchor, isLeftHand: isLeftHand) {
-            input = SpatialControllerSupport.input(from: controller, isLeftHand: isLeftHand)
+    /// nil until the hand's controller has been tracked once. Only a tracked anchor moves the pose:
+    /// an untracked anchor's coordinate space does not resolve to a real location (a controller
+    /// turned on mid-session reported one near the floor origin), so it keeps the hand's last
+    /// tracked pose while its input stays live.
+    private func makeControllerState(from anchor: AccessoryAnchor, controller: GCController?,
+                                     isLeftHand: Bool) -> VisionControllerState? {
+        let hand = isLeftHand ? 0 : 1
+        if anchor.isTracked {
+            let transform = accessoryTransform(anchor)
+            // Apply the target profile's grip-convention correction (identity until tuned on-device).
+            let orientation = simd_normalize(
+                simd_quatf(transform.rotationMatrix)
+                * SpatialControllerSupport.gripCorrection(isLeftHand: isLeftHand))
+            var pose = TrackedControllerPose(position: transform.translation, orientation: orientation)
+            if let aim = accessoryAimTransform(anchor) {
+                pose.aimPosition = aim.translation
+                pose.aimOrientation = simd_normalize(simd_quatf(aim.rotationMatrix))
+            }
+            lastTrackedControllerPose[hand] = pose
         }
 
+        // PSVR2 Sense buttons/trigger/grip/thumbstick, mapped to Meta Touch (Quest 2) per hand.
+        let input = controller.map {
+            SpatialControllerSupport.input(from: $0, isLeftHand: isLeftHand)
+        } ?? SpatialControllerSupport.Input()
+
+        guard let pose = lastTrackedControllerPose[hand] else { return nil }
         var state = VisionControllerState(
-            position: position,
-            orientation: orientation,
+            position: pose.position,
+            orientation: pose.orientation,
             buttonState: input.buttons,
             trigger: input.trigger,
             grip: input.grip,
             thumbstick: input.thumbstick
         )
-        if let aim = accessoryAimTransform(anchor) {
-            state.aimPosition = aim.translation
-            state.aimOrientation = simd_normalize(simd_quatf(aim.rotationMatrix))
-        }
+        state.aimPosition = pose.aimPosition
+        state.aimOrientation = pose.aimOrientation
         return state
     }
 }

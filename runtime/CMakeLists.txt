@@ -29,6 +29,7 @@ add_library(oxrsys_runtime SHARED
     src/VideoEncoder.mm
     src/OverlayCompositor.mm
     src/EncoderHelperClient.mm
+    src/PeerToPeerBridge.mm
     src/EncoderPathPolicy.cpp
 )
 
@@ -66,6 +67,8 @@ target_link_libraries(oxrsys_runtime PRIVATE
     "-framework CoreMedia"
     "-framework CoreVideo"
     "-framework IOSurface"
+    "-framework IOKit"
+    "-framework Network"
 )
 
 # Only export the negotiation entry point.

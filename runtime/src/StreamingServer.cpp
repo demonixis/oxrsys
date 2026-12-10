@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "StreamingServer.h"
-#include "ClientLiveness.h"
 #include "CompositionLayerAlpha.h"
 #include "Config.h"
+#include "PeerToPeerBridge.h"
+#include "PeerToPeerFraming.h"
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
 #include "RuntimeStatus.h"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -30,6 +32,7 @@
 #include <thread>
 #include <utility>
 
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -60,6 +63,10 @@ constexpr int64_t kClientAdmissionLogIntervalNs =
 constexpr int64_t kClientLivenessTimeoutNs =
     std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::seconds(3)).count();
+// The control thread wakes at least this often to run the liveness check and send StreamIdle.
+constexpr long kControlReceiveTimeoutUs = 100 * 1000;
+// A USB reader waiting on a silent stream checks this often for a newer connection.
+constexpr long kUsbReadPollTimeoutUs = 250 * 1000;
 
 int64_t SteadyClockNowNs()
 {
@@ -346,7 +353,10 @@ bool SendAll(SocketHandle socket, const void* data, size_t size)
     return true;
 }
 
-bool ReadAll(SocketHandle socket, void* data, size_t size)
+// The USB reader sockets carry a receive timeout (kUsbReadPollTimeoutUs). Each time a read times
+// out, a connection waiting on the listener supersedes this one: a half-open ADB stream from a
+// headset that vanished must not keep its reader thread from accepting the next client.
+bool ReadAll(SocketHandle socket, void* data, size_t size, SocketHandle supersedingListener)
 {
     auto* bytes = static_cast<uint8_t*>(data);
     size_t receivedTotal = 0;
@@ -358,6 +368,10 @@ bool ReadAll(SocketHandle socket, void* data, size_t size)
         {
             if (oxrsys::runtime_socket::IsInterruptedOrWouldBlock())
             {
+                if (oxrsys::runtime_socket::SelectOneReadable(supersedingListener, 0, 0) > 0)
+                {
+                    return false;
+                }
                 continue;
             }
             return false;
@@ -372,9 +386,9 @@ bool ReadAll(SocketHandle socket, void* data, size_t size)
 }
 
 bool ReadTcpRecord(SocketHandle socket, oxr::protocol::TcpRecordHeader& header,
-                   std::vector<uint8_t>& payload)
+                   std::vector<uint8_t>& payload, SocketHandle supersedingListener)
 {
-    if (!ReadAll(socket, &header, sizeof(header)))
+    if (!ReadAll(socket, &header, sizeof(header), supersedingListener))
     {
         return false;
     }
@@ -391,7 +405,7 @@ bool ReadTcpRecord(SocketHandle socket, oxr::protocol::TcpRecordHeader& header,
     {
         return true;
     }
-    return ReadAll(socket, payload.data(), payload.size());
+    return ReadAll(socket, payload.data(), payload.size(), supersedingListener);
 }
 
 void ConfigureTcpSocket(SocketHandle socket)
@@ -755,12 +769,15 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     running_.store(true);
     state_.store(State::Broadcasting);
     RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(true);
 
     if (usbAdbEnabled_ && !StartUsbTcpListeners())
     {
         if (!wifiEnabled_)
         {
             spdlog::error("StreamingServer: Failed to start required USB ADB TCP listeners");
+            RuntimeStatus::SetWaitingForClient(false);
+            RuntimeStatus::SetLastError("USB ADB listeners could not start on localhost ports 9944-9946");
             running_.store(false);
             frameQueue_.Stop();
             oxrsys::runtime_socket::Close(broadcastSocket_);
@@ -772,6 +789,24 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         }
         spdlog::warn("StreamingServer: USB ADB TCP listeners unavailable; continuing with WiFi");
         usbAdbEnabled_ = false;
+    }
+
+    // Started before discovery, which holds back its Wi-Fi answers until a headset's link is ready.
+    peerToPeerLinkReady_.store(false);
+    wifiDiscoveryHoldUntilNs_.store(0);
+    if (config.wifiPeerToPeer &&
+        oxrsys::streaming_transport::AllowsPeerToPeer(config.streamingTransport))
+    {
+        peerToPeerBridge_ = std::make_unique<PeerToPeerBridge>();
+        if (peerToPeerBridge_->Start([this] { peerToPeerLinkReady_.store(true); }))
+        {
+            wifiDiscoveryHoldUntilNs_.store(SteadyClockNowNs() + oxrsys::peer_to_peer::kWifiDiscoveryHoldNs);
+        }
+        else
+        {
+            spdlog::warn("StreamingServer: Wi-Fi peer-to-peer link unavailable; continuing with WiFi");
+            peerToPeerBridge_.reset();
+        }
     }
 
     if (wifiEnabled_ && running_.load() && state_.load() == State::Broadcasting)
@@ -797,6 +832,7 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 {
     std::lock_guard<std::mutex> stopLock(stopMutex_);
 
+    const bool wasConnected = state_.load() == State::Connected;
     InvalidateCallbackAccess();
     running_.store(false);
     state_.store(State::Stopped);
@@ -809,8 +845,15 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         std::lock_guard<std::mutex> videoSendLock(videoSendMutex_);
     }
     videoSendCv_.notify_all();
+    ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(false);
+    RuntimeStatus::SetLastRefusedClient("");
     SendUsbDisconnectBestEffort();
+    if (wasConnected)
+    {
+        SendWifiDisconnectBestEffort();
+    }
     StopUsbTcpSockets();
 
     {
@@ -854,6 +897,11 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     JoinWorkerThread(tcpVideoThread_, "USB video");
     JoinWorkerThread(tcpTrackingThread_, "USB tracking");
     JoinWorkerThread(tcpSpatialThread_, "USB spatial");
+    if (peerToPeerBridge_ != nullptr)
+    {
+        peerToPeerBridge_->Stop();
+        peerToPeerBridge_.reset();
+    }
     oxrsys::runtime_socket::Close(videoSocket_);
     frameQueue_.Clear();
     ClearVideoSendQueue();
@@ -878,13 +926,20 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
     return true;
 }
 
+bool StreamingServer::WifiDiscoveryHeld() const
+{
+    return oxrsys::peer_to_peer::WifiDiscoveryHeld(peerToPeerLinkReady_.load(), SteadyClockNowNs(),
+                                                   wifiDiscoveryHoldUntilNs_.load());
+}
+
 void StreamingServer::BroadcastThread()
 {
     oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
 
-    // Beacon to the subnet broadcast and to loopback: macOS does not loop a
-    // 255.255.255.255 broadcast back to local listeners, so a same-machine
-    // client (e.g. the simulator) needs the explicit loopback copy.
+    // Beacon to the limited broadcast, to loopback, and to every interface's subnet broadcast.
+    // macOS does not loop a 255.255.255.255 broadcast back to local listeners, so a same-machine
+    // client (e.g. the simulator) needs the explicit loopback copy, and it sends that broadcast out
+    // of one interface only, so a headset on another interface needs the subnet-directed copy.
     auto makeTarget = [](uint32_t addr) {
         sockaddr_in sa = {};
         sa.sin_family = AF_INET;
@@ -892,22 +947,70 @@ void StreamingServer::BroadcastThread()
         sa.sin_addr.s_addr = addr;
         return sa;
     };
-    const sockaddr_in targets[] = {
-        makeTarget(INADDR_BROADCAST),
-        makeTarget(htonl(INADDR_LOOPBACK)),
-    };
+    const sockaddr_in loopbackTarget = makeTarget(htonl(INADDR_LOOPBACK));
+    std::vector<sockaddr_in> lanTargets;
+    // The interface list is read again every few beacons, so a network that comes up later
+    // is found without restarting the server.
+    constexpr uint32_t kInterfaceRefreshBeacons = 5;
+    uint32_t beaconCount = 0;
 
     while (running_.load() && state_.load() == State::Broadcasting)
     {
-        for (const sockaddr_in& target : targets)
+        if (beaconCount++ % kInterfaceRefreshBeacons == 0)
         {
-            oxrsys::runtime_socket::SendTo(broadcastSocket_,
-                                           &announce,
-                                           sizeof(announce),
-                                           0,
-                                           (const sockaddr*)&target,
-                                           sizeof(target));
+            lanTargets.assign(1, makeTarget(INADDR_BROADCAST));
+            ifaddrs* interfaces = nullptr;
+            if (getifaddrs(&interfaces) == 0)
+            {
+                for (uint32_t address :
+                     oxrsys::streaming_transport::SubnetBroadcastAddresses(interfaces))
+                {
+                    lanTargets.push_back(makeTarget(address));
+                }
+                freeifaddrs(interfaces);
+            }
         }
+
+        if (WifiDiscoveryHeld())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+
+        oxrsys::runtime_socket::SendTo(broadcastSocket_, &announce, sizeof(announce), 0,
+                                       (const sockaddr*)&loopbackTarget, sizeof(loopbackTarget));
+        bool lanSendSucceeded = false;
+        int deniedError = 0;
+        for (const sockaddr_in& target : lanTargets)
+        {
+            if (oxrsys::runtime_socket::SendTo(broadcastSocket_,
+                                               &announce,
+                                               sizeof(announce),
+                                               0,
+                                               (const sockaddr*)&target,
+                                               sizeof(target)) >= 0)
+            {
+                lanSendSucceeded = true;
+            }
+            else if (oxrsys::streaming_transport::SuggestsLocalNetworkDenied(errno))
+            {
+                deniedError = errno;
+            }
+        }
+        std::string localNetworkError;
+        if (!lanSendSucceeded && deniedError != 0)
+        {
+            localNetworkError = std::string("Discovery broadcasts to the local network fail (") +
+                                std::strerror(deniedError) +
+                                "). Allow Local Network access for this app in System Settings > "
+                                "Privacy & Security > Local Network.";
+            if (!localNetworkErrorLogged_)
+            {
+                spdlog::warn("StreamingServer: {}", localNetworkError);
+            }
+        }
+        localNetworkErrorLogged_ = !localNetworkError.empty();
+        RuntimeStatus::SetLocalNetworkError(localNetworkError);
 
         for (int i = 0; i < 10 && running_.load() && state_.load() == State::Broadcasting; i++)
         {
@@ -1001,7 +1104,10 @@ void StreamingServer::ControlThread()
 
     while (running_.load())
     {
-        oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 1, 0);
+        const int64_t nowNs = SteadyClockNowNs();
+        CheckClientLiveness(nowNs);
+        SendStreamIdleIfDue(nowNs);
+        oxrsys::runtime_socket::SetReceiveTimeout(controlSocket_, 0, kControlReceiveTimeoutUs);
 
         sockaddr_in clientAddr = {};
         oxrsys::runtime_socket::SocketLength addrLen = sizeof(clientAddr);
@@ -1023,7 +1129,7 @@ void StreamingServer::ControlThread()
             // Direct discovery is the unicast fallback for Apple clients that cannot receive the
             // UDP broadcast beacon. Keep it append-only and side-effect-free: the normal
             // ClientConnect handshake still selects codecs, capabilities, and stream state.
-            if (wifiEnabled_ && state_.load() == State::Broadcasting)
+            if (wifiEnabled_ && state_.load() == State::Broadcasting && !WifiDiscoveryHeld())
             {
                 const oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
                 oxrsys::runtime_socket::SendTo(controlSocket_,
@@ -1059,7 +1165,7 @@ void StreamingServer::ControlThread()
             if (oxrsys::ShouldHonorWifiDisconnect(state_.load() == State::Connected, usbClient,
                                                   connectedIp, ipStr))
             {
-                HandleClientDisconnect();
+                HandleClientDisconnect("Headset disconnected");
             }
         }
         else
@@ -1118,6 +1224,32 @@ void StreamingServer::SendUsbDisconnectBestEffort()
     }
 }
 
+void StreamingServer::SendWifiDisconnectBestEffort()
+{
+    sockaddr_in clientAddr = {};
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        if (clientUsesUsbAdb_.load() || clientIp_.empty() || clientPort_ == 0 ||
+            inet_pton(AF_INET, clientIp_.c_str(), &clientAddr.sin_addr) != 1)
+        {
+            return;
+        }
+        clientAddr.sin_family = AF_INET;
+        clientAddr.sin_port = htons(clientPort_);
+    }
+
+    // The Wi-Fi client sends ClientConnect from its control socket, so a one-byte ServerDisconnect
+    // to that source lets it return to discovery at once instead of waiting for its video timeout.
+    // Three non-blocking copies cover a single lost datagram without delaying the stop.
+    const uint8_t message = static_cast<uint8_t>(oxr::protocol::MessageType::ServerDisconnect);
+    for (int attempt = 0; attempt < 3; ++attempt)
+    {
+        oxrsys::runtime_socket::SendTo(controlSocket_, &message, sizeof(message), kBestEffortSendFlags,
+                                       reinterpret_cast<const sockaddr*>(&clientAddr),
+                                       sizeof(clientAddr));
+    }
+}
+
 void StreamingServer::StopUsbTcpSockets()
 {
     std::lock_guard<std::mutex> lock(tcpSocketMutex_);
@@ -1172,11 +1304,12 @@ void StreamingServer::TcpControlThread()
         }
 
         spdlog::info("StreamingServer: USB ADB control client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpControlListenSocket_))
             {
                 break;
             }
@@ -1198,7 +1331,7 @@ void StreamingServer::TcpControlThread()
                 // Only the USB ADB session owner may end the session; a WiFi owner stays.
                 if (clientUsesUsbAdb_.load())
                 {
-                    HandleClientDisconnect();
+                    HandleClientDisconnect("Headset disconnected");
                 }
                 break;
             }
@@ -1222,7 +1355,7 @@ void StreamingServer::TcpControlThread()
         }
         if (clientUsesUsbAdb_.load())
         {
-            HandleClientDisconnect();
+            HandleClientDisconnect("USB connection closed");
         }
         spdlog::info("StreamingServer: USB ADB control client disconnected");
     }
@@ -1282,11 +1415,12 @@ void StreamingServer::TcpTrackingThread()
         }
 
         spdlog::info("StreamingServer: USB ADB tracking client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpTrackingListenSocket_))
             {
                 break;
             }
@@ -1341,11 +1475,12 @@ void StreamingServer::TcpSpatialThread()
         }
 
         spdlog::info("StreamingServer: USB ADB spatial client connected");
+        oxrsys::runtime_socket::SetReceiveTimeout(clientSocket, 0, kUsbReadPollTimeoutUs);
         while (running_.load())
         {
             oxr::protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(clientSocket, header, payload))
+            if (!ReadTcpRecord(clientSocket, header, payload, tcpSpatialListenSocket_))
             {
                 break;
             }
@@ -1484,7 +1619,7 @@ void StreamingServer::EncodeThread()
             continue;
         }
 
-        if (forceKeyframe)
+        if (keyframeForcePending_.exchange(false) || forceKeyframe)
         {
             encoder->ForceKeyframe();
         }
@@ -1803,8 +1938,20 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                              "connected; disconnect it first",
                              ipStr, connectedName, connectedIp);
             }
+            const std::string refusedName(
+                clientConnect.deviceName,
+                BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
+            RuntimeStatus::SetLastRefusedClient(
+                refusedName.empty() ? ipStr : std::string(ipStr) + " (" + refusedName + ")");
+            SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Busy, connectedName,
+                              &clientAddr);
             return;
         }
+    }
+    if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/false, ntohs(clientAddr.sin_port)))
+    {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, &clientAddr);
+        return;
     }
 
     // A new client brings a new clock; drop the previous client's tracking history so its
@@ -1827,6 +1974,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         clientUsesUsbAdb_.store(false);
         clientUsesUsbNetwork_.store(oxrsys::streaming_transport::IsUsbNetworkClientAddress(ipStr));
     }
+    clientSupportsControlReplies_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -1845,6 +1993,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     }
     {
         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.Clear();
         packetDispatchState_->clientIp = ipStr;
         packetDispatchState_->videoSocket = videoSocket_;
         packetDispatchState_->videoUsesTcp = false;
@@ -1862,9 +2011,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     UpdatePredictionHorizon();
 
     state_.store(State::Connected);
-    lastClientActivityNs_.store(SteadyClockNowNs(), std::memory_order_relaxed);
-    lastTrackingCountSeen_.store(
-        trackingReceiver_ ? trackingReceiver_->GetPacketCount() : 0, std::memory_order_relaxed);
+    ResetClientLiveness();
 
     {
         std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
@@ -1876,6 +2023,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     }
 
     bool encoderReady = false;
+    std::string connectError;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         bool encoderReplacementDeferred = false;
@@ -1902,6 +2050,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
             // Leave encoderReady false. The common failure path below resumes
             // discovery; a later connection retries the bounded drain.
             spdlog::warn("StreamingServer: WiFi encoder replacement deferred");
+            connectError = "The previous video encoder is still shutting down";
         }
         if (encoderReplacementDeferred)
         {
@@ -1924,6 +2073,8 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                               backendCapabilities.unsupportedReason.empty()
                                   ? "no matching client/backend codec"
                                   : backendCapabilities.unsupportedReason);
+                connectError = "No video codec is supported by both '" + clientName +
+                               "' and " + backendCapabilities.backendName;
                 encoder_.reset();
             }
             else
@@ -2006,6 +2157,12 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         }
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
+                        ResetKeyframeRequests();
+                        {
+                            std::lock_guard<std::mutex> clientLock(clientMutex_);
+                            connectedClientConnect_ = clientConnect;
+                            repeatedConnectLogged_ = false;
+                        }
                         frameIndex_ = 0;
                         encoderReady = true;
                         const bool usbNetworkClient =
@@ -2026,6 +2183,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible WiFi codec");
+                    connectError = "The video encoder failed to initialize for every compatible codec";
                     encoder_.reset();
                 }
             }
@@ -2033,14 +2191,27 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
         else
         {
             spdlog::warn("StreamingServer: No graphics device set, cannot encode video");
+            connectError = "No graphics device is available to encode video";
             encoder_.reset();
         }
     }
 
-    if (!encoderReady)
+    RuntimeStatus::SetLastError(connectError);
+    if (encoderReady)
     {
+        HoldIdleSleepAssertion();
+        lastVideoSentNs_.store(SteadyClockNowNs());
+        clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, &clientAddr);
+    }
+    else
+    {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::EncoderFailed, {},
+                          &clientAddr);
+        ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
+        RuntimeStatus::SetWaitingForClient(true);
         state_.store(State::Broadcasting);
         if (wifiEnabled_ && running_.load())
         {
@@ -2080,8 +2251,20 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                              "connected; disconnect it first",
                              connectedName, connectedIp);
             }
+            const std::string refusedName(
+                clientConnect.deviceName,
+                BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
+            RuntimeStatus::SetLastRefusedClient(
+                refusedName.empty() ? "USB ADB" : "USB ADB (" + refusedName + ")");
+            SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Busy, connectedName,
+                              nullptr);
             return;
         }
+    }
+    if (KeepStreamForRepeatedConnect(clientConnect, /*usbAdb=*/true, oxr::protocol::CONTROL_PORT))
+    {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, nullptr);
+        return;
     }
 
     // Same as HandleClientConnect: a new client brings a new clock. USB tracking arrives over
@@ -2102,6 +2285,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         clientUsesUsbAdb_.store(true);
         clientUsesUsbNetwork_.store(false);
     }
+    clientSupportsControlReplies_.store(false);
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
     const bool clientSupportsPassthrough =
@@ -2138,9 +2322,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
     UpdatePredictionHorizon();
 
     state_.store(State::Connected);
-    lastClientActivityNs_.store(SteadyClockNowNs(), std::memory_order_relaxed);
-    lastTrackingCountSeen_.store(
-        trackingReceiver_ ? trackingReceiver_->GetPacketCount() : 0, std::memory_order_relaxed);
+    ResetClientLiveness();
 
     {
         std::lock_guard<std::mutex> broadcastLock(broadcastThreadMutex_);
@@ -2152,6 +2334,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
     }
 
     bool encoderReady = false;
+    std::string connectError;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         bool encoderReplacementDeferred = false;
@@ -2176,6 +2359,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         else if (encoderReplacementDeferred)
         {
             spdlog::warn("StreamingServer: USB encoder replacement deferred");
+            connectError = "The previous video encoder is still shutting down";
         }
         if (encoderReplacementDeferred)
         {
@@ -2198,6 +2382,8 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                               backendCapabilities.unsupportedReason.empty()
                                   ? "no matching client/backend codec"
                                   : backendCapabilities.unsupportedReason);
+                connectError = "No video codec is supported by both '" + clientName +
+                               "' and " + backendCapabilities.backendName;
                 encoder_.reset();
             }
             else
@@ -2280,6 +2466,12 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         }
                         activeVideoCodec_.store(selectedCodec);
                         encoder_->ForceKeyframe();
+                        ResetKeyframeRequests();
+                        {
+                            std::lock_guard<std::mutex> clientLock(clientMutex_);
+                            connectedClientConnect_ = clientConnect;
+                            repeatedConnectLogged_ = false;
+                        }
                         frameIndex_ = 0;
                         encoderReady = true;
                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
@@ -2297,6 +2489,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible USB ADB codec");
+                    connectError = "The video encoder failed to initialize for every compatible codec";
                     encoder_.reset();
                 }
             }
@@ -2304,14 +2497,26 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         else
         {
             spdlog::warn("StreamingServer: No graphics device set, cannot encode video");
+            connectError = "No graphics device is available to encode video";
             encoder_.reset();
         }
     }
 
-    if (!encoderReady)
+    RuntimeStatus::SetLastError(connectError);
+    if (encoderReady)
     {
+        HoldIdleSleepAssertion();
+        lastVideoSentNs_.store(SteadyClockNowNs());
+        clientSupportsControlReplies_.store(oxrsys::SupportsControlReplies(clientConnect));
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::Accepted, {}, nullptr);
+    }
+    else
+    {
+        SendConnectResult(clientConnect, oxr::protocol::ConnectResultCode::EncoderFailed, {}, nullptr);
+        ReleaseIdleSleepAssertion();
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
+        RuntimeStatus::SetWaitingForClient(true);
         clientUsesUsbAdb_.store(false);
         state_.store(State::Broadcasting);
         if (wifiEnabled_ && running_.load())
@@ -2326,7 +2531,102 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
     }
 }
 
-void StreamingServer::HandleClientDisconnect()
+bool StreamingServer::KeepStreamForRepeatedConnect(
+    const oxr::protocol::ClientConnect& clientConnect, bool usbAdb, uint16_t clientPort)
+{
+    // A pending live reconfigure changes what the client must decode; let the full connect
+    // path rebuild instead.
+    if (state_.load() != State::Connected || pendingStreamConfigSequence_.load() != 0)
+    {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(encoderMutex_);
+        if (encoder_ == nullptr || !encoder_->IsInitialized())
+        {
+            return false;
+        }
+    }
+
+    bool newSourcePort = false;
+    bool log = false;
+    std::string clientName;
+    {
+        std::lock_guard<std::mutex> lock(clientMutex_);
+        if (clientUsesUsbAdb_.load() != usbAdb ||
+            !oxrsys::IsSameClientConnect(connectedClientConnect_, clientConnect))
+        {
+            return false;
+        }
+        // The admission check already matched the address. A new source port is a restarted
+        // client process: control replies go to its new socket.
+        newSourcePort = clientPort_ != clientPort;
+        clientPort_ = clientPort;
+        log = !repeatedConnectLogged_;
+        repeatedConnectLogged_ = true;
+        clientName = clientName_;
+    }
+
+    // A restarted client brings a new clock (see HandleClientConnect). A resend from the same
+    // socket keeps its tracking history.
+    if (newSourcePort && trackingReceiver_)
+    {
+        trackingReceiver_->ResetHistory();
+    }
+    ResetClientLiveness();
+    bool force = false;
+    {
+        std::lock_guard<std::mutex> lock(keyframeMutex_);
+        force = keyframeCoalescer_.OnRequest(SteadyClockNowNs());
+    }
+    if (force)
+    {
+        keyframeForcePending_.store(true);
+    }
+    if (log)
+    {
+        spdlog::info("StreamingServer: '{}' repeated ClientConnect with unchanged parameters; "
+                     "keeping the encoder and forcing a keyframe",
+                     clientName);
+    }
+    return true;
+}
+
+void StreamingServer::HoldIdleSleepAssertion()
+{
+    std::lock_guard<std::mutex> lock(sleepAssertionMutex_);
+    if (sleepAssertionId_ != 0)
+    {
+        return;
+    }
+    IOPMAssertionID assertionId = kIOPMNullAssertionID;
+    // Display sleep too, not only system sleep: a sleeping display locks the Mac, which takes
+    // focus from the streamed app and blanks Mac Virtual Display during a long session.
+    const IOReturn result = IOPMAssertionCreateWithName(
+        kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn,
+        CFSTR("OXRSys streaming to headset"), &assertionId);
+    if (result != kIOReturnSuccess)
+    {
+        spdlog::warn("StreamingServer: could not hold the idle sleep assertion (0x{:x}); "
+                     "the Mac may sleep while streaming",
+                     static_cast<uint32_t>(result));
+        return;
+    }
+    sleepAssertionId_ = assertionId;
+}
+
+void StreamingServer::ReleaseIdleSleepAssertion()
+{
+    std::lock_guard<std::mutex> lock(sleepAssertionMutex_);
+    if (sleepAssertionId_ == 0)
+    {
+        return;
+    }
+    IOPMAssertionRelease(sleepAssertionId_);
+    sleepAssertionId_ = 0;
+}
+
+void StreamingServer::HandleClientDisconnect(const std::string& reason)
 {
     std::lock_guard<std::mutex> disconnectLock(disconnectMutex_);
     if (!running_.load())
@@ -2335,6 +2635,7 @@ void StreamingServer::HandleClientDisconnect()
     }
 
     State previousState = state_.exchange(State::Broadcasting);
+    clientSupportsControlReplies_.store(false);
     bool hadClient = false;
     bool wasUsbClient = false;
     {
@@ -2361,6 +2662,7 @@ void StreamingServer::HandleClientDisconnect()
 
     {
         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.Clear();
         packetDispatchState_->clientIp.clear();
         packetDispatchState_->videoSocket = videoSocket_;
         packetDispatchState_->videoUsesTcp = false;
@@ -2398,6 +2700,7 @@ void StreamingServer::HandleClientDisconnect()
         }
     }
 
+    ResetKeyframeRequests();
     targetRefreshRateHz_.store(refreshRateHz_);
     clientFoveatedEncodingActive_.store(false);
     tenBitEncodingActive_.store(false);
@@ -2447,8 +2750,12 @@ void StreamingServer::HandleClientDisconnect()
         }
     }
 
+    ReleaseIdleSleepAssertion();
     RuntimeStatus::SetIdle();
-    spdlog::info("StreamingServer: Client disconnected, resuming broadcast");
+    RuntimeStatus::SetLastDisconnectReason(reason);
+    RuntimeStatus::SetLastRefusedClient("");
+    RuntimeStatus::SetWaitingForClient(true);
+    spdlog::info("StreamingServer: Client disconnected ({}), resuming broadcast", reason);
 }
 
 void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& report)
@@ -2561,14 +2868,28 @@ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe
     requestKeyframeCount_.fetch_add(1);
     requestKeyframeTotalForAbr_.fetch_add(1);
 
-    std::lock_guard<std::mutex> lock(encoderMutex_);
-    if (encoder_ != nullptr)
+    bool force = false;
     {
-        encoder_->ForceKeyframe();
+        std::lock_guard<std::mutex> lock(keyframeMutex_);
+        force = keyframeCoalescer_.OnRequest(SteadyClockNowNs());
     }
+    if (!force)
+    {
+        spdlog::debug("StreamingServer: Keyframe request coalesced (reasons=0x{:x}, detail={})",
+                      request.reasonFlags, request.detail);
+        return;
+    }
+    keyframeForcePending_.store(true);
 
     spdlog::info("StreamingServer: Keyframe requested (reasons=0x{:x}, detail={})",
                   request.reasonFlags, request.detail);
+}
+
+void StreamingServer::ResetKeyframeRequests()
+{
+    keyframeForcePending_.store(false);
+    std::lock_guard<std::mutex> lock(keyframeMutex_);
+    keyframeCoalescer_.Reset();
 }
 
 bool StreamingServer::SendControlPayload(const void* payload, size_t payloadSize)
@@ -2650,7 +2971,7 @@ void StreamingServer::TickPendingStreamConfigTimeout(int64_t nowNs)
 
     if (disconnectAfterTimeout)
     {
-        HandleClientDisconnect();
+        HandleClientDisconnect("Stream reconfiguration timed out");
         return;
     }
 
@@ -2664,7 +2985,7 @@ void StreamingServer::TickPendingStreamConfigTimeout(int64_t nowNs)
             }
             spdlog::warn("StreamingServer: failed to retry stream config update seq={}",
                          retryUpdate.sequence);
-            HandleClientDisconnect();
+            HandleClientDisconnect("Stream reconfiguration could not be sent");
         }
         else
         {
@@ -2779,7 +3100,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
         }
         spdlog::warn("StreamingServer: stream config seq={} no longer matches current layout after config reload; reconnecting client",
                      update.sequence);
-        HandleClientDisconnect();
+        HandleClientDisconnect("Stream configuration changed; reconnecting");
         return;
     }
 
@@ -2840,7 +3161,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
         spdlog::warn(
             "StreamingServer: stream config seq={} deferred because the previous encoder is still draining",
             update.sequence);
-        HandleClientDisconnect();
+        HandleClientDisconnect("Encoder reconfiguration did not finish; reconnecting");
         return;
     }
 
@@ -2953,36 +3274,71 @@ void StreamingServer::UpdatePredictionHorizon()
     trackingReceiver_->SetPredictionHorizonMs(horizonMs);
 }
 
+void StreamingServer::ResetClientLiveness()
+{
+    clientLiveness_.Reset(trackingReceiver_ ? trackingReceiver_->GetPacketCount() : 0,
+                          SteadyClockNowNs());
+}
+
 void StreamingServer::CheckClientLiveness(int64_t nowNs)
 {
-    // Only reached from SendFrame, so liveness is evaluated while the app is
-    // still submitting frames.
     if (state_.load() != State::Connected)
     {
         return;
     }
     const uint64_t count = trackingReceiver_ ? trackingReceiver_->GetPacketCount() : 0;
-    const oxrsys::ClientLivenessState prev{
-        lastTrackingCountSeen_.load(std::memory_order_relaxed),
-        lastClientActivityNs_.load(std::memory_order_relaxed)};
-    const oxrsys::ClientLivenessDecision decision =
-        oxrsys::EvaluateClientLiveness(prev, count, nowNs, kClientLivenessTimeoutNs);
-    lastTrackingCountSeen_.store(decision.state.lastCountSeen, std::memory_order_relaxed);
-    lastClientActivityNs_.store(decision.state.lastActivityNs, std::memory_order_relaxed);
-    if (decision.disconnect)
+    int64_t silentNs = 0;
+    if (clientLiveness_.Check(count, nowNs, kClientLivenessTimeoutNs, silentNs))
     {
         spdlog::warn("StreamingServer: no client tracking for {} ms; treating client as "
                      "disconnected and resuming broadcast",
-                     (nowNs - prev.lastActivityNs) / 1'000'000);
-        HandleClientDisconnect();
+                     silentNs / 1'000'000);
+        HandleClientDisconnect("Headset stopped responding (3 s without tracking)");
     }
+}
+
+void StreamingServer::SendStreamIdleIfDue(int64_t nowNs)
+{
+    if (state_.load() != State::Connected || !clientSupportsControlReplies_.load() ||
+        !oxrsys::ShouldSendStreamIdle(lastVideoSentNs_.load(), lastStreamIdleSentNs_, nowNs))
+    {
+        return;
+    }
+    lastStreamIdleSentNs_ = nowNs;
+    const oxr::protocol::StreamIdle idle;
+    SendControlPayload(&idle, sizeof(idle));
+}
+
+void StreamingServer::SendConnectResult(const oxr::protocol::ClientConnect& clientConnect,
+                                        oxr::protocol::ConnectResultCode result,
+                                        const std::string& ownerName,
+                                        const sockaddr_in* wifiAddr)
+{
+    if (!oxrsys::SupportsControlReplies(clientConnect))
+    {
+        return;
+    }
+    const oxr::protocol::ConnectResult message = oxrsys::BuildConnectResult(result, ownerName);
+    if (wifiAddr == nullptr)
+    {
+        // A refused USB client is the newest control connection, so this reaches it and not a
+        // Wi-Fi session owner.
+        std::lock_guard<std::mutex> lock(tcpSocketMutex_);
+        if (oxrsys::runtime_socket::IsValid(tcpControlClientSocket_))
+        {
+            SendTcpRecord(tcpControlClientSocket_, oxr::protocol::TcpRecordType::Control,
+                          &message, sizeof(message));
+        }
+        return;
+    }
+    oxrsys::runtime_socket::SendTo(controlSocket_, &message, sizeof(message), kBestEffortSendFlags,
+                                   reinterpret_cast<const sockaddr*>(wifiAddr), sizeof(*wifiAddr));
 }
 
 void StreamingServer::SendFrame(FrameSource frameSource,
                                 const float* renderHeadOrientation,
                                 const float* renderHeadPosition)
 {
-    CheckClientLiveness(SteadyClockNowNs());
     if (!frameSource.IsStereoValid() || state_.load() != State::Connected)
     {
         return;
@@ -3050,6 +3406,7 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
         return;
     }
 
+    bool referenceChainBroken = false;
     {
         std::lock_guard<std::mutex> lock(videoSendMutex_);
         while (videoSendQueue_.size() >= MaxVideoSendQueueFrames)
@@ -3057,14 +3414,13 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
             auto droppable = std::find_if(
                 videoSendQueue_.begin(),
                 videoSendQueue_.end(),
-                [](const EncodedVideoFrame& queuedFrame) {
-                    return std::none_of(
-                        queuedFrame.nals.begin(),
-                        queuedFrame.nals.end(),
-                        [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
-                });
+                [](const EncodedVideoFrame& queuedFrame) { return !HasKeyframeNal(queuedFrame); });
             if (droppable != videoSendQueue_.end())
             {
+                const bool laterKeyframeQueued =
+                    HasKeyframeNal(frame) ||
+                    std::any_of(std::next(droppable), videoSendQueue_.end(), HasKeyframeNal);
+                referenceChainBroken = referenceChainBroken || !laterKeyframeQueued;
                 videoSendQueue_.erase(droppable);
             }
             else
@@ -3081,6 +3437,23 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
             static_cast<uint32_t>(videoSendQueue_.size())));
     }
     videoSendCv_.notify_one();
+    if (referenceChainBroken)
+    {
+        ForceKeyframeAfterDrop();
+    }
+}
+
+bool StreamingServer::HasKeyframeNal(const EncodedVideoFrame& frame)
+{
+    return std::any_of(frame.nals.begin(), frame.nals.end(),
+                       [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
+}
+
+void StreamingServer::ForceKeyframeAfterDrop()
+{
+    keyframeForcePending_.store(true);
+    std::lock_guard<std::mutex> lock(keyframeMutex_);
+    keyframeCoalescer_.OnForced(SteadyClockNowNs());
 }
 
 void StreamingServer::ClearVideoSendQueue()
@@ -3099,6 +3472,8 @@ void StreamingServer::VideoSendThread()
 
         EncodedVideoFrame frame = {};
         bool dropStaleFrame = false;
+        bool hasKeyframeNal = false;
+        bool newerKeyframeQueued = false;
         {
             std::unique_lock<std::mutex> lock(videoSendMutex_);
             videoSendCv_.wait(lock, [this] {
@@ -3118,20 +3493,29 @@ void StreamingServer::VideoSendThread()
 
             const bool newerFrameQueued = !videoSendQueue_.empty();
             videoSendNewerFrameQueued_.store(newerFrameQueued);
-            const bool hasKeyframeNal = std::any_of(
-                frame.nals.begin(), frame.nals.end(),
-                [](const EncodedNalUnit& nal) { return nal.isKeyframe; });
+            hasKeyframeNal = HasKeyframeNal(frame);
             dropStaleFrame = newerFrameQueued && !hasKeyframeNal;
+            newerKeyframeQueued = dropStaleFrame &&
+                std::any_of(videoSendQueue_.begin(), videoSendQueue_.end(), HasKeyframeNal);
         }
 
         if (dropStaleFrame)
         {
             videoSendDroppedFrames_.fetch_add(1);
             videoSendDroppedFramesTotalForAbr_.fetch_add(1);
+            if (!newerKeyframeQueued)
+            {
+                ForceKeyframeAfterDrop();
+            }
             continue;
         }
 
         SendEncodedVideoFrame(frame);
+        if (hasKeyframeNal)
+        {
+            std::lock_guard<std::mutex> lock(keyframeMutex_);
+            keyframeCoalescer_.OnKeyframeSent(SteadyClockNowNs());
+        }
     }
 
     ClearVideoSendQueue();
@@ -3206,6 +3590,7 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
     {
         videoPacingMaxLatenessUs_.store(latenessUs);
     }
+    lastVideoSentNs_.store(SteadyClockNowNs());
 }
 
 void StreamingServer::SendPacedVideoDatagram(SocketHandle socket, const uint8_t* data, size_t size,
@@ -3382,20 +3767,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
     size_t cacheIndex = 0;
     {
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
-        cacheIndex = dispatchState->cacheWriteIndex % PacketDispatchState::MaxCachedFrames;
-        CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-        cachedFrame.frameIndex = frameIndex;
-        cachedFrame.packetCount = totalPackets;
-        cachedFrame.complete = false;
-        if (cachedFrame.packets.size() < totalPackets)
-        {
-            cachedFrame.packets.resize(totalPackets);
-        }
-        for (size_t i = 0; i < totalPackets; ++i)
-        {
-            cachedFrame.packets[i].size = 0;
-        }
-        dispatchState->cacheWriteIndex++;
+        cacheIndex = dispatchState->nackCache.BeginNal(frameIndex, totalPackets);
     }
 
     // Collect per-packet payload pointers and sizes for FEC generation
@@ -3445,13 +3817,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         // once all packets have been copied.
         {
             std::lock_guard<std::mutex> lock(dispatchState->mutex);
-            CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-            if (cachedFrame.frameIndex == frameIndex && i < cachedFrame.packets.size())
-            {
-                CachedPacket& packet = cachedFrame.packets[i];
-                memcpy(packet.data.data(), packetBuffer, packetSize);
-                packet.size = packetSize;
-            }
+            dispatchState->nackCache.StorePacket(cacheIndex, frameIndex, i, packetBuffer, packetSize);
         }
 
         offset += payloadSize;
@@ -3505,11 +3871,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
 
     {
         std::lock_guard<std::mutex> lock(dispatchState->mutex);
-        CachedFrame& cachedFrame = dispatchState->cachedFrames[cacheIndex];
-        if (cachedFrame.frameIndex == frameIndex)
-        {
-            cachedFrame.complete = true;
-        }
+        dispatchState->nackCache.CompleteNal(cacheIndex, frameIndex);
     }
 }
 
@@ -3597,15 +3959,9 @@ void StreamingServer::MarkTcpVideoSendFailed(
 
 void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& request)
 {
-    struct RetransmitPacket
-    {
-        std::array<uint8_t, oxr::protocol::VIDEO_PACKET_SIZE> data = {};
-        size_t size = 0;
-    };
-
     std::string clientIp;
     SocketHandle videoSocket = oxrsys::runtime_socket::InvalidSocket;
-    std::vector<RetransmitPacket> retransmitPackets;
+    std::vector<oxrsys::NackRetransmitCache::Packet> retransmitPackets;
     retransmitPackets.reserve(static_cast<size_t>(std::popcount(request.missingBitmask)));
 
     {
@@ -3616,44 +3972,11 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
             return;
         }
 
-        const CachedFrame* cached = nullptr;
-        for (size_t i = 0; i < PacketDispatchState::MaxCachedFrames; i++)
-        {
-            if (packetDispatchState_->cachedFrames[i].frameIndex == request.frameIndex &&
-                packetDispatchState_->cachedFrames[i].packetCount == request.totalPackets &&
-                packetDispatchState_->cachedFrames[i].complete &&
-                !packetDispatchState_->cachedFrames[i].packets.empty())
-            {
-                cached = &packetDispatchState_->cachedFrames[i];
-                break;
-            }
-        }
-
-        if (cached == nullptr)
+        if (!packetDispatchState_->nackCache.CollectRetransmits(request, SteadyClockNowNs(),
+                                                                retransmitPackets))
         {
             spdlog::debug("StreamingServer: NACK for frame {} but not in cache", request.frameIndex);
             return;
-        }
-
-        for (uint32_t bit = 0; bit < 64; bit++)
-        {
-            if (!(request.missingBitmask & (1ULL << bit)))
-            {
-                continue;
-            }
-
-            uint32_t pktIdx = request.packetIndexStart + bit;
-            if (pktIdx >= cached->packetCount ||
-                pktIdx >= cached->packets.size() ||
-                cached->packets[pktIdx].size == 0)
-            {
-                continue;
-            }
-
-            RetransmitPacket packet = {};
-            packet.size = cached->packets[pktIdx].size;
-            memcpy(packet.data.data(), cached->packets[pktIdx].data.data(), packet.size);
-            retransmitPackets.push_back(packet);
         }
 
         clientIp = packetDispatchState_->clientIp;
@@ -3670,16 +3993,36 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
     destAddr.sin_port = htons(oxr::protocol::VIDEO_PORT);
     inet_pton(AF_INET, clientIp.c_str(), &destAddr.sin_addr);
 
+    // Spread the resends like an inter frame's packets instead of adding a line-rate burst on
+    // top of the video stream: a burst is what lost these packets in the first place. This waits
+    // on the control thread only, for at most one pacing window per request.
+    const ConfigValues config = Config::Get().GetValues();
+    oxrsys::streaming::PacketPacer pacer(
+        SteadyClockNowNs(),
+        oxrsys::streaming::PacingWindowNs({config.sendPacingMs, config.sendPacingKeyframeMs}, false,
+                                          targetRefreshRateHz_.load()),
+        static_cast<uint32_t>(retransmitPackets.size()));
+
     uint32_t retransmitted = 0;
-    for (const RetransmitPacket& packet : retransmitPackets)
+    for (const oxrsys::NackRetransmitCache::Packet& packet : retransmitPackets)
     {
-        oxrsys::runtime_socket::SendTo(videoSocket,
-                                       packet.data.data(),
-                                       packet.size,
-                                       kBestEffortSendFlags,
-                                       (sockaddr*)&destAddr,
-                                       sizeof(destAddr));
-        retransmitted++;
+        pacer.WaitForNextPacket([this] { return !running_.load(); });
+        if (oxrsys::runtime_socket::SendTo(videoSocket,
+                                           packet.data.data(),
+                                           packet.size,
+                                           kBestEffortSendFlags,
+                                           (sockaddr*)&destAddr,
+                                           sizeof(destAddr)) >= 0)
+        {
+            retransmitted++;
+            continue;
+        }
+        videoUdpSendFailures_.fetch_add(1);
+        oxr::protocol::VideoPacketHeader header = {};
+        std::memcpy(&header, packet.data.data(), sizeof(header));
+        std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+        packetDispatchState_->nackCache.ForgetResend(header.frameIndex, header.totalPackets,
+                                                     header.packetIndex);
     }
 
     if (retransmitted > 0)

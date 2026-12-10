@@ -93,6 +93,8 @@ public enum MessageType: UInt8, Sendable {
     case clientConnect = 0x02
     case serverDisconnect = 0x03
     case discoveryRequest = 0x04
+    case streamIdle = 0x05    // Server → Client, ClientCapabilityFlags.controlReplies only
+    case connectResult = 0x06 // Server → Client, ClientCapabilityFlags.controlReplies only
 }
 
 public struct ServerFeatureFlags {
@@ -121,6 +123,7 @@ public struct ClientCapabilityFlags {
     public static let spatialEntity: UInt32 = 0x00000100
     public static let sceneCapture: UInt32 = 0x00000200
     public static let tenBitEncoding: UInt32 = 0x00000400
+    public static let controlReplies: UInt32 = 0x00001000 // handles StreamIdle and ConnectResult
 }
 
 public enum FoveationPreset: UInt32, Sendable {
@@ -245,6 +248,58 @@ public struct ClientConnect: Sendable {
                 buf[i] = b
             }
             buf[bytes.count] = 0
+        }
+    }
+}
+
+// MARK: - Control replies
+
+public enum StreamIdleReason: UInt8, Sendable {
+    case noFramesSubmitted = 0
+}
+
+/// Sent about every 250 ms while no video frame has been sent, for example while the app loads.
+public struct StreamIdle: Sendable {
+    public var type: UInt8 = MessageType.streamIdle.rawValue
+    public var reason: UInt8 = StreamIdleReason.noFramesSubmitted.rawValue
+
+    public init() {}
+}
+
+public enum ConnectResultCode: UInt8, Sendable {
+    case accepted = 0
+    case busy = 1          // another client owns the session; ownerName names it
+    case encoderFailed = 2 // the video encoder could not start; the server is broadcasting again
+}
+
+/// The server's reply to every ClientConnect.
+public struct ConnectResult: Sendable {
+    public var type: UInt8 = MessageType.connectResult.rawValue
+    public var result: UInt8 = ConnectResultCode.accepted.rawValue
+    public var reserved: (UInt8, UInt8) = (0, 0)
+    public var ownerName: (
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+    ) = (
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    )
+
+    public init() {}
+
+    public var ownerNameString: String {
+        withUnsafeBytes(of: ownerName) { buf in
+            let bytes = buf.bindMemory(to: UInt8.self)
+            let len = bytes.firstIndex(of: 0) ?? 64
+            return String(decoding: bytes[..<len], as: UTF8.self)
         }
     }
 }
@@ -440,6 +495,8 @@ public struct ButtonFlags {
     public static let x: UInt32 = 0x0004
     public static let y: UInt32 = 0x0008
     public static let menu: UInt32 = 0x0010
+    public static let leftThumbstick: UInt32 = 0x0020
+    public static let rightThumbstick: UInt32 = 0x0040
 }
 
 // MARK: - Control Channel
@@ -511,6 +568,13 @@ public struct HapticsCommand: Sendable {
     public var frequency: Float = 0
 
     public init() {}
+
+    /// The command in a datagram from the server, or nil for any other message.
+    public static func decode(_ bytes: UnsafeRawBufferPointer) -> HapticsCommand? {
+        guard bytes.count >= MemoryLayout<HapticsCommand>.size,
+              bytes[0] == ControlType.haptics.rawValue else { return nil }
+        return bytes.loadUnaligned(as: HapticsCommand.self)
+    }
 }
 
 public struct StreamConfigUpdate: Sendable {

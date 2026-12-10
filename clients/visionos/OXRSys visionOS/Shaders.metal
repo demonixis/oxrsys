@@ -98,21 +98,17 @@ vertex StereoVertexOut stereoImmersiveVertex(uint vertexID [[vertex_id]],
     return out;
 }
 
-// Per-frame post-processing parameters (source-space luma sharpening).
+// Per-frame post-processing parameters (source-space luma sharpening, stale-frame presentation).
 struct PostFXParams {
-    float sharpen; // 0 = off; contrast-adaptive sharpen strength
-    float _pad0;
-    float _pad1;
-    float _pad2;
+    float sharpen;       // 0 = off; contrast-adaptive sharpen strength
+    float brightness;    // color multiplier; below 1 while a stale frame fades
+    float staleFrame;    // 1 = rotation-only stale frame: rays outside it are black, not edge smear
+    float stallPulse;    // 0 = off; otherwise the reconnecting indicator's opacity
 };
 
-// Maps one displayed eye-UV to its side-by-side video UV: rotational reprojection → foveation
-// unwarp → stereo split. Computed once per fragment; the sharpening taps reuse the result and
-// step in video texels, so they never re-run this mapping.
-static float2 displayToStereoUV(float2 outCoord,
-                                float eyeIndex,
-                                ReprojData rd,
-                                constant FoveationParams &fov) {
+// Reprojects one displayed eye-UV into the eye-UV of the frame the server rendered. z is 1 when
+// the ray lands in front of the render eye, 0 when it points away from it.
+static float3 reprojectEyeUV(float2 outCoord, ReprojData rd) {
     float left = rd.tangents.x;
     float right = rd.tangents.y;
     float up = rd.tangents.z;
@@ -129,13 +125,21 @@ static float2 displayToStereoUV(float2 outCoord,
     // rot·dir·d + Δ in the render eye, so adding Δ/d to the rotated ray reprojects both the
     // render→now rotation AND translation (identity rot + zero Δ → eyeUV == outCoord).
     float3 dirRender = rd.rot * dirCurrent + rd.translation;
-    float2 eyeUV = outCoord;
     if (dirRender.z < 0.0) {
         float zf = -dirRender.z;
-        eyeUV = float2((dirRender.x / zf + left) / (left + right),
-                       (up - dirRender.y / zf) / (up + down));
+        return float3((dirRender.x / zf + left) / (left + right),
+                      (up - dirRender.y / zf) / (up + down),
+                      1.0);
     }
+    return float3(outCoord, 0.0);
+}
 
+// Maps a reprojected eye-UV to its side-by-side video UV: foveation unwarp → stereo split.
+// Computed once per fragment; the sharpening taps reuse the result and step in video texels, so
+// they never re-run this mapping.
+static float2 displayToStereoUV(float2 eyeUV,
+                                float eyeIndex,
+                                constant FoveationParams &fov) {
     // Undo the server's foveated-encoding warp (passthrough when fov.enabled == 0): map this
     // displayed eye-UV back to the encoded texel it came from, then scale by the foveated
     // content's fraction of the encoded eye region.
@@ -151,6 +155,10 @@ static float2 displayToStereoUV(float2 outCoord,
 
     float eyeOffset = eyeIndex * 0.5;
     return float2(sourceUV.x * 0.5 + eyeOffset, sourceUV.y);
+}
+
+static float3 srgbToLinear(float3 c) {
+    return select(pow((c + 0.055) / 1.055, float3(2.4)), c / 12.92, c <= float3(0.04045));
 }
 
 fragment float4 stereoImmersiveFragment(
@@ -171,7 +179,24 @@ fragment float4 stereoImmersiveFragment(
     }
 
     ReprojData rd = reproj[uint(in.eyeIndex)];
-    float2 stereoUV = displayToStereoUV(in.texCoord, in.eyeIndex, rd, fov);
+    float3 reprojected = reprojectEyeUV(in.texCoord, rd);
+
+    // The reconnecting indicator: a small pulsing ring straight ahead, at the same ray angle in
+    // both eyes so it fuses at infinity.
+    float ringAlpha = 0.0;
+    if (postfx.stallPulse > 0.0) {
+        float2 ray = float2(mix(-rd.tangents.x, rd.tangents.y, in.texCoord.x),
+                            mix(rd.tangents.z, -rd.tangents.w, in.texCoord.y));
+        float ring = abs(length(ray) - 0.03);
+        ringAlpha = (1.0 - smoothstep(0.002, 0.004, ring)) * postfx.stallPulse;
+    }
+
+    if (postfx.staleFrame > 0.0 &&
+        (reprojected.z == 0.0 || any(reprojected.xy < 0.0) || any(reprojected.xy > 1.0))) {
+        return float4(float3(ringAlpha), 1.0);
+    }
+
+    float2 stereoUV = displayToStereoUV(reprojected.xy, in.eyeIndex, fov);
     float yLuma = lumaTexture.sample(textureSampler, stereoUV).r;
 
     // Contrast-adaptive sharpening on luma only, in source (video) space: the 4 neighbour taps
@@ -206,5 +231,8 @@ fragment float4 stereoImmersiveFragment(
     float3 rgb = float3(luma + 1.5748 * cr,
                         luma - 0.1873 * cb - 0.4681 * cr,
                         luma + 1.8556 * cb);
-    return float4(clamp(rgb, 0.0, 1.0), 1.0);
+    // The video carries sRGB-encoded values; the compositor drawable encodes on write, so
+    // linearize first or the gamma is applied twice and the image looks washed out.
+    rgb = srgbToLinear(clamp(rgb, 0.0, 1.0)) * postfx.brightness;
+    return float4(mix(rgb, float3(1.0), ringAlpha), 1.0);
 }

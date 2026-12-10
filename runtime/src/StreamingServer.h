@@ -3,6 +3,8 @@
 #pragma once
 
 #include "ClientAdmission.h"
+#include "ClientLiveness.h"
+#include "ControlReplies.h"
 
 #include <array>
 #include <atomic>
@@ -20,6 +22,8 @@
 #include "PacketPacer.h"
 #include "RuntimeSockets.h"
 #include "GraphicsTypes.h"
+#include "KeyframeRequestPolicy.h"
+#include "NackRetransmitCache.h"
 #include "StreamingAbr.h"
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingFrameQueue.h"
@@ -30,6 +34,7 @@
 
 class VideoEncoder;
 class TrackingReceiver;
+class PeerToPeerBridge;
 
 /**
  * Streaming server that broadcasts its presence and streams VR content
@@ -100,20 +105,6 @@ public:
 private:
     using SocketHandle = oxrsys::runtime_socket::SocketHandle;
 
-    struct CachedPacket
-    {
-        std::array<uint8_t, oxr::protocol::VIDEO_PACKET_SIZE> data = {};
-        size_t size = 0;
-    };
-
-    struct CachedFrame
-    {
-        uint32_t frameIndex = 0;
-        uint16_t packetCount = 0;
-        bool complete = false;
-        std::vector<CachedPacket> packets;
-    };
-
     struct EncodedNalUnit
     {
         std::vector<uint8_t> tcpPayload; // TcpVideoNalHeader followed by Annex-B NAL bytes
@@ -163,10 +154,8 @@ private:
         bool videoUsesTcp = false;
         bool acceptingPackets = false;
 
-        // Ring buffer of recently sent frames for NACK retransmission
-        static constexpr size_t MaxCachedFrames = 5;
-        std::array<CachedFrame, MaxCachedFrames> cachedFrames;
-        size_t cacheWriteIndex = 0;
+        // Recently sent packets for NACK retransmission
+        oxrsys::NackRetransmitCache nackCache;
     };
 
     void BroadcastThread();
@@ -183,17 +172,33 @@ private:
     void HandleClientConnect(const oxr::protocol::ClientConnect& clientConnect,
                              const sockaddr_in& clientAddr);
     void HandleUsbClientConnect(const oxr::protocol::ClientConnect& clientConnect);
-    void HandleClientDisconnect();
+    // A repeated ClientConnect from the connected client with unchanged parameters keeps the
+    // running encoder and forces one IDR. Returns false when the normal connect must run.
+    bool KeepStreamForRepeatedConnect(const oxr::protocol::ClientConnect& clientConnect,
+                                      bool usbAdb, uint16_t clientPort);
+    // reason is the short readable cause reported as last_disconnect_reason.
+    void HandleClientDisconnect(const std::string& reason);
     // Watchdog: if a connected client stops sending tracking (e.g. killed abruptly on the
     // WiFi/UDP path, which sends no disconnect), resume broadcasting so a new client can find us.
+    // Runs from the control thread, never from the frame path.
     void CheckClientLiveness(int64_t nowNs);
-    std::atomic<uint64_t> lastTrackingCountSeen_{0};
-    std::atomic<int64_t> lastClientActivityNs_{0};
+    // Control thread only: StreamIdle to a CLIENT_CAPABILITY_CONTROL_REPLIES client while no video
+    // has been sent for kStreamIdleIntervalNs (see ControlReplies.h).
+    void SendStreamIdleIfDue(int64_t nowNs);
+    // Replies to a ClientConnect from a CLIENT_CAPABILITY_CONTROL_REPLIES client: to wifiAddr, or
+    // over the USB ADB control socket when wifiAddr is null.
+    void SendConnectResult(const oxr::protocol::ClientConnect& clientConnect,
+                           oxr::protocol::ConnectResultCode result,
+                           const std::string& ownerName,
+                           const sockaddr_in* wifiAddr);
+    void ResetClientLiveness();
+    oxrsys::ClientLivenessMonitor clientLiveness_;
     // Guarded by clientMutex_ (WiFi control and USB control threads): which address was
     // last refused a ClientConnect and when that was last logged (see ClientAdmission.h).
     oxrsys::ClientAdmissionState clientAdmission_;
     void HandleLatencyReport(const oxr::protocol::LatencyReport& report);
     void HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request);
+    void ResetKeyframeRequests();
     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
     void HandleNackRequest(const oxr::protocol::NackRequest& request);
     void HandleControlPayload(const uint8_t* data, size_t size);
@@ -209,14 +214,25 @@ private:
     static void InvalidateCallbackAccess(const std::shared_ptr<CallbackAccess>& access);
     bool SendControlPayload(const void* payload, size_t payloadSize);
     void QueueEncodedVideoFrame(EncodedVideoFrame frame);
+    static bool HasKeyframeNal(const EncodedVideoFrame& frame);
+    // An encoded P-frame was not sent: every later P-frame references it, so the next encoded
+    // frame must be an IDR unless a keyframe newer than the dropped frame is already queued.
+    void ForceKeyframeAfterDrop();
     void ClearVideoSendQueue();
     void SendEncodedVideoFrame(const EncodedVideoFrame& frame);
     void SendRenderPosePacket(const EncodedVideoFrame& frame);
+    // Keeps the Mac from idle-sleeping while a headset is connected. Called from the control
+    // threads and Stop, never from the frame path.
+    void HoldIdleSleepAssertion();
+    void ReleaseIdleSleepAssertion();
     bool StartUsbTcpListeners();
     void SendUsbDisconnectBestEffort();
+    void SendWifiDisconnectBestEffort();
+    bool WifiDiscoveryHeld() const;
     void StopUsbTcpSockets();
 
     std::atomic<State> state_{State::Stopped};
+    bool localNetworkErrorLogged_ = false; // broadcast thread only
 
     // Server config
     uint32_t renderWidth_ = 0;
@@ -233,6 +249,9 @@ private:
     std::atomic_bool clientSupportsMixedRealityPassthrough_{false};
     std::atomic_bool clientSupportsMixedRealityAlpha_{false};
     std::atomic_bool clientSupportsSpatialEntity_{false};
+    std::atomic_bool clientSupportsControlReplies_{false};
+    std::atomic<int64_t> lastVideoSentNs_{0};
+    int64_t lastStreamIdleSentNs_ = 0; // control thread only
     std::atomic_bool appSubmittedAlphaBlendFrame_{false};
     std::atomic<oxr::protocol::VideoCodec> activeVideoCodec_{oxr::protocol::VideoCodec::H265};
     std::atomic<uint32_t> targetRefreshRateHz_{90};
@@ -295,6 +314,8 @@ private:
     std::string clientIp_;
     uint16_t clientPort_ = 0;
     std::string clientName_;
+    oxr::protocol::ClientConnect connectedClientConnect_ = {}; // what the encoder was built for
+    bool repeatedConnectLogged_ = false;
     mutable std::mutex clientMutex_;
 
     // Threads
@@ -312,6 +333,10 @@ private:
     std::atomic<uint32_t> pendingFrameDepthMax_{0};
     std::atomic<uint32_t> replacedFrameCount_{0};
     std::atomic<uint32_t> requestKeyframeCount_{0};
+    // Set when an IDR should be forced; the encode thread consumes it before the next frame.
+    std::atomic<bool> keyframeForcePending_{false};
+    std::mutex keyframeMutex_;
+    oxrsys::KeyframeRequestCoalescer keyframeCoalescer_; // guarded by keyframeMutex_
     std::atomic<uint32_t> requestKeyframeTotalForAbr_{0};
     std::atomic<uint32_t> encoderDroppedFramesTotalForAbr_{0};
     std::atomic<uint64_t> submittedFramesTotalForAbr_{0};
@@ -335,6 +360,8 @@ private:
     std::deque<EncodedVideoFrame> videoSendQueue_;
     static constexpr size_t MaxVideoSendQueueFrames = 2;
     std::mutex encoderMutex_;
+    std::mutex sleepAssertionMutex_;
+    uint32_t sleepAssertionId_ = 0; // IOPMAssertionID; 0 while none is held
 
     void SendNalUnit(const std::shared_ptr<PacketDispatchState>& dispatchState,
                      uint32_t frameIndex, const uint8_t* data, size_t size,
@@ -357,6 +384,10 @@ private:
     // Sub-components
     std::shared_ptr<VideoEncoder> encoder_;
     std::unique_ptr<TrackingReceiver> trackingReceiver_;
+    // wifi_peer_to_peer with transport "wifi": relays a Wi-Fi peer-to-peer link over loopback.
+    std::unique_ptr<PeerToPeerBridge> peerToPeerBridge_;
+    std::atomic<bool> peerToPeerLinkReady_{false};
+    std::atomic<int64_t> wifiDiscoveryHoldUntilNs_{0};
     GraphicsContext graphicsContext_ = {};
 
     // Frame sending state

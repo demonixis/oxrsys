@@ -99,6 +99,8 @@ enum class MessageType : uint8_t
     ClientConnect = 0x02,
     ServerDisconnect = 0x03,
     DiscoveryRequest = 0x04,
+    StreamIdle = 0x05,    // Server → Client, CLIENT_CAPABILITY_CONTROL_REPLIES only
+    ConnectResult = 0x06, // Server → Client, CLIENT_CAPABILITY_CONTROL_REPLIES only
 };
 
 enum ServerFeatureFlags : uint32_t
@@ -130,6 +132,7 @@ enum ClientCapabilityFlags : uint32_t
     CLIENT_CAPABILITY_SCENE_CAPTURE = 0x00000200,
     CLIENT_CAPABILITY_TEN_BIT_ENCODING = 0x00000400, // client can decode HEVC Main10
     CLIENT_CAPABILITY_FOVEATION_EYE_CENTER = 0x00000800, // client decodes eye-centred foveation
+    CLIENT_CAPABILITY_CONTROL_REPLIES = 0x00001000, // client handles StreamIdle and ConnectResult
 };
 
 enum ClientCodecCapabilityFlags : uint32_t
@@ -226,6 +229,39 @@ struct ClientConnect
     uint32_t audioSampleRateHz = 48000;
     uint32_t supportedCodecs = 0; // ClientCodecCapabilityFlags; 0 means legacy H.265-only
     uint32_t reserved3 = 0;
+};
+
+// Server replies on the control channel: a UDP datagram to the ClientConnect source address, or a
+// TcpRecordType::Control record over USB ADB. Sent only to clients that advertise
+// CLIENT_CAPABILITY_CONTROL_REPLIES.
+
+enum class StreamIdleReason : uint8_t
+{
+    NoFramesSubmitted = 0,
+};
+
+// Sent about every 250 ms while the client is connected and no video frame has been sent for that
+// long, for example while the OpenXR application loads. The client keeps the session alive.
+struct StreamIdle
+{
+    MessageType type = MessageType::StreamIdle;
+    StreamIdleReason reason = StreamIdleReason::NoFramesSubmitted;
+};
+
+enum class ConnectResultCode : uint8_t
+{
+    Accepted = 0,
+    Busy = 1,          // another client owns the session; ownerName names it
+    EncoderFailed = 2, // the video encoder could not start; the server is broadcasting again
+};
+
+// The reply to every ClientConnect.
+struct ConnectResult
+{
+    MessageType type = MessageType::ConnectResult;
+    ConnectResultCode result = ConnectResultCode::Accepted;
+    uint8_t reserved[2] = {};
+    char ownerName[64] = {}; // Null-terminated UTF-8; set only for Busy
 };
 
 // ─── Video Stream (Server → Client, UDP on VIDEO_PORT) ──────────────────────

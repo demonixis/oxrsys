@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -21,6 +22,7 @@
 #include "NetworkReceiver.h"
 #include "QuestPassthroughAlphaPolicy.h"
 #include "QuestShellInteraction.h"
+#include "QuestStreamLink.h"
 #include "TrackingSender.h"
 #include "VideoDecoder.h"
 
@@ -88,6 +90,8 @@ private:
 
     void StartNetworking();
     void StopNetworking();
+    void LoadRememberedWifiServer();
+    void RememberWifiServer(const char* serverIp);
     void ResetConnection(const char* reason);
     void OnConnectionLost(const char* reason);
     bool IsConnected() const { return connectionState_.load() == ConnectionState::Connected; }
@@ -100,10 +104,19 @@ private:
     void OnServerFound(const protocol::ServerAnnounce& server, const char* serverIp);
     void ConfigureServerConnection(const protocol::ServerAnnounce& server, const char* serverIp,
                                    TransportMode transportMode);
+    // A USB ADB control connection that answered with a ServerAnnounce (socket -1 otherwise).
+    struct UsbAdbProbe
+    {
+        int socket = -1;
+        protocol::ServerAnnounce server = {};
+    };
+    static UsbAdbProbe ProbeUsbAdbServer(bool logUnavailable);
+    bool AdoptUsbAdbProbe(const UsbAdbProbe& probe);
+    void DiscardUsbAdbProbe();
     bool TryStartUsbAdbTransport(bool logUnavailable = true);
     void RetryUsbAdbTransportIfNeeded();
     bool OpenControlSocket(const char* serverIp);
-    bool OpenUsbControlSocket();
+    static int OpenUsbControlSocket();
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
@@ -278,7 +291,11 @@ private:
     std::atomic<bool> shellPendingNetworkReset_{false};
     std::chrono::steady_clock::time_point lastUsbAdbRetryTime_;
     uint32_t usbAdbRetryAttempts_ = 0;
+    std::future<UsbAdbProbe> usbAdbProbe_;
     char serverIp_[64] = {};
+    // Last server that streamed over Wi-Fi, persisted in the app's internal storage.
+    std::string rememberedServerPath_;
+    std::string rememberedServerIp_;
     uint16_t serverVideoPort_ = 0;
     uint16_t serverTrackingPort_ = 0;
     uint16_t serverSpatialPort_ = 0;
@@ -287,6 +304,10 @@ private:
     std::atomic<protocol::VideoCodec> activeVideoCodec_{protocol::VideoCodec::H265};
     std::chrono::steady_clock::time_point connectionTime_;
     std::string shellStatusText_ = "Searching for runtime";
+    // Why the last session ended (a string literal), turned into shellHint_ on reconnect.
+    std::atomic<const char*> lastConnectionLossReason_{nullptr};
+    quest_link::ShellHint shellHint_;
+    char serverName_[64] = {};
 
     // Aspect-ratio-correct blit viewport (computed in OnServerFound)
     uint32_t blitWidth_ = 0;
@@ -395,6 +416,13 @@ private:
     std::chrono::steady_clock::time_point lastLatencyReportTime_;
     std::chrono::steady_clock::time_point lastKeyframeRequestTime_;
     uint32_t lastObservedDroppedFrames_ = 0;
+    // Video packet arrival, tracked apart from decoded frames to tell a lossy link from a lost one.
+    uint32_t lastObservedPacketsReceived_ = 0;
+    int64_t lastPacketProgressNs_ = 0;
+    int64_t lastClientConnectSentNs_ = 0;
+    // StreamIdle and ConnectResult from the control receive thread, read by the frame loop.
+    std::mutex serverRepliesMutex_;
+    quest_link::ServerReplies serverReplies_;
 
     struct LatencySamples
     {
@@ -408,6 +436,8 @@ private:
     // Diagnostic counters
     uint32_t nalUnitsReceived_ = 0;
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
+    // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
+    std::atomic<bool> decoderAwaitingKeyframe_{false};
     uint32_t decodedFrameCount_ = 0;
 
     struct ShellControllerInput

@@ -34,6 +34,7 @@ passthrough_enabled = true
 app_alpha_blend_passthrough = true
 occlusion_mode = "environment_depth"
 headset_audio = true
+wifi_peer_to_peer = true
 
 [spatial]
 enabled = true
@@ -69,6 +70,7 @@ quest_logcat = yes
     CHECK(values.appAlphaBlendPassthrough == true);
     CHECK(values.occlusionMode == "environment_depth");
     CHECK(values.headsetAudio == true);
+    CHECK(values.wifiPeerToPeer == true);
     CHECK(values.spatialEnabled == true);
     CHECK(values.spatialAnchors == true);
     CHECK(values.spatialScene == true);
@@ -352,6 +354,7 @@ client_foveation_preset = "auto"
 
     CHECK(values.streamingTransport == "usb_adb");
     CHECK(values.clientFoveationPreset == "auto");
+    CHECK(values.wifiPeerToPeer == false);
 }
 
 TEST_CASE("Config parser accepts the USB network transport", "[config]")

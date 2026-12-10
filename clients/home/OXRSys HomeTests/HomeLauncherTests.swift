@@ -676,6 +676,20 @@ final class HomeLauncherTests: XCTestCase {
         try expect(activity?.stateDisplayName == "Streaming (USB Network)", "Expected USB network display state")
     }
 
+    func testAvpUsbSelectionPreservesPeerToPeerOptIn() throws {
+        let original = """
+        [streaming]
+        transport = "wifi"
+        wifi_peer_to_peer = true
+        """
+        var config = OXRSysServerConfig.parse(from: original)
+        config.transport = HomePrimaryTransport.avpUsb.configTransport
+
+        let updated = config.merged(into: original)
+        try expect(OXRSysServerConfig.parse(from: updated).transport == .auto, "Expected AVP USB to use automatic transport")
+        try expect(updated.contains("wifi_peer_to_peer = true"), "Expected the peer-to-peer setting to survive the save")
+    }
+
     func testAvpUsbConnectionPhase() throws {
         let reachable = AVPUSBLinkStatus(
             isReachable: true,
@@ -932,6 +946,233 @@ final class HomeLauncherTests: XCTestCase {
             HomeAdbInstallGuidance.message.contains("brew install --cask android-platform-tools") &&
                 HomeAdbInstallGuidance.homebrewURL.absoluteString.hasSuffix("/cask/android-platform-tools"),
             "Expected the Homebrew guidance to install adb"
+        )
+    }
+
+    func testRetryBackoffDoublesToCapAndResets() throws {
+        var backoff = HomeRetryBackoff(initialDelay: 2, maxDelay: 30)
+        let start = Date(timeIntervalSince1970: 1_000)
+        try expect(backoff.canAttempt(at: start), "Expected a fresh backoff to allow an attempt")
+
+        let delays = (0..<6).map { _ in backoff.recordFailure(at: start) }
+        try expect(delays == [2, 4, 8, 16, 30, 30], "Expected doubling delays capped at 30 s, got \(delays)")
+        try expect(!backoff.canAttempt(at: start.addingTimeInterval(29)), "Expected the capped delay to block retries")
+        try expect(backoff.canAttempt(at: start.addingTimeInterval(30)), "Expected a retry once the delay elapsed")
+
+        backoff.reset()
+        try expect(backoff.canAttempt(at: start), "Expected reset to allow an immediate attempt")
+        try expect(backoff.recordFailure(at: start) == 2, "Expected reset to restart from the initial delay")
+    }
+
+    func testUsbReverseAutoRestoreDecision() throws {
+        let quest = QuestUsbDevice(serial: "Q1", state: "device", details: "")
+        let unauthorized = QuestUsbDevice(serial: "Q2", state: "unauthorized", details: "")
+        let partialPorts: Set<Int> = [9944]
+        let allPorts = Set(QuestUsbBridge.reversePorts)
+
+        func decide(
+            transport: StreamingTransportSetting = .usbAdb,
+            selection: HomePrimaryTransport = .usbAdb,
+            armed: String? = nil,
+            selected: String? = "Q1",
+            devices: [QuestUsbDevice] = [quest, unauthorized],
+            ports: Set<Int> = partialPorts,
+            readFailed: Bool = false
+        ) -> Bool {
+            HomeUsbAutoSetup.shouldRestoreReverse(
+                persistedTransport: transport,
+                selectedTransport: selection,
+                armedSerial: armed,
+                selectedSerial: selected,
+                devices: devices,
+                reversePorts: ports,
+                reverseReadFailed: readFailed
+            )
+        }
+
+        try expect(decide(), "Expected usb_adb to restore missing ports for the selected device")
+        try expect(decide(ports: []), "Expected usb_adb to restore after an ADB server restart cleared every port")
+        try expect(!decide(ports: allPorts), "Expected no restore when every port is mapped")
+        try expect(!decide(readFailed: true), "Expected no restore when mappings could not be read")
+        try expect(!decide(selected: nil), "Expected no restore without a selected device")
+        try expect(!decide(selected: "Q2"), "Expected no restore for an unauthorized device")
+        try expect(!decide(devices: [unauthorized]), "Expected no restore once the selected device is gone")
+        try expect(!decide(selection: .wifi), "Expected no restore while WiFi is selected")
+        try expect(!decide(transport: .wifi), "Expected no restore for a persisted WiFi transport")
+        try expect(!decide(transport: .usbNcm), "Expected no restore for a persisted USB network transport")
+        try expect(!decide(transport: .auto), "Expected auto not to start USB reverse on its own")
+        try expect(!decide(transport: .auto, armed: "Q2"), "Expected auto not to restore for another device")
+        try expect(decide(transport: .auto, armed: "Q1"), "Expected auto to restore mappings it saw on this device")
+    }
+
+    func testUsbNetworkAutoRestoreDecision() throws {
+        let quest = QuestUsbDevice(serial: "Q1", state: "device", details: "")
+        let defaultMode = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "USB network is not set up.",
+            isHeadsetInDefaultUsbMode: true
+        )
+
+        func decide(
+            transport: StreamingTransportSetting = .usbNcm,
+            selection: HomePrimaryTransport = .usbNetwork,
+            status: QuestUsbNetworkStatus = defaultMode,
+            selected: String? = "Q1",
+            devices: [QuestUsbDevice] = [quest]
+        ) -> Bool {
+            HomeUsbAutoSetup.shouldRestoreUsbNetwork(
+                persistedTransport: transport,
+                selectedTransport: selection,
+                status: status,
+                selectedSerial: selected,
+                devices: devices
+            )
+        }
+
+        try expect(decide(), "Expected a replugged headset in default USB mode to be restored")
+        try expect(!decide(transport: .usbAdb), "Expected no restore unless usb_ncm is persisted")
+        try expect(!decide(selection: .usbAdb), "Expected no restore while another transport is selected")
+        try expect(!decide(selected: nil), "Expected no restore without a selected device")
+        try expect(!decide(devices: []), "Expected no restore before ADB sees the headset")
+        try expect(
+            !decide(devices: [QuestUsbDevice(serial: "Q1", state: "unauthorized", details: "")]),
+            "Expected no restore for an unauthorized headset"
+        )
+        try expect(!decide(status: .unknown), "Expected no restore when no headset is in default USB mode")
+        var accessoryBlocked = defaultMode
+        accessoryBlocked.isHeadsetInDefaultUsbMode = false
+        try expect(!decide(status: accessoryBlocked), "Expected no restore while macOS is blocking the accessory")
+        var ready = defaultMode
+        ready.isReady = true
+        try expect(!decide(status: ready), "Expected no restore when the USB network is ready")
+    }
+
+    func testMacNetworkAddressClassification() throws {
+        let addresses = MacNetworkAddresses.addresses(
+            from: [
+                (interfaceName: "utun3", address: "10.8.0.2"),
+                (interfaceName: "en7", address: "192.168.42.1"),
+                (interfaceName: "en5", address: "10.0.0.20"),
+                (interfaceName: "en0", address: "192.168.1.20"),
+                (interfaceName: "en8", address: "169.254.10.4"),
+                (interfaceName: "bridge100", address: "192.168.64.1"),
+            ],
+            wifiInterface: "en0"
+        )
+        try expect(
+            addresses.map(\.address) == ["192.168.1.20", "10.0.0.20", "192.168.42.1", "10.8.0.2", "192.168.64.1"],
+            "Expected link-local addresses dropped and Wi-Fi listed first, got \(addresses.map(\.address))"
+        )
+        try expect(
+            addresses.map(\.kind) == [.wifi, .ethernet, .usbNetwork, .vpn, .other],
+            "Expected Wi-Fi, Ethernet, USB Net, VPN, and other labels"
+        )
+        try expect(
+            MacNetworkAddresses.kind(interfaceName: "en0", address: "192.168.1.20", wifiInterface: nil) == .ethernet,
+            "Expected an unknown Wi-Fi interface to fall back to Ethernet"
+        )
+    }
+
+    func testRuntimeConnectionDiagnosticsParsing() throws {
+        let status = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "idle",
+          "application_name": "Unity",
+          "process_id": 42,
+          "waiting_for_client": true,
+          "last_refused_client": "Quest 3 (192.168.1.31)",
+          "last_disconnect_reason": "video stalled",
+          "last_error": "",
+          "local_network_error": "No route to host"
+        }
+        """.utf8))
+        try expect(status?.waitingForClient == true, "Expected waiting_for_client parse")
+        try expect(status?.lastRefusedClient == "Quest 3 (192.168.1.31)", "Expected last_refused_client parse")
+        try expect(status?.lastDisconnectReason == "video stalled", "Expected last_disconnect_reason parse")
+        try expect(status?.lastError == nil, "Expected an empty last_error to be absent")
+        try expect(status?.localNetworkError == "No route to host", "Expected local_network_error parse")
+
+        let legacy = HomeRuntimeActivity.parse(Data("""
+        {"state": "idle", "application_name": "Unity", "process_id": 42}
+        """.utf8))
+        try expect(legacy?.waitingForClient == false, "Expected older runtimes not to report waiting")
+        try expect(
+            legacy?.lastRefusedClient == nil && legacy?.lastDisconnectReason == nil &&
+                legacy?.lastError == nil && legacy?.localNetworkError == nil,
+            "Expected older runtimes to omit diagnostics"
+        )
+        try expect(legacy?.guidance(hasLaunchedApp: false) == nil, "Expected no guidance for an older runtime with an app")
+    }
+
+    func testRuntimeGuidanceMessages() throws {
+        try expect(
+            HomeRuntimeActivity.idle.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .info, message: "No OpenXR app is running. Start one to stream."),
+            "Expected idle guidance to ask for an OpenXR app"
+        )
+        try expect(
+            HomeRuntimeActivity.idle.guidance(hasLaunchedApp: true) == nil,
+            "Expected no app guidance while a Home-launched app is starting"
+        )
+
+        var waiting = HomeRuntimeActivity(applicationName: "Unity", waitingForClient: true)
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .info, message: "Waiting for headset. Open OXRSys on the headset."),
+            "Expected waiting guidance"
+        )
+        waiting.lastDisconnectReason = "video stalled"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false)?.message ==
+                "Headset disconnected: video stalled. Waiting for headset. Open OXRSys on the headset.",
+            "Expected the disconnect reason with waiting guidance"
+        )
+        waiting.lastError = "Encoder failed"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) ==
+                HomeRuntimeGuidance(severity: .error, message: "Runtime error: Encoder failed"),
+            "Expected the runtime error to outrank waiting"
+        )
+        waiting.localNetworkError = "No route to host"
+        try expect(
+            waiting.guidance(hasLaunchedApp: false) == HomeRuntimeGuidance(
+                severity: .error,
+                message: "macOS blocked local network access for Unity. Allow it in System Settings › Privacy & Security › Local Network."
+            ),
+            "Expected the local network error to outrank other guidance"
+        )
+
+        var streaming = HomeRuntimeActivity(state: .streaming, applicationName: "Unity", lastError: "old error")
+        try expect(streaming.guidance(hasLaunchedApp: false) == nil, "Expected no guidance while streaming")
+        streaming.lastRefusedClient = "Quest Pro"
+        try expect(
+            streaming.guidance(hasLaunchedApp: false) == HomeRuntimeGuidance(
+                severity: .warning,
+                message: "Refused Quest Pro: already streaming to another headset."
+            ),
+            "Expected refused-client guidance while streaming"
+        )
+    }
+
+    func testUsbReverseRefreshMessage() throws {
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(
+                selectedSerial: "Q1",
+                reversePorts: Set(QuestUsbBridge.reversePorts),
+                usableDeviceCount: 1
+            ) == "USB reverse active for Q1 on ports 9944, 9945, 9946, 9948.",
+            "Expected a fully mapped device to report active reverse"
+        )
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(selectedSerial: "Q1", reversePorts: [9944], usableDeviceCount: 1) ==
+                "Ready to configure USB ADB reverse for 1 authorized device. Active reverse ports: 9944.",
+            "Expected partial mappings to ask for configuration"
+        )
+        try expect(
+            HomeAppModel.usbReverseRefreshMessage(selectedSerial: nil, reversePorts: [], usableDeviceCount: 2) ==
+                "Ready to configure USB ADB reverse for 2 authorized devices.",
+            "Expected unmapped devices to ask for configuration"
         )
     }
 

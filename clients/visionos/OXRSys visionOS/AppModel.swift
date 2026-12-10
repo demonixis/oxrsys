@@ -4,6 +4,7 @@ import ARKit
 import CoreMedia
 import CoreVideo
 import Foundation
+import GameController
 import Observation
 import OXRSysStreaming
 import os
@@ -75,6 +76,18 @@ private nonisolated final class KeyframeRecoveryState: @unchecked Sendable {
 
         lastKeyframeRequestTime = now
         consecutiveDecodeErrors = 0
+        return true
+    }
+
+    /// For a known loss (no error threshold): true at most once per cooldown.
+    func shouldRequestKeyframeNow(now: UInt64, cooldownNs: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard now - lastKeyframeRequestTime > cooldownNs else {
+            return false
+        }
+        lastKeyframeRequestTime = now
         return true
     }
 }
@@ -170,10 +183,19 @@ private nonisolated final class PostFXState: @unchecked Sendable {
 @Observable
 final class AppModel {
     private static let directServerHostPreferenceKey = "visionOSDirectServerHost"
-
+    /// IPv4 address of the last server this client decoded video from, by either path.
+    private static let lastStreamingServerPreferenceKey = "visionOSLastStreamingServer"
+    #if targetEnvironment(simulator)
+    /// The simulator shares the Mac's network stack, where the runtime itself owns the loopback
+    /// ports the link's relay would bind.
+    private static let usesPeerLink = false
+    #else
+    private static let usesPeerLink = true
+    #endif
     enum ConnectionState {
         case disconnected
         case discovering
+        case ready
         case connecting
         case streaming
     }
@@ -197,6 +219,11 @@ final class AppModel {
     let controlWindowID = "ControlWindow"
 
     var immersiveSpaceState = ImmersiveSpaceState.closed
+    private(set) var immersivePresentationID: UInt64 = 0
+    private var enterAfterClosing = false
+    private var retryAutomaticImmersionOnError = false
+    private var immersiveOpenRetry: Task<Void, Never>?
+    private var trackingStartupNotice: Task<Void, Never>?
     // Serializes ContentView's presentation sync. One AppModel change (a dropped connection sets
     // both connectionState and wantsImmersiveSpace) notifies several observers at once, and two
     // overlapping openImmersiveSpace/dismissImmersiveSpace calls leave the space open with
@@ -207,31 +234,90 @@ final class AppModel {
     /// exiting the immersive view (Digital Crown) lands on the menu instead of auto re-entering,
     /// and the menu can offer an explicit "Enter" button while still connected.
     var wantsImmersiveSpace = false
-    var autoEnterImmersiveOnConnect = true
-    var showHandsInImmersive = true
-    var keepControlWindowVisibleInImmersive = false
-    /// Immersion style for the streamed view. `false` (default) uses `.mixed`, which composites
-    /// the opaque video over passthrough — visionOS imposes no room-scale walking limit in mixed
-    /// immersion, so you can walk your whole space. `true` uses `.full`, which looks the same but
-    /// is treated as a seated experience and breaks through to passthrough when you move around.
-    var useFullImmersion = false
+    // The menu's settings are kept between launches.
+    var autoEnterImmersiveOnConnect = AppModel.storedBool("visionOSAutoEnterImmersive", default: true) {
+        didSet { UserDefaults.standard.set(autoEnterImmersiveOnConnect, forKey: "visionOSAutoEnterImmersive") }
+    }
+    var showHandsInImmersive = AppModel.storedBool("visionOSShowHands", default: true) {
+        didSet { UserDefaults.standard.set(showHandsInImmersive, forKey: "visionOSShowHands") }
+    }
+    /// The open window keeps the app in the foreground when the user leaves the immersive view,
+    /// so the stream pauses and resumes instead of disconnecting.
+    var keepControlWindowVisibleInImmersive = AppModel.storedBool("visionOSKeepWindowInImmersive", default: true) {
+        didSet { UserDefaults.standard.set(keepControlWindowVisibleInImmersive, forKey: "visionOSKeepWindowInImmersive") }
+    }
+
+    /// Immersion style for the streamed view.
+    enum ImmersionMode: String, CaseIterable {
+        /// Opaque video over passthrough; visionOS imposes no room-scale walking limit.
+        case mixed
+        /// Seated: breaks through to passthrough when you move around.
+        case full
+    }
+    var immersionMode = ImmersionMode(
+        rawValue: UserDefaults.standard.string(forKey: "visionOSImmersionMode") ?? ""
+    ) ?? .mixed {
+        didSet { UserDefaults.standard.set(immersionMode.rawValue, forKey: "visionOSImmersionMode") }
+    }
+
+    private static func storedBool(_ key: String, default value: Bool) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? value
+    }
     var shouldRestoreControlWindowOnImmersiveClose = false
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
-    var statusText = "Searching for the runtime..."
+    var statusText = "Looking for OXRSys on your Mac…"
+    private(set) var routeWarning: String?
     var directServerHost = UserDefaults.standard.string(
         forKey: AppModel.directServerHostPreferenceKey
     ) ?? ""
     var framesDecoded: UInt64 = 0
     var isTrackingActive = false
+    /// Per-hand controller state shown in the window, so a dead button path is visible at once.
+    enum ControllerIndicator {
+        case unpaired
+        case paired      // GameController sees it, ARKit has not tracked it yet
+        case tracked     // pose streaming, no button or axis seen yet
+        case working     // input has arrived from it
+    }
+    var leftControllerIndicator = ControllerIndicator.unpaired
+    var rightControllerIndicator = ControllerIndicator.unpaired
+    private(set) var lastControllerPressAt: Date?
+    private var previousControllerButtons: UInt32 = 0
+
+    private func updateControllerIndicators(left: VisionControllerState?, right: VisionControllerState?) {
+        guard connectionState == .streaming else { return }
+        let buttons = (left?.buttonState ?? 0) | (right?.buttonState ?? 0)
+        if buttons & ~previousControllerButtons != 0 {
+            lastControllerPressAt = .now
+        }
+        previousControllerButtons = buttons
+
+        let paired = GCController.controllers()
+            .filter { $0.productCategory == GCProductCategorySpatialController }
+            .map { $0.vendorName ?? "" }
+        let next = { (current: ControllerIndicator, state: VisionControllerState?, suffix: String) -> ControllerIndicator in
+            guard paired.contains(where: { $0.hasSuffix(suffix) }) else { return .unpaired }
+            guard let state else { return current == .unpaired ? .paired : current }
+            let hasInput = state.buttonState != 0 || state.trigger > 0.1 || state.grip > 0.1 ||
+                simd_length(state.thumbstick) > 0.2
+            if current == .working || hasInput { return .working }
+            return .tracked
+        }
+        let newLeft = next(leftControllerIndicator, left, "(L)")
+        if newLeft != leftControllerIndicator { leftControllerIndicator = newLeft }
+        let newRight = next(rightControllerIndicator, right, "(R)")
+        if newRight != rightControllerIndicator { rightControllerIndicator = newRight }
+    }
     var stats = StreamStats()
     var showStats = true
 
     /// Emulate VR controllers from hand tracking (pinch/curl gestures) and, when an Xbox-style
     /// gamepad is connected, from hand pose + gamepad buttons — so controller-only PCVR games are
     /// playable without physical spatial controllers. Off by default.
-    var emulateControllers = false {
+    var emulateControllers = AppModel.storedBool("visionOSEmulateControllers", default: false) {
         didSet {
+            UserDefaults.standard.set(emulateControllers, forKey: "visionOSEmulateControllers")
             trackingManager.setGestureEmulationEnabled(emulateControllers)
             trackingManager.setControllerCompatibilityEnabled(emulateControllers)
         }
@@ -241,6 +327,7 @@ final class AppModel {
     private let videoReceiver = VideoReceiver()
     private let trackingSender = TrackingSender()
     private let controlChannel = ControlChannel()
+    private let peerLink = PeerToPeerLink()
     private let decoder = VideoDecoder()
     private let latencyReporter = LatencyReporter()
     private let trackingManager = VisionTrackingManager()
@@ -255,20 +342,54 @@ final class AppModel {
     /// When the stream started, so the watchdog can distinguish "video never arrived" from
     /// "video stopped". 0 while disconnected.
     private var connectedAtNs: Int64 = 0
+    /// The ClientConnect of the current connection, resent until the first video packet arrives.
+    /// UDP can lose it, and until it lands the server never starts streaming. nil once video flows.
+    private var pendingClientConnect: ClientConnect?
+    private var lastClientConnectSentNs: Int64 = 0
+    private var connectedServerName = ""
+    /// Address of the current connection, remembered once its first frame decodes.
+    private var connectedServerAddress = ""
+    private var streamingStatusText = ""
+    private var rememberedConnectedServer = false
     /// Cleared on a user-initiated disconnect so we do not immediately rediscover and reconnect.
     private var shouldAutoReconnect = true
+    private var autoEnterAfterDiscovery: Bool?
+    /// Set when the app left the foreground with a session or search to resume.
+    private var resumeDiscoveryOnForeground = false
     private var lastStatsTimeNs: Int64 = 0
     private var lastDeliveredFrames: UInt32 = 0
     // Decoder-progress watchdog: video can keep arriving over the network long after the decode
     // pipeline has died, which reads to the user as a frozen frame with no error anywhere.
     private var lastDecodedFrames: UInt64 = 0
     private var lastDecodeProgressNs: Int64 = 0
+    // Packet-arrival liveness, kept separate from frame completion: a lossy link still delivers
+    // packets while whole frames fail to reassemble, and that is a very different fault from a
+    // server that has gone away.
+    private var lastPacketsReceived: UInt32 = 0
+    private var lastPacketProgressNs: Int64 = 0
     private let streamPresentationState = StreamPresentationState()
     private let keyframeErrorThreshold = 3
     private let keyframeRequestCooldownNs: UInt64 = 1_000_000_000
+    /// After a lost frame the receiver drops everything until a keyframe, so ask again soon if
+    /// the request or the keyframe itself is lost.
+    private let lossKeyframeRequestCooldownNs: UInt64 = 250_000_000
     private var usesDirectServerAddress = false
+    /// Bonjour name of the ready relay and its peer-to-peer interface, when known.
+    private var peerLinkServiceName: String?
+    private var peerLinkInterfaceName: String?
+    /// A runtime advertises the direct link, which may not be ready yet.
+    private var peerLinkAdvertised = false
+    private var peerLinkUnavailable = false
+    /// The current session goes through the direct link's loopback relay.
+    private var streamsOverPeerLink = false
+    /// Connects to a server found over Wi-Fi unless the direct link finds the runtime first.
+    private var pendingWiFiConnect: Task<Void, Never>?
+    private var pendingWiFiServer: DiscoveredServer?
 
     init() {
+        // didSet does not run for the stored initial value.
+        trackingManager.setGestureEmulationEnabled(emulateControllers)
+        trackingManager.setControllerCompatibilityEnabled(emulateControllers)
         trackingManager.onTrackingUpdate = { [weak self] snapshot in
             guard let self else { return }
 
@@ -429,7 +550,12 @@ final class AppModel {
             trackingSender.send(packet)
 
             Task { @MainActor [weak self] in
-                self?.isTrackingActive = snapshot.isTracking
+                guard let self, self.immersiveSpaceState == .open, self.wantsImmersiveSpace else { return }
+                if snapshot.isTracking && self.connectionState == .ready {
+                    self.startStreaming()
+                }
+                self.isTrackingActive = snapshot.isTracking
+                self.updateControllerIndicators(left: snapshot.leftController, right: snapshot.rightController)
             }
         }
     }
@@ -448,25 +574,129 @@ final class AppModel {
         trackingManager.worldTracking
     }
 
-    func startDiscovery() {
+    func startDiscovery(reconnectReason: String? = nil, autoEnter: Bool? = nil) {
         guard connectionState == .disconnected else { return }
         shouldAutoReconnect = true
+        autoEnterAfterDiscovery = autoEnter
         usesDirectServerAddress = false
+        if reconnectReason == nil { routeWarning = nil }
         connectionState = .discovering
         discoveredServer = nil
-        statusText = "Searching for server..."
+        statusText = reconnectReason.map { "\($0). Looking for the runtime again…" }
+            ?? "Looking for OXRSys on your Mac…"
 
-        discovery.start { [weak self] server in
+        // Broadcast needs a restricted entitlement on visionOS, so also ask the servers this
+        // client already knows directly, once a second for as long as discovery runs.
+        var probeHosts: [String] = []
+        if let remembered = UserDefaults.standard.string(forKey: Self.lastStreamingServerPreferenceKey) {
+            probeHosts.append(remembered)
+        }
+        if let direct = DiscoveryClient.normalizedDirectHost(directServerHost), !probeHosts.contains(direct) {
+            probeHosts.append(direct)
+        }
+        discovery.start(probeHosts: probeHosts) { [weak self] server in
             Task { @MainActor [weak self] in
                 guard let self, self.connectionState == .discovering else { return }
-                self.discoveredServer = server
-                self.discovery.stop()
-                // Connect as soon as a server appears, like the Android client. Whether we then
-                // enter the immersive space is a separate choice (autoEnterImmersiveOnConnect).
-                self.statusText = "Found \(server.name), connecting..."
-                self.connect()
+                self.serverFound(server)
             }
         }
+        if Self.usesPeerLink {
+            if peerLinkInterfaceName != nil {
+                discovery.addProbeHost(PeerToPeerLink.relayHost)
+            }
+            startPeerLink()
+        }
+    }
+
+    /// Prefers the direct link: a server found over it connects at once, and while a runtime
+    /// advertises the link, one found over Wi-Fi waits a short window for the link to find it too.
+    private func serverFound(_ server: DiscoveredServer) {
+        if Self.usesPeerLink, server.address == PeerToPeerLink.relayHost {
+            guard !peerLinkUnavailable else { return }
+            connect(to: server)
+            return
+        }
+        guard Self.usesPeerLink, !peerLinkUnavailable else {
+            connect(to: server)
+            return
+        }
+        guard pendingWiFiConnect == nil else { return }
+        pendingWiFiServer = server
+        pendingWiFiConnect = Task { [weak self] in
+            guard let self else { return }
+            if !self.peerLinkAdvertised {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard !Task.isCancelled, self.connectionState == .discovering else { return }
+            if self.peerLinkAdvertised && !self.peerLinkUnavailable {
+                self.statusText = "Found \(server.name). Checking for AWDL…"
+                try? await Task.sleep(for: PeerToPeerLink.discoveryPreferenceWindow)
+            }
+            guard !Task.isCancelled, self.connectionState == .discovering else { return }
+            self.connect(to: server)
+        }
+    }
+
+    private func connect(to server: DiscoveredServer) {
+        pendingWiFiConnect?.cancel()
+        pendingWiFiConnect = nil
+        pendingWiFiServer = nil
+        discoveredServer = server
+        discovery.stop()
+        // Connect as soon as a server appears, like the Android client. Whether we then
+        // enter the immersive space is a separate choice (autoEnterImmersiveOnConnect).
+        statusText = "Found \(server.name), connecting..."
+        connect()
+    }
+
+    private func startPeerLink() {
+        peerLink.start { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handlePeerLinkEvent(event)
+            }
+        }
+    }
+
+    private func handlePeerLinkEvent(_ event: PeerToPeerLink.Event) {
+        guard !usesDirectServerAddress, connectionState == .discovering || streamsOverPeerLink else { return }
+        switch event {
+        case let .ready(serviceName, interfaceName):
+            peerLinkServiceName = serviceName
+            peerLinkInterfaceName = interfaceName
+            peerLinkUnavailable = false
+            routeWarning = nil
+            if streamsOverPeerLink {
+                streamingStatusText = peerLinkStreamingStatus
+            } else if connectionState == .discovering {
+                discovery.addProbeHost(PeerToPeerLink.relayHost)
+            }
+        case .directUnavailable:
+            peerLinkUnavailable = true
+            routeWarning = Self.awdlFallbackWarning
+            if let pendingWiFiServer, connectionState == .discovering {
+                connect(to: pendingWiFiServer)
+            }
+        case let .localAddress(address):
+            guard connectionState == .discovering else { return }
+            discovery.addProbeHost(address)
+        case .lost:
+            peerLinkServiceName = nil
+            peerLinkInterfaceName = nil
+            if streamsOverPeerLink {
+                handleConnectionLost(reason: "AWDL connection interrupted")
+            }
+        case let .advertised(advertised):
+            peerLinkAdvertised = advertised
+            if !advertised { peerLinkUnavailable = false }
+        }
+    }
+
+    private func stopPeerLink() {
+        peerLink.stop()
+        peerLinkServiceName = nil
+        peerLinkInterfaceName = nil
+        peerLinkAdvertised = false
+        peerLinkUnavailable = false
     }
 
     func connectDirect() {
@@ -479,6 +709,8 @@ final class AppModel {
         directServerHost = host
         UserDefaults.standard.set(host, forKey: Self.directServerHostPreferenceKey)
         usesDirectServerAddress = true
+        autoEnterAfterDiscovery = nil
+        routeWarning = nil
         connectionState = .discovering
         discoveredServer = nil
         statusText = "Contacting \(host)..."
@@ -507,12 +739,38 @@ final class AppModel {
     func connect() {
         guard let server = discoveredServer else { return }
         let serverAddress = resolvedServerAddress(for: server)
-        let refreshRateHz = refreshRate
+        streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
+        if Self.usesPeerLink && !streamsOverPeerLink && !usesDirectServerAddress {
+            routeWarning = Self.awdlFallbackWarning
+            stopPeerLink()
+        }
+        connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
+        connectedServerAddress = serverAddress
+        streamingStatusText = streamsOverPeerLink
+            ? peerLinkStreamingStatus
+            : "Streaming from \(server.name) via local network (\(serverAddress))"
+        discovery.stop()
+        connectionState = .ready
+        statusText = "\(connectedServerName) found. Enter Immersive to start streaming."
 
-        // Fresh ARKit session/providers for this connection — single-use providers can't be
-        // re-run after a previous disconnect. Must happen before the immersive space opens so
-        // the renderer captures the live world-tracking provider.
-        trackingManager.prepareForNewSession()
+        let autoEnter = autoEnterAfterDiscovery ?? autoEnterImmersiveOnConnect
+        autoEnterAfterDiscovery = nil
+        if autoEnter {
+            if immersiveSpaceState == .closed {
+                enterImmersiveSpace(automatically: true)
+            } else {
+                enterAfterClosing = true
+            }
+        }
+    }
+
+    private func startStreaming() {
+        guard connectionState == .ready, immersiveSpaceState == .open,
+              wantsImmersiveSpace, let server = discoveredServer else { return }
+        trackingStartupNotice?.cancel()
+        trackingStartupNotice = nil
+        let serverAddress = connectedServerAddress
+        let refreshRateHz = refreshRate
 
         connectionState = .connecting
         statusText = "Connecting to \(server.name)..."
@@ -522,6 +780,7 @@ final class AppModel {
 
         let keyframeErrorThreshold = keyframeErrorThreshold
         let keyframeRequestCooldownNs = keyframeRequestCooldownNs
+        let lossKeyframeRequestCooldownNs = lossKeyframeRequestCooldownNs
         decoder.setPrefer10Bit(true)
         decoder.configure { [weak self] pixelBuffer, presentationTime in
             guard let self else { return }
@@ -556,7 +815,7 @@ final class AppModel {
             }
         }
 
-        videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
+        let videoPort = videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
             guard let self else { return }
             self.latencyReporter.noteFrameReceived(
                 presentationTimeNs: frame.presentationTimeNs,
@@ -573,68 +832,135 @@ final class AppModel {
                 orientation: simd_quatf(ix: orientation.0, iy: orientation.1, iz: orientation.2, r: orientation.3)
             )
             self?.renderPoseReprojector.note(presentationTimeNs: presentationTimeNs, pose: pose)
+        }, onNack: { [weak self] nack in
+            self?.controlChannel.sendNack(nack)
+        }, onFrameLoss: { [weak self] in
+            guard let self else { return }
+            if self.keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: UInt64(VideoReceiver.monotonicNs()),
+                cooldownNs: lossKeyframeRequestCooldownNs
+            ) {
+                self.controlChannel.requestKeyframe(reason: KeyframeReason.frameLoss.rawValue)
+            }
         })
 
-        Thread.sleep(forTimeInterval: 0.05)
+        guard videoPort != nil else {
+            disconnect(userInitiated: false, keepSelectedServer: true)
+            statusText = "Couldn’t open the video receiver. Select Enter Immersive to try again."
+            return
+        }
 
         // The server foveates and 10-bit-encodes only when the client advertises it can decode
         // the result; compute the inverse-warp params from what the server announces it will send.
         foveationState.set(Self.foveationParams(announce: server.announce, enabled: true))
         postFXState.setSharpen(Self.sharpenStrength(from: server.announce))
 
-        let connectionServer = DiscoveredServer(announce: server.announce, address: serverAddress)
-        discovery.sendConnect(
-            to: connectionServer,
+        // ClientConnect goes out on the control socket, so the server's control messages,
+        // including its ServerDisconnect, come back to that socket.
+        controlChannel.connect(serverIP: serverAddress, onServerDisconnect: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleConnectionLost(reason: "The server ended the session")
+            }
+        }, onHaptics: { command in
+            AccessoryControllerTracking.shared.vibrate(command)
+        })
+        let clientConnect = DiscoveryClient.makeClientConnect(
             deviceName: "OXRSys visionOS",
             refreshRateHz: UInt32(refreshRateHz),
-            clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding
+            clientCapabilities: ClientCapabilityFlags.tenBitEncoding | ClientCapabilityFlags.foveatedEncoding |
+                ClientCapabilityFlags.controlReplies
         )
         trackingSender.connect(serverIP: serverAddress)
-        controlChannel.connect(serverIP: serverAddress)
+        rememberedConnectedServer = false
 
-        startStatsTimer()
-        updateTrackingState()
-
+        controlChannel.sendClientConnect(clientConnect)
+        pendingClientConnect = clientConnect
+        lastClientConnectSentNs = VideoReceiver.monotonicNs()
         connectionState = .streaming
-        connectedAtNs = VideoReceiver.monotonicNs()
-        wantsImmersiveSpace = autoEnterImmersiveOnConnect
-        statusText = "Streaming from \(server.name) via \(serverAddress)"
+        connectedAtNs = lastClientConnectSentNs
+        streamPresentationState.set(true)
+        startStatsTimer()
+        statusText = "Waiting for video from \(connectedServerName)…"
     }
 
+    private var peerLinkStreamingStatus: String {
+        if let peerLinkInterfaceName {
+            return "Streaming from \(connectedServerName) via AWDL (\(peerLinkInterfaceName))"
+        }
+        return "Streaming from \(connectedServerName) via AWDL"
+    }
+
+    private static let awdlFallbackWarning =
+        "AWDL unavailable. If you use Mac Virtual Display, check that it’s connected. OXRSys can connect over your local network."
+
     /// Re-enter the immersive view from the menu while already connected (server already found).
-    func enterImmersiveSpace() {
-        guard connectionState == .streaming else { return }
+    func enterImmersiveSpace(automatically: Bool = false) {
+        guard connectionState == .ready, immersiveSpaceState == .closed else { return }
+        immersiveOpenRetry?.cancel()
+        immersiveOpenRetry = nil
+        retryAutomaticImmersionOnError = automatically
         // Recreate tracking providers before reopening so head tracking resumes — the previous
         // providers stopped when the immersive space closed and can't be re-run.
         trackingManager.prepareForNewSession()
         wantsImmersiveSpace = true
     }
 
-    func disconnect(userInitiated: Bool = true) {
+    func disconnect(userInitiated: Bool = true, keepSelectedServer: Bool = false) {
         if userInitiated {
             shouldAutoReconnect = false
+            routeWarning = nil
         }
+        let hadStream = connectedAtNs != 0
         connectedAtNs = 0
+        trackingStartupNotice?.cancel()
+        trackingStartupNotice = nil
+        immersiveOpenRetry?.cancel()
+        immersiveOpenRetry = nil
+        retryAutomaticImmersionOnError = false
+        enterAfterClosing = false
+        pendingClientConnect = nil
         lastDecodedFrames = 0
         lastDecodeProgressNs = 0
+        lastPacketsReceived = 0
+        lastPacketProgressNs = 0
         streamPresentationState.set(false)
         stopTracking()
         stopStatsTimer()
         videoReceiver.stop()
         trackingSender.disconnect()
+        // Let the server end the session now instead of waiting out its tracking timeout, so it
+        // returns to discovery and can answer this client's next request immediately.
+        if hadStream { controlChannel.sendGoodbye() }
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()
+        pendingWiFiConnect?.cancel()
+        pendingWiFiConnect = nil
+        pendingWiFiServer = nil
+        if !keepSelectedServer { streamsOverPeerLink = false }
+        // After the goodbye, which the link forwards before it closes. A lost connection keeps the
+        // link, which reconnects on its own while discovery runs again.
+        if userInitiated {
+            stopPeerLink()
+        }
         latencyReporter.reset()
 
-        connectionState = .disconnected
-        usesDirectServerAddress = false
         wantsImmersiveSpace = false
-        discoveredServer = nil
+        connectionState = keepSelectedServer ? .ready : .disconnected
+        if !keepSelectedServer {
+            usesDirectServerAddress = false
+            discoveredServer = nil
+        }
         framesDecoded = 0
         isTrackingActive = false
         stats = StreamStats()
-        statusText = "Tap Search to find the runtime"
+        lastControllerPressAt = nil
+        previousControllerButtons = 0
+        if keepSelectedServer {
+            statusText = hadStream ? "Enter Immersive to resume streaming." : "Enter Immersive to start streaming."
+        } else {
+            statusText = "Find your Mac or connect by address"
+        }
         pixelBufferState.set(nil, presentationTimeNs: 0, decodeTimeNs: 0)
         keyframeRecoveryState.reset()
         renderPoseReprojector.reset()
@@ -698,31 +1024,82 @@ final class AppModel {
         controlChannel.requestKeyframe()
     }
 
-    func immersiveSpaceDidOpen() {
+    /// The app is no longer visible: end the session (sending the goodbye) rather than leave the
+    /// server streaming to a client that cannot show it.
+    func appDidEnterBackground() {
+        guard connectionState != .disconnected else { return }
+        resumeDiscoveryOnForeground = shouldAutoReconnect
+        disconnect(userInitiated: false)
+        stopPeerLink()
+        statusText = "Paused while in the background"
+    }
+
+    /// Back in the foreground: search again, which also asks the remembered server directly.
+    func appDidBecomeActive() {
+        guard resumeDiscoveryOnForeground else { return }
+        resumeDiscoveryOnForeground = false
+        startDiscovery()
+    }
+
+    func beginImmersivePresentation() -> UInt64 {
+        immersivePresentationID &+= 1
+        immersiveSpaceState = .inTransition
+        return immersivePresentationID
+    }
+
+    func immersiveSpaceDidOpen(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID else { return }
+        retryAutomaticImmersionOnError = false
         immersiveSpaceState = .open
-        updateTrackingState()
+        guard connectionState == .ready, wantsImmersiveSpace else { return }
+        statusText = "Starting headset tracking…"
+        trackingManager.start()
+        #if targetEnvironment(simulator)
+        // The simulator can exercise the network session without a physical tracked headset.
+        startStreaming()
+        #else
+        trackingStartupNotice = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self, self.immersivePresentationID == presentationID,
+                  self.connectionState == .ready, self.wantsImmersiveSpace else { return }
+            self.statusText = "Waiting for headset tracking. Check tracking permission or return to the menu to retry."
+        }
+        #endif
     }
 
-    func immersiveSpaceDidClose() {
+    func immersiveSpaceDidClose(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID, immersiveSpaceState != .closed else { return }
+        let shouldReenter = enterAfterClosing
+        enterAfterClosing = false
         immersiveSpaceState = .closed
-        // The view was dismissed (e.g. Digital Crown); drop the intent so we settle on the
-        // menu and let the user re-enter explicitly instead of immediately reopening.
         wantsImmersiveSpace = false
-        updateTrackingState()
+        if connectionState == .ready || connectionState == .streaming {
+            disconnect(userInitiated: false, keepSelectedServer: true)
+            if shouldReenter {
+                enterImmersiveSpace(automatically: true)
+            }
+        }
     }
 
-    private func updateTrackingState() {
-        // Start as soon as the stream is up rather than waiting for the immersive space to open.
-        // Running the ARKit session is asynchronous (it has to clear authorization first), so
-        // gating it on the space being open meant the renderer's first frames queried a provider
-        // that was not running yet: no device anchor, "this drawable won't be presented", and a
-        // frozen image until the user reconnected. Warming it at connect closes that window.
-        let shouldTrack = connectionState == .streaming
-        streamPresentationState.set(shouldTrack)
-        if shouldTrack {
-            trackingManager.start()
-        } else {
-            stopTracking()
+    func immersiveSpaceOpenFailed(presentationID: UInt64) {
+        guard immersivePresentationID == presentationID,
+              immersiveSpaceState == .inTransition else { return }
+        let shouldRetry = retryAutomaticImmersionOnError && wantsImmersiveSpace
+        immersiveSpaceDidClose(presentationID: presentationID)
+        guard connectionState == .ready, !wantsImmersiveSpace else { return }
+        guard shouldRetry else {
+            statusText = "Couldn’t open the immersive view. Select Enter Immersive to try again."
+            return
+        }
+        statusText = "Retrying immersive entry…"
+        // After a runtime restart, visionOS may still be releasing the previous space.
+        // Retry an automatic request once, and let an explicit cancellation return to the menu.
+        immersiveOpenRetry = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self, self.immersivePresentationID == presentationID,
+                  self.connectionState == .ready, self.immersiveSpaceState == .closed,
+                  !self.wantsImmersiveSpace else { return }
+            self.enterImmersiveSpace()
         }
     }
 
@@ -764,8 +1141,37 @@ final class AppModel {
         guard connectionState == .streaming else { return }
         let now = VideoReceiver.monotonicNs()
 
+        // Is the link alive, independent of whether whole frames are completing? Wi-Fi radio
+        // contention drops packets in bursts — losing most of a frame's packets for seconds at a
+        // time — and while that lasts no frame reassembles even though the server is streaming
+        // normally. Treating that as a dead server tore down a working connection and reconnected
+        // straight back into the same conditions, which is worse than riding the loss out.
+        let packets = videoReceiver.packetsReceived
+        if packets != lastPacketsReceived {
+            lastPacketsReceived = packets
+            lastPacketProgressNs = now
+        }
+        // A StreamIdle or ConnectResult from the server also shows the link is alive.
+        let replies = controlChannel.serverReplies()
+        let linkAlive = (lastPacketProgressNs != 0 && now - lastPacketProgressNs < 2_000_000_000) ||
+            replies.answered(withinNs: 2_000_000_000, nowNs: now)
+
+        // Until the first video packet arrives, resend ClientConnect on every 500 ms health tick
+        // until the server answers, every 3 s after it refused, and not at all once it accepted.
+        // The server treats a repeat from the same address as the same client.
+        if let clientConnect = pendingClientConnect {
+            if packets != 0 {
+                pendingClientConnect = nil
+            } else if replies.shouldResendClientConnect(lastSentNs: lastClientConnectSentNs, nowNs: now) {
+                controlChannel.sendClientConnect(clientConnect)
+                lastClientConnectSentNs = now
+            }
+        }
+
         if videoReceiver.framesDelivered == 0 {
-            if connectedAtNs != 0, now - connectedAtNs > 5_000_000_000 {
+            // Bounded: after 10 s without any video or server reply, go back to discovery.
+            if connectedAtNs != 0, now - connectedAtNs > 10_000_000_000, !linkAlive,
+               !replies.answered(withinNs: 10_000_000_000, nowNs: now) {
                 handleConnectionLost(reason: "No video from the server")
             }
             return
@@ -773,7 +1179,23 @@ final class AppModel {
 
         let lastFrameNs = videoReceiver.lastFrameDeliveryTimeNs
         if lastFrameNs != 0, now - lastFrameNs > 2_000_000_000 {
-            handleConnectionLost(reason: "Server stopped streaming")
+            guard linkAlive else {
+                handleConnectionLost(reason: "Server stopped streaming")
+                return
+            }
+            // The app submits no frames, so no keyframe can help.
+            if replies.isWaitingForApp(nowNs: now) {
+                return
+            }
+            // Packets are arriving but nothing reassembles: ask for a keyframe so recovery does
+            // not have to wait for the server's own interval, and keep the session. Share the
+            // decoder's cooldown so a long stall does not send a request on every tick.
+            if keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: UInt64(now),
+                cooldownNs: keyframeRequestCooldownNs
+            ) {
+                controlChannel.requestKeyframe(reason: KeyframeReason.streamRecovery.rawValue)
+            }
             return
         }
 
@@ -783,11 +1205,18 @@ final class AppModel {
         // (new decoder, new ARKit session) recovers it. Without this the headset sat on a frozen
         // frame for as long as the server kept sending.
         if framesDecoded != lastDecodedFrames {
+            if !rememberedConnectedServer {
+                rememberedConnectedServer = true
+                // The relay address says nothing about where the runtime is on Wi-Fi.
+                if !streamsOverPeerLink {
+                    UserDefaults.standard.set(connectedServerAddress, forKey: Self.lastStreamingServerPreferenceKey)
+                }
+            }
             lastDecodedFrames = framesDecoded
             lastDecodeProgressNs = now
             return
         }
-        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000 {
+        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000, !linkAlive {
             handleConnectionLost(reason: "Video stopped decoding")
         }
     }
@@ -795,12 +1224,15 @@ final class AppModel {
     /// Tear the session down and start looking for a server again. Distinct from a user-initiated
     /// disconnect, which stays disconnected.
     private func handleConnectionLost(reason: String) {
-        guard connectionState == .streaming else { return }
+        guard connectionState == .ready || connectionState == .streaming else { return }
         print("[Connection] lost: \(reason)")
+        // A provider or runtime may close the old space before discovery reports the loss.
+        // The saved preference still applies to the next session.
+        let resumeImmersive = wantsImmersiveSpace || enterAfterClosing || autoEnterImmersiveOnConnect
         disconnect(userInitiated: false)
-        statusText = "\(reason) — searching..."
+        statusText = reason
         if shouldAutoReconnect {
-            startDiscovery()
+            startDiscovery(reconnectReason: reason, autoEnter: resumeImmersive)
         }
     }
 
@@ -822,6 +1254,20 @@ final class AppModel {
             lastStatsTimeNs = now
             lastDeliveredFrames = videoReceiver.framesDelivered
         }
+
+        // While video has stopped but the session is kept (burst loss), say so. The immersive
+        // view shows the same state as a dimmed frame with a pulsing ring.
+        let stalled = now - lastDecodeProgressNs > 500_000_000
+        statusText = controlChannel.serverReplies().streamStatusText(
+            serverName: connectedServerName, nowNs: now, hasDecodedVideo: framesDecoded > 0,
+            videoStalled: stalled, streamingStatus: streamingStatusText
+        )
+    }
+
+    /// The server says the OpenXR app submits no frames, so a stale frame is waiting, not
+    /// reconnecting.
+    nonisolated func isServerWaitingForApp() -> Bool {
+        controlChannel.serverReplies().isWaitingForApp(nowNs: VideoReceiver.monotonicNs())
     }
 
     nonisolated func currentPixelBuffer() -> CVPixelBuffer? {
@@ -854,6 +1300,17 @@ final class AppModel {
             nowNs: nowNs,
             isRecovering: decoder.isRecovering
         )
+    }
+
+    /// Called when the renderer measures a new display refresh interval.
+    func noteDisplayRefreshInterval(nanoseconds: Int64) {
+        trackingManager.setSampleInterval(nanoseconds: Int(nanoseconds))
+    }
+
+    /// The render pose recorded for exactly this frame regardless of its age, for the
+    /// rotation-only warp that keeps a stale frame world-locked.
+    nonisolated func exactRenderPose(forPresentationTimeNs presentationTimeNs: Int64) -> RenderPose? {
+        renderPoseReprojector.exactPose(forPresentationTimeNs: presentationTimeNs)
     }
 
     /// Called from the render loop with the device's real per-eye FOV (radians, OpenXR

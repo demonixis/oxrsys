@@ -370,6 +370,22 @@ void InputManager::UpdateFromStreaming()
     leftGrab_ = leftGrip > 0.5f;
     rightGrab_ = rightGrip > 0.5f;
     menuClick_ = (buttons & oxr::protocol::BUTTON_MENU) != 0;
+
+    // Log every press and release so a session shows exactly which input reached the runtime;
+    // the periodic pose line below samples too rarely to catch a press.
+    const uint32_t inputSignature =
+        buttons | (leftTrigger_ > 0.5f ? 1u << 24 : 0u) | (rightTrigger_ > 0.5f ? 1u << 25 : 0u) |
+        (leftGrab_ ? 1u << 26 : 0u) | (rightGrab_ ? 1u << 27 : 0u) |
+        (glm::length(glm::vec2(leftThumbstick_.x, leftThumbstick_.y)) > 0.5f ? 1u << 28 : 0u) |
+        (glm::length(glm::vec2(rightThumbstick_.x, rightThumbstick_.y)) > 0.5f ? 1u << 29 : 0u);
+    if (inputSignature != loggedInputSignature_)
+    {
+        loggedInputSignature_ = inputSignature;
+        spdlog::info("InputManager: input btn=0x{:x} trig={:.2f}/{:.2f} grip={:.2f}/{:.2f} "
+                     "stickL=({:.2f},{:.2f}) stickR=({:.2f},{:.2f})",
+                     buttons, leftTrigger_, rightTrigger_, leftGrip, rightGrip,
+                     leftThumbstick_.x, leftThumbstick_.y, rightThumbstick_.x, rightThumbstick_.y);
+    }
     streamingIpd_ = packet.ipd;
     streamingFov_[0] = packet.eyeFov[0];
     streamingFov_[1] = packet.eyeFov[1];

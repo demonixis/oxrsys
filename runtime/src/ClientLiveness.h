@@ -3,11 +3,12 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 
 // Pure client-liveness decision, factored out of StreamingServer so the reconnect
 // watchdog (abrupt UDP client kill -> resume broadcast) is unit-testable without
-// a live session. StreamingServer holds the state in atomics and only evaluates
-// it from SendFrame, i.e. while the app is still submitting frames.
+// a live session. StreamingServer evaluates it from its control thread on a timer,
+// so a dead client is timed out even while the app submits no frames.
 namespace oxrsys
 {
 
@@ -49,5 +50,39 @@ inline ClientLivenessDecision EvaluateClientLiveness(const ClientLivenessState& 
     }
     return decision;
 }
+
+// The watchdog state shared by the thread that admits a client (Reset) and the timer that
+// checks it (Check). Check reports a disconnect once: it clears the activity clock, so a
+// later check does not fire again until the next Reset.
+class ClientLivenessMonitor
+{
+public:
+    void Reset(uint64_t currentCount, int64_t nowNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        state_.lastCountSeen = currentCount;
+        state_.lastActivityNs = nowNs;
+    }
+
+    // Returns true when the client is considered gone. silentNs receives how long it
+    // has been silent.
+    bool Check(uint64_t currentCount, int64_t nowNs, int64_t timeoutNs, int64_t& silentNs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const ClientLivenessDecision decision =
+            EvaluateClientLiveness(state_, currentCount, nowNs, timeoutNs);
+        silentNs = nowNs - state_.lastActivityNs;
+        state_ = decision.state;
+        if (decision.disconnect)
+        {
+            state_.lastActivityNs = 0;
+        }
+        return decision.disconnect;
+    }
+
+private:
+    std::mutex mutex_;
+    ClientLivenessState state_;
+};
 
 } // namespace oxrsys

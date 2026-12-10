@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import CompositorServices
+import GameController
 import SwiftUI
 
 struct ImmersiveSpaceContent: CompositorContent {
@@ -28,11 +29,33 @@ extension ImmersiveSpaceContent: CompositorLayerConfiguration {
 struct Vision_PlayerApp: App {
 
     @State private var appModel = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        // Keep controller input arriving while the window is not the focused scene, as when the
+        // user looks at the immersive stream.
+        GCController.shouldMonitorBackgroundEvents = true
+        // Controller tracking runs for the app's lifetime, independent of streams.
+        AccessoryControllerTracking.shared.start()
+    }
 
     var body: some SwiftUI.Scene {
         WindowGroup(id: appModel.controlWindowID) {
             ContentView()
                 .environment(appModel)
+        }
+        // The window shrinks to its status line while immersed.
+        .windowResizability(.contentSize)
+        .onChange(of: scenePhase) { _, phase in
+            print("[Window] App scene phase \(phase)")
+            switch phase {
+            case .background:
+                appModel.appDidEnterBackground()
+            case .active:
+                appModel.appDidBecomeActive()
+            default:
+                break
+            }
         }
 
         ImmersiveSpace(id: appModel.immersiveSpaceID) {
@@ -40,13 +63,16 @@ struct Vision_PlayerApp: App {
         }
         // .mixed by default: the renderer draws the video opaque, so it still looks fully
         // immersive, but mixed immersion lets you walk the whole room (no safe-bubble
-        // breakthrough that .full forces). Toggling useFullImmersion transitions live.
+        // breakthrough that .full forces). Changing the mode transitions live.
         .immersionStyle(
             selection: Binding<any ImmersionStyle>(
-                get: { appModel.useFullImmersion ? .full : .mixed },
-                set: { appModel.useFullImmersion = $0 is FullImmersionStyle }
+                get: { appModel.immersionMode == .full ? .full : .mixed },
+                set: { appModel.immersionMode = $0 is FullImmersionStyle ? .full : .mixed }
             ),
             in: .mixed, .full)
         .upperLimbVisibility(appModel.showHandsInImmersive ? .visible : .hidden)
+        // Hide the system indicator over the stream: it reappears with every raised hand and
+        // sits on top of the game. On the scene, because a CompositorLayer has no view hierarchy.
+        .persistentSystemOverlays(.hidden)
     }
 }

@@ -12,6 +12,9 @@ struct QuestUsbNetworkStatus: Equatable, Sendable {
     var interfaceName: String?
     var isReady: Bool
     var message: String
+    /// A Quest is connected in its default USB mode, without the USB network function. This is
+    /// how a headset in USB network mode comes back after a cable replug or a reboot.
+    var isHeadsetInDefaultUsbMode = false
 
     nonisolated static var unknown: QuestUsbNetworkStatus {
         QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "USB network status unavailable.")
@@ -83,7 +86,12 @@ enum QuestUsbNetworkLink {
             )
         }
         guard functions.hasNcmFunction, let interfaceName = functions.interfaceName else {
-            return QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "USB network is not set up.")
+            return QuestUsbNetworkStatus(
+                interfaceName: nil,
+                isReady: false,
+                message: "USB network is not set up.",
+                isHeadsetInDefaultUsbMode: !functions.hasNcmFunction
+            )
         }
         // Mac-side checks only: traffic from Home to the headset would need the Local Network
         // permission, and setUp has already verified the headset end over ADB.

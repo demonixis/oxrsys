@@ -173,9 +173,12 @@ add_executable(oxrsys_runtime_tests
     tests/TestClientAdmission.cpp
     tests/TestClientLiveness.cpp
     tests/TestConfig.cpp
+    tests/TestControlReplies.cpp
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
     tests/TestInputManager.cpp
+    tests/TestKeyframeRequestPolicy.cpp
+    tests/TestNackRetransmitCache.cpp
     tests/TestTrackingReceiver.cpp
     tests/TestSpaceVelocity.cpp
     tests/TestRuntimePlatform.cpp
@@ -183,6 +186,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestStreamingFrameQueue.cpp
     tests/TestPacingThreadPolicy.cpp
     tests/TestPacketPacer.cpp
+    tests/TestPeerToPeerFraming.cpp
     tests/TestStreamingReconfigure.cpp
     tests/TestSnapshotLeasePool.cpp
     tests/TestSnapshotWaitPolicy.cpp
@@ -197,6 +201,9 @@ add_executable(oxrsys_runtime_tests
     tests/TestQuestPassthroughAlphaPolicy.cpp
     tests/TestQuestShellInteraction.cpp
     tests/TestQuestFoveation.cpp
+    tests/TestQuestFrameReassembler.cpp
+    tests/TestQuestStreamLink.cpp
+    clients/android-vr/app/src/main/cpp/QuestFrameReassembler.cpp
     clients/android-vr/app/src/main/cpp/QuestPassthroughAlphaPolicy.cpp
     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
     runtime/src/InputManager.cpp

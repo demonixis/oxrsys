@@ -168,7 +168,8 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   recovers slowly with hysteresis. Live resolution changes remain limited to reliable USB control.
 - Headset clients match `VIDEO_FLAG_RENDER_POSE` metadata to decoded frames before projection.
   Reprojection uses exact matches first, permits only recent monotone fallbacks, and disables image
-  warp for stale frames, strong translation, missing poses, or recovery.
+  warp for strong translation, missing poses, or recovery. A stale visionOS frame keeps only a
+  rotation-only warp against its own exact render pose and is dimmed, never shown head-locked.
 - Server foveated encoding is an asynchronous Metal compute transform into a private scratch
   texture. It fails closed if geometry is incoherent and is sent only to clients advertising
   `CLIENT_CAPABILITY_FOVEATED_ENCODING`.

@@ -10,10 +10,11 @@ struct ContentView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @State private var networkAddresses: [InterfaceAddress] = []
-    
-    var body: some View {
-        @Bindable var appModel = appModel
+    @State private var focusRequestID = 0
+    @State private var focusRequestedAt: Date?
+    @State private var focusRequestFailed = false
 
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("OXRSys")
@@ -25,65 +26,49 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
-            }
 
-            controls
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("AVP USB-Ethernet Address")
-                        .font(.headline)
-
-                    Spacer()
-
-                    Button {
-                        refreshNetworkAddresses()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Refresh network addresses")
-                }
-
-                if networkAddresses.isEmpty {
-                    Text("No network addresses found")
+                if let warning = appModel.routeWarning {
+                    Label(warning, systemImage: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(networkAddresses) { item in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.address)
-                                .font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
-                    }
+                        .foregroundStyle(.yellow)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+
+                HStack(spacing: 14) {
+                    controllerIndicator("L", appModel.leftControllerIndicator)
+                    controllerIndicator("R", appModel.rightControllerIndicator)
+                }
+                .font(.callout)
             }
 
-            Divider()
-            Toggle("Auto-enter immersive", isOn: $appModel.autoEnterImmersiveOnConnect)
-                .disabled(appModel.connectionState == .streaming)
-
-            Toggle("Show hands", isOn: $appModel.showHandsInImmersive)
-
-            Toggle("Keep window in immersive", isOn: $appModel.keepControlWindowVisibleInImmersive)
-                .disabled(appModel.connectionState == .streaming)
-
-            Toggle("Full immersion (no room-scale walking)", isOn: $appModel.useFullImmersion)
-
-            DisclosureGroup("Developer") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Toggle("Emulate controllers (hands + gamepad)", isOn: $appModel.emulateControllers)
-                }
-                .padding(.top, 4)
+            // Keep the immersive panel read-only so gameplay presses have no button to target.
+            if appModel.immersiveSpaceState == .closed {
+                menu
+            } else {
+                controllerFocusStatus
             }
         }
         .padding(20)
         .frame(width: 360)
+        .allowsHitTesting(appModel.immersiveSpaceState == .closed)
+        .background {
+            ControlWindowFocusAdapter(requestID: focusRequestID) {
+                if focusRequestedAt != nil {
+                    focusRequestFailed = true
+                }
+            }
+            .allowsHitTesting(false)
+        }
         .onAppear {
+            print("[Window] Control window open")
             VisionTrackingManager.logLaunchDiagnostics()
+        }
+        .onDisappear {
+            print("[Window] Control window closed")
+            // Keep the status visible during streaming unless the user chose to hide it.
+            guard appModel.connectionState == .streaming || appModel.connectionState == .ready,
+                  appModel.keepControlWindowVisibleInImmersive else { return }
+            openWindow(id: appModel.controlWindowID)
         }
         .task {
             // Start looking for a server immediately, like the Android client, so a launch with
@@ -94,6 +79,8 @@ struct ContentView: View {
             await synchronizePresentationState()
         }
         .onChange(of: appModel.connectionState) { _, _ in
+            focusRequestedAt = nil
+            focusRequestFailed = false
             Task {
                 await synchronizePresentationState()
             }
@@ -103,6 +90,110 @@ struct ContentView: View {
                 await synchronizePresentationState()
             }
         }
+    }
+
+    private var controllerFocusStatus: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let receivedInput = appModel.lastControllerPressAt.map { lastPress in
+                context.date.timeIntervalSince(lastPress) < 3 &&
+                    lastPress >= (focusRequestedAt ?? .distantPast)
+            } ?? false
+
+            if receivedInput {
+                Label("Controller input received", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if focusRequestFailed && appModel.immersiveSpaceState == .closed {
+                Text("Select the OXRSys window, then press a face button or click a stick.")
+                    .foregroundStyle(.secondary)
+            } else if focusRequestedAt != nil && appModel.immersiveSpaceState == .closed {
+                Text("Enter Immersive, then press a face button or click a stick to check focus.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("No recent controller input")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+    }
+
+    /// Gray: not paired. Orange: paired, not tracked yet. Yellow: tracked, no button or axis seen
+    /// yet. Green: input arriving.
+    private func controllerIndicator(_ label: String, _ state: AppModel.ControllerIndicator) -> some View {
+        let color: Color = switch state {
+        case .unpaired: .gray
+        case .paired: .orange
+        case .tracked: .yellow
+        case .working: .green
+        }
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 10, height: 10)
+            Text(label)
+        }
+    }
+
+    @ViewBuilder
+    private var menu: some View {
+        @Bindable var appModel = appModel
+
+        controls
+
+        Divider()
+
+        Toggle("Auto-enter immersive", isOn: $appModel.autoEnterImmersiveOnConnect)
+            .disabled(appModel.connectionState == .streaming)
+
+        Toggle("Show hands", isOn: $appModel.showHandsInImmersive)
+
+        Toggle("Keep window in immersive", isOn: $appModel.keepControlWindowVisibleInImmersive)
+            .disabled(appModel.connectionState == .streaming)
+
+        Picker("Immersion", selection: $appModel.immersionMode) {
+            Text("Mixed").tag(AppModel.ImmersionMode.mixed)
+            Text("Full").tag(AppModel.ImmersionMode.full)
+        }
+        .pickerStyle(.segmented)
+
+        DisclosureGroup("Developer") {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("Emulate controllers (hands + gamepad)", isOn: $appModel.emulateControllers)
+                networkAddressDiagnostics
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private var networkAddressDiagnostics: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Local IPv4 addresses")
+                    .font(.headline)
+
+                Spacer()
+
+                Button {
+                    refreshNetworkAddresses()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Refresh network addresses")
+            }
+
+            if networkAddresses.isEmpty {
+                Text("No network addresses found")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(networkAddresses) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(item.interface): \(item.address)")
+                            .font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .onAppear(perform: refreshNetworkAddresses)
     }
 
     @ViewBuilder
@@ -130,7 +221,7 @@ struct ContentView: View {
                     }
                     .buttonStyle(.borderedProminent)
 
-                    Text("Or connect directly")
+                    Text("Connect by address")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -142,6 +233,7 @@ struct ContentView: View {
                                 set: { appModel.directServerHost = $0 }
                             )
                         )
+                            .accessibilityLabel("Mac IPv4 address or hostname")
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .onSubmit {
@@ -156,10 +248,11 @@ struct ContentView: View {
                 }
             }
 
-        case .discovering:
+        case .discovering, .connecting:
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
+                    .accessibilityLabel("Connecting to OXRSys")
 
                 Button("Cancel", role: .cancel) {
                     Task {
@@ -168,25 +261,13 @@ struct ContentView: View {
                 }
             }
 
-        case .connecting:
-            HStack(spacing: 10) {
-                ProgressView()
-                    .controlSize(.small)
-
-                Button("Cancel", role: .cancel) {
-                    Task {
-                        await disconnectAndDismissImmersive()
-                    }
-                }
-            }
-
-        case .streaming:
+        case .ready, .streaming:
             HStack(spacing: 10) {
                 Button("Enter Immersive") {
                     appModel.enterImmersiveSpace()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(appModel.immersiveSpaceState != .closed)
+                .disabled(appModel.connectionState != .ready || appModel.immersiveSpaceState != .closed)
 
                 Button("Disconnect", role: .destructive) {
                     Task {
@@ -194,6 +275,14 @@ struct ContentView: View {
                     }
                 }
             }
+
+            Button("Reclaim VR Focus", systemImage: "gamecontroller") {
+                focusRequestedAt = .now
+                focusRequestFailed = false
+                focusRequestID += 1
+            }
+            .buttonStyle(.bordered)
+            controllerFocusStatus
         }
     }
 
@@ -230,27 +319,31 @@ struct ContentView: View {
     }
 
     private func applyPresentationState() async {
-        let shouldBeImmersed = appModel.connectionState == .streaming && appModel.wantsImmersiveSpace
+        let shouldBeImmersed = appModel.wantsImmersiveSpace &&
+            (appModel.connectionState == .ready || appModel.connectionState == .streaming)
 
         if shouldBeImmersed {
             guard appModel.immersiveSpaceState == .closed else { return }
-            appModel.immersiveSpaceState = .inTransition
+            let presentationID = appModel.beginImmersivePresentation()
             switch await openImmersiveSpace(id: appModel.immersiveSpaceID) {
             case .opened:
-                appModel.immersiveSpaceDidOpen()
-                appModel.requestKeyframe()
+                appModel.immersiveSpaceDidOpen(presentationID: presentationID)
                 hideControlWindowIfNeeded()
-            case .userCancelled, .error:
-                appModel.immersiveSpaceState = .closed
+            case .userCancelled:
+                appModel.immersiveSpaceDidClose(presentationID: presentationID)
+            case .error:
+                appModel.immersiveSpaceOpenFailed(presentationID: presentationID)
             @unknown default:
-                appModel.immersiveSpaceState = .closed
+                appModel.immersiveSpaceDidClose(presentationID: presentationID)
             }
         } else {
             guard appModel.immersiveSpaceState != .closed else { return }
+            let presentationID = appModel.immersivePresentationID
             appModel.immersiveSpaceState = .inTransition
-            await dismissImmersiveSpace()
-            appModel.immersiveSpaceDidClose()
+            // Open the window first: visionOS terminates an app that is left without any scene.
             restoreControlWindowIfNeeded()
+            await dismissImmersiveSpace()
+            appModel.immersiveSpaceDidClose(presentationID: presentationID)
         }
     }
 
@@ -283,8 +376,8 @@ struct ContentView: View {
             }
         }
     }
-    
-    /// Returns the numeric IPv4 and IPv6 addresses assigned to local interfaces.
+
+    /// Returns the numeric IPv4 addresses assigned to local interfaces.
     private struct InterfaceAddress: Identifiable {
         let id: String
         let interface: String
@@ -313,8 +406,7 @@ struct ContentView: View {
 
             let interfaceName = String(cString: interface.ifa_name)
 
-            // Loopback und WLAN ausschließen
-            if interfaceName == "lo0" || interfaceName == "en0" {
+            if (interface.ifa_flags & UInt32(IFF_LOOPBACK)) != 0 {
                 continue
             }
             var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
@@ -346,7 +438,7 @@ struct ContentView: View {
             return $0.interface < $1.interface
         }
     }
-    
+
     private func refreshNetworkAddresses() {
         networkAddresses = getAllInterfaceAddresses()
     }

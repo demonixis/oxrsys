@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "Config.h"
 #include "RuntimeStatus.h"
 
 #include <chrono>
@@ -196,5 +197,91 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     CHECK(Contains(ReadFile(statusPath), "\"state\": \"idle\""));
 
     std::error_code ec;
+    std::filesystem::remove_all(home, ec);
+}
+
+TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
+{
+    // The configuration resolves the status path once per process, from HOME at its first use:
+    // a temporary home set here, or the one an earlier test case set. Never the user's home.
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path home =
+        std::filesystem::temp_directory_path() /
+        ("openxr-runtime-status-diagnostics-test-" + std::to_string(suffix));
+    std::filesystem::create_directories(home);
+    setenv("HOME", home.string().c_str(), 1);
+    const std::filesystem::path statusPath = Config::Get().runtimeStatusPath;
+    REQUIRE(statusPath.string().rfind(std::filesystem::temp_directory_path().string(), 0) == 0);
+
+    RuntimeStatus::SetApplicationName("Diagnostics Test");
+    RuntimeStatus::SetLastRefusedClient("");
+    RuntimeStatus::SetLastDisconnectReason("");
+    RuntimeStatus::SetLastError("");
+    std::string status = ReadFile(statusPath);
+    CHECK(Contains(status, "\"waiting_for_client\": false"));
+    CHECK(Contains(status, "\"last_refused_client\": \"\""));
+    CHECK(Contains(status, "\"last_disconnect_reason\": \"\""));
+    CHECK(Contains(status, "\"last_error\": \"\""));
+    CHECK(Contains(status, "\"local_network_error\": \"\""));
+    CHECK(Contains(status, "\"peer_to_peer_link\": \"off\""));
+
+    // The server starts and waits for a headset.
+    RuntimeStatus::SetIdle();
+    RuntimeStatus::SetWaitingForClient(true);
+    CHECK(Contains(ReadFile(statusPath), "\"waiting_for_client\": true"));
+
+    // Streaming means no longer waiting; the diagnostics survive the state change.
+    RuntimeStatus::SetLastError("No graphics device is available to encode video");
+    RuntimeStatus::SetStreaming("wifi", "Quest 3");
+    RuntimeStatus::SetLastRefusedClient("192.0.2.20 (Pico 4)");
+    status = ReadFile(statusPath);
+    CHECK(Contains(status, "\"state\": \"streaming\""));
+    CHECK(Contains(status, "\"waiting_for_client\": false"));
+    CHECK(Contains(status, "\"last_refused_client\": \"192.0.2.20 (Pico 4)\""));
+    CHECK(Contains(status, "\"last_error\": \"No graphics device is available to encode video\""));
+
+    // The headset times out: back to waiting, with the reason.
+    RuntimeStatus::SetIdle();
+    RuntimeStatus::SetLastDisconnectReason("Headset stopped responding (3 s without tracking)");
+    RuntimeStatus::SetLastRefusedClient("");
+    RuntimeStatus::SetWaitingForClient(true);
+    status = ReadFile(statusPath);
+    CHECK(Contains(status, "\"state\": \"idle\""));
+    CHECK(Contains(status, "\"waiting_for_client\": true"));
+    CHECK(Contains(status, "\"last_refused_client\": \"\""));
+    CHECK(Contains(status,
+                   "\"last_disconnect_reason\": \"Headset stopped responding (3 s without tracking)\""));
+
+    RuntimeStatus::SetLocalNetworkError("Discovery broadcasts to the local network fail");
+    CHECK(Contains(ReadFile(statusPath),
+                   "\"local_network_error\": \"Discovery broadcasts to the local network fail\""));
+    RuntimeStatus::SetLocalNetworkError("");
+    CHECK(Contains(ReadFile(statusPath), "\"local_network_error\": \"\""));
+
+    // Values are JSON-escaped.
+    RuntimeStatus::SetLastError("codec \"h265\" failed");
+    CHECK(Contains(ReadFile(statusPath), "\"last_error\": \"codec \\\"h265\\\" failed\""));
+
+    // An unchanged value does not rewrite the file.
+    REQUIRE(std::filesystem::remove(statusPath));
+    RuntimeStatus::SetWaitingForClient(true);
+    RuntimeStatus::SetLastError("codec \"h265\" failed");
+    CHECK_FALSE(std::filesystem::exists(statusPath));
+    RuntimeStatus::SetWaitingForClient(false);
+    CHECK(Contains(ReadFile(statusPath), "\"waiting_for_client\": false"));
+
+    // The peer-to-peer link survives state changes until the bridge reports another state.
+    RuntimeStatus::SetPeerToPeerLink("advertising");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"advertising\""));
+    RuntimeStatus::SetPeerToPeerLink("connected:awdl0");
+    RuntimeStatus::SetStreaming("wifi", "Apple Vision Pro");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"connected:awdl0\""));
+    RuntimeStatus::SetIdle();
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"connected:awdl0\""));
+    RuntimeStatus::SetPeerToPeerLink("off");
+    CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"off\""));
+
+    std::error_code ec;
+    std::filesystem::remove(statusPath, ec);
     std::filesystem::remove_all(home, ec);
 }

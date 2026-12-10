@@ -27,22 +27,25 @@ enum SpatialControllerSupport {
         var thumbstick: SIMD2<Float> = .zero
     }
 
-    /// PSVR2 Sense element names, read from `GCPhysicalInputProfile`. Both Sense controllers publish
-    /// the SAME unprefixed names — the hand is the device, not the element — so the mapping is keyed
-    /// on the hand rather than on "Left …"/"Right …" strings. A name the hardware does not publish
-    /// is indistinguishable from an unpressed button (`nil` → `?? false` → released), so these are
-    /// the names an actual Sense pair was observed to report.
+    /// PSVR2 Sense element names. Both Sense controllers publish the SAME unprefixed names — the hand
+    /// is the device, not the element — so the mapping is keyed on the hand rather than on
+    /// "Left …"/"Right …" strings. A name the hardware does not publish is indistinguishable from an
+    /// unpressed button (`nil` → released).
     private enum Sense {
         static let buttonA = "Button A"
         static let buttonB = "Button B"
         static let trigger = "Trigger"
         static let grip = "Grip"
-        static let thumbstick = "Thumbstick"            // a direction pad, not two axes
+        static let thumbstick = "Thumbstick"
+        static let thumbstickButton = "Thumbstick Button"
         static let menuNames = ["Button Menu", "Button Share", "Button Options"]
     }
 
-    /// Read the controller's current inputs and map them to `target` for the given hand.
+    /// The controller's current input mapped to `target` for the given hand.
     ///
+    /// Read both the live input snapshot (`input.capture()`) and the physical input profile, as
+    /// OpenVRLink does; on the Sense they do not always agree, so each control is taken from
+    /// whichever reports it.
     /// Per-hand because Touch splits its face buttons across the pair: the Sense names both face
     /// buttons A/B on either controller, while Touch calls the left pair X/Y and the right pair A/B.
     /// The packet ORs the two hands together, and the Touch interaction profile only binds `menu` on
@@ -50,49 +53,37 @@ enum SpatialControllerSupport {
     static func input(from controller: GCController,
                       isLeftHand: Bool,
                       target: Target = .metaTouch) -> Input {
+        claimFromSystemGestures(controller)
+        logElementNamesOnce(controller)
+        let live = controller.input.capture()
         let profile = controller.physicalInputProfile
-        logElementNamesOnce(controller, profile)
 
-        func pressed(_ name: String) -> Bool { profile.buttons[name]?.isPressed ?? false }
-        func value(_ name: String) -> Float { profile.buttons[name]?.value ?? 0 }
-        // A name the device does not publish reads as "released", so a wrong name is silently
-        // indistinguishable from an unpressed button. Fall back to the strongly-typed
-        // extendedGamepad view (the same API the gamepad compatibility path uses) whenever the
-        // expected named element is absent, so face buttons still work if the names differ.
-        let pad = controller.extendedGamepad
-        func namedOrPad(_ name: String, _ fallback: GCControllerButtonInput?) -> Bool {
-            if let button = profile.buttons[name] { return button.isPressed }
-            return fallback?.isPressed ?? false
+        func pressed(_ name: String) -> Bool {
+            (live.buttons[name]?.pressedInput.isPressed ?? false) || (profile.buttons[name]?.isPressed ?? false)
         }
-        func namedOrPadValue(_ name: String, _ fallback: GCControllerButtonInput?) -> Float {
-            if let button = profile.buttons[name] { return button.value }
-            return fallback?.value ?? 0
-        }
+        /// The one of two readings that is further from rest.
+        func stronger(_ a: Float, _ b: Float) -> Float { abs(a) >= abs(b) ? a : b }
+
+        let liveTrigger = live.buttons[Sense.trigger]?.pressedInput.value ?? 0
+        let profileTrigger = profile.buttons[Sense.trigger]?.value ?? 0
+        let liveStick = SIMD2(live.dpads[Sense.thumbstick]?.xAxis.value ?? 0,
+                              live.dpads[Sense.thumbstick]?.yAxis.value ?? 0)
+        // The profile has the stick as a pad on some systems and as four direction buttons on others.
+        func profileButton(_ name: String) -> Float { profile.buttons[name]?.value ?? 0 }
+        let pad = profile.dpads[Sense.thumbstick]
+        let profileStick = SIMD2(
+            pad?.xAxis.value ?? (profileButton("Thumbstick Right") - profileButton("Thumbstick Left")),
+            pad?.yAxis.value ?? (profileButton("Thumbstick Up") - profileButton("Thumbstick Down")))
 
         var input = Input()
-        // The Sense pair exposes one trigger/grip per device, so prefer the hand's own side and
-        // accept either side from the generic view (a single-hand device may publish either).
-        input.trigger = namedOrPadValue(Sense.trigger,
-                                        isLeftHand ? pad?.leftTrigger : pad?.rightTrigger)
-        if input.trigger == 0, let pad {
-            input.trigger = max(pad.leftTrigger.value, pad.rightTrigger.value)
-        }
-        let gripValue = namedOrPadValue(Sense.grip,
-                                        isLeftHand ? pad?.leftShoulder : pad?.rightShoulder)
-        input.grip = max(gripValue, pressed(Sense.grip) ? 1 : 0)
-        input.thumbstick = thumbstick(profile, isLeftHand: isLeftHand, pad: pad)
-
-        let menu = Sense.menuNames.contains(where: pressed)
-            || pad?.buttonMenu.isPressed == true
-            || pad?.buttonOptions?.isPressed == true
+        input.trigger = stronger(liveTrigger, profileTrigger)
+        input.grip = pressed(Sense.grip) ? 1 : 0
+        input.thumbstick = SIMD2(stronger(liveStick.x, profileStick.x), stronger(liveStick.y, profileStick.y))
 
         switch target {
         case .metaTouch:
-            // Touch splits the face buttons across the pair: left is X/Y, right is A/B. Each Sense
-            // publishes its own two face buttons, so read the device's pair and place them on the
-            // side this hand represents.
-            let lower = namedOrPad(Sense.buttonA, pad?.buttonA) || namedOrPad(Sense.buttonA, pad?.buttonX)
-            let upper = namedOrPad(Sense.buttonB, pad?.buttonB) || namedOrPad(Sense.buttonB, pad?.buttonY)
+            let lower = pressed(Sense.buttonA)
+            let upper = pressed(Sense.buttonB)
             if isLeftHand {
                 if lower { input.buttons |= ButtonFlags.x }
                 if upper { input.buttons |= ButtonFlags.y }
@@ -100,7 +91,10 @@ enum SpatialControllerSupport {
                 if lower { input.buttons |= ButtonFlags.a }
                 if upper { input.buttons |= ButtonFlags.b }
             }
-            if menu { input.buttons |= ButtonFlags.menu }
+            if pressed(Sense.thumbstickButton) {
+                input.buttons |= isLeftHand ? ButtonFlags.leftThumbstick : ButtonFlags.rightThumbstick
+            }
+            if Sense.menuNames.contains(where: pressed) { input.buttons |= ButtonFlags.menu }
         }
         return input
     }
@@ -116,40 +110,30 @@ enum SpatialControllerSupport {
         loggedElementNames.removeAll()
     }
 
-    private static func logElementNamesOnce(_ controller: GCController,
-                                            _ profile: GCPhysicalInputProfile) {
+    private static func logElementNamesOnce(_ controller: GCController) {
         let key = controller.vendorName ?? "unknown"
         guard !loggedElementNames.contains(key) else { return }
         loggedElementNames.insert(key)
-        print("[SpatialDiag] '\(key)' extendedGamepad=\(controller.extendedGamepad != nil)")
+        let profile = controller.physicalInputProfile
+        print("[SpatialDiag] '\(key)'")
         print("[SpatialDiag]   buttons: \(profile.buttons.keys.sorted())")
         print("[SpatialDiag]   axes:    \(profile.axes.keys.sorted())")
         print("[SpatialDiag]   dpads:   \(profile.dpads.keys.sorted())")
+        let bound = profile.allElements.filter(\.isBoundToSystemGesture).flatMap(\.aliases).sorted()
+        let refused = profile.allElements.filter { $0.preferredSystemGestureState != .disabled }
+            .flatMap(\.aliases).sorted()
+        print("[SpatialDiag]   system gestures: bound=\(bound) refused=\(refused)")
     }
 
-    /// The thumbstick, which `GCInput` models as a direction-pad element (not two axes) on the
-    /// Sense. Falls back to a prefixed dpad and finally to axis elements for controllers that
-    /// publish those instead.
-    private static func thumbstick(_ profile: GCPhysicalInputProfile,
-                                   isLeftHand: Bool,
-                                   pad: GCExtendedGamepad?) -> SIMD2<Float> {
-        for name in [Sense.thumbstick, isLeftHand ? "Left Thumbstick" : "Right Thumbstick"] {
-            if let dpad = profile.dpads[name] {
-                return SIMD2(dpad.xAxis.value, dpad.yAxis.value)
-            }
+    /// Asks visionOS not to treat any of the controller's elements as a system gesture. By default
+    /// it turns presses into pinches aimed at whatever window the user looks at, so a press while
+    /// looking at another app (Mac Virtual Display) or at the stream never reached GameController.
+    /// Applied on every read because a reconnected controller comes back with the defaults.
+    private static func claimFromSystemGestures(_ controller: GCController) {
+        for element in controller.physicalInputProfile.allElements
+        where element.preferredSystemGestureState != .disabled {
+            element.preferredSystemGestureState = .disabled
         }
-        let x = profile.axes["Thumbstick X Axis"]?.value ?? 0
-        let y = profile.axes["Thumbstick Y Axis"]?.value ?? 0
-        if x != 0 || y != 0 { return SIMD2(x, y) }
-        // Same reasoning as the buttons: fall back to the generic view when the named element is
-        // absent, taking whichever stick this single-hand device actually drives.
-        guard let pad else { return .zero }
-        let side = isLeftHand ? pad.leftThumbstick : pad.rightThumbstick
-        if side.xAxis.value != 0 || side.yAxis.value != 0 {
-            return SIMD2(side.xAxis.value, side.yAxis.value)
-        }
-        let other = isLeftHand ? pad.rightThumbstick : pad.leftThumbstick
-        return SIMD2(other.xAxis.value, other.yAxis.value)
     }
 
     /// Orientation correction applied to the tracked accessory pose to match the target profile's
