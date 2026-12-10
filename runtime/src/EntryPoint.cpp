@@ -38,6 +38,11 @@
 
 #include "OpenXRPlatform.h"
 
+#ifdef XR_USE_GRAPHICS_API_METAL
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+
 // We need to keep ownership of created objects
 static std::unique_ptr<Instance> gInstance;
 static std::unique_ptr<Session> gSession;
@@ -71,6 +76,35 @@ struct DebugUtilsMessengerState
 
 // Metal device — retained from xrGetMetalGraphicsRequirementsKHR
 static void* gMetalDevice = nullptr;
+
+#ifdef XR_USE_GRAPHICS_API_METAL
+static void* CreateSystemDefaultMetalDevice()
+{
+    typedef void* (*MTLCreateSystemDefaultDeviceFn)(void);
+    void* metalFramework = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    if (metalFramework)
+    {
+        auto createDevice =
+            (MTLCreateSystemDefaultDeviceFn)dlsym(metalFramework, "MTLCreateSystemDefaultDevice");
+        if (createDevice)
+        {
+            return createDevice();
+        }
+    }
+    return nullptr;
+}
+
+static void* MetalDeviceFromCommandQueue(void* commandQueue)
+{
+    if (commandQueue == nullptr)
+    {
+        return nullptr;
+    }
+    using DeviceGetterFn = void* (*)(id, SEL);
+    auto getDevice = reinterpret_cast<DeviceGetterFn>(objc_msgSend);
+    return getDevice(reinterpret_cast<id>(commandQueue), sel_registerName("device"));
+}
+#endif
 
 // Suggested bindings storage: interactionProfile path -> list of (action handle, binding path string)
 struct SuggestedBinding
@@ -250,6 +284,7 @@ static std::vector<ExtensionInfo> GetSupportedExtensionInfos()
         {XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME, XR_KHR_convert_timespec_time_SPEC_VERSION},
 #endif
         {XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME, XR_KHR_composition_layer_cylinder_SPEC_VERSION},
+        {XR_EXT_LOCAL_FLOOR_EXTENSION_NAME, XR_EXT_local_floor_SPEC_VERSION},
         {XR_EXT_HAND_TRACKING_EXTENSION_NAME, XR_EXT_hand_tracking_SPEC_VERSION},
         {XR_EXT_CONFORMANCE_AUTOMATION_EXTENSION_NAME, XR_EXT_conformance_automation_SPEC_VERSION},
         {XR_EXT_HAND_INTERACTION_EXTENSION_NAME, XR_EXT_hand_interaction_SPEC_VERSION},
@@ -933,27 +968,15 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateSession(
         return XR_ERROR_LIMIT_REACHED;
     }
 
-#ifdef XR_USE_GRAPHICS_API_METAL
-    // Ensure we have a Metal device for the debug Renderer
-    if (!gMetalDevice)
-    {
-        typedef void* (*MTLCreateSystemDefaultDeviceFn)(void);
-        void* metalFramework = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
-        if (metalFramework)
-        {
-            auto createDevice = (MTLCreateSystemDefaultDeviceFn)dlsym(metalFramework,
-                                                                        "MTLCreateSystemDefaultDevice");
-            if (createDevice)
-            {
-                gMetalDevice = createDevice();
-            }
-        }
-    }
-#endif
-
 #ifdef XR_USE_GRAPHICS_API_VULKAN
     if (vulkanBinding)
     {
+#ifdef XR_USE_GRAPHICS_API_METAL
+        if (!gMetalDevice)
+        {
+            gMetalDevice = CreateSystemDefaultMetalDevice();
+        }
+#endif
         if (!EnsureVulkanInstanceDispatch(vulkanBinding->instance, "xrCreateSession Vulkan binding"))
         {
             return XR_ERROR_RUNTIME_FAILURE;
@@ -988,8 +1011,17 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateSession(
 #ifdef XR_USE_GRAPHICS_API_METAL
     if (metalBinding)
     {
+        void* metalDevice = MetalDeviceFromCommandQueue(metalBinding->commandQueue);
+        if (metalDevice == nullptr)
+        {
+            if (!gMetalDevice)
+            {
+                gMetalDevice = CreateSystemDefaultMetalDevice();
+            }
+            metalDevice = gMetalDevice;
+        }
         gGraphicsApi = GraphicsApi::Metal;
-        gSession = std::make_unique<Session>(inst, gMetalDevice, metalBinding->commandQueue);
+        gSession = std::make_unique<Session>(inst, metalDevice, metalBinding->commandQueue);
         *session = reinterpret_cast<XrSession>(gSession->GetHandle());
         spdlog::info("OXRSys: Session created with Metal binding");
         return XR_SUCCESS;
@@ -3171,13 +3203,26 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateHandTrackerEXT(
     XrSession session, const XrHandTrackerCreateInfoEXT* createInfo, XrHandTrackerEXT* handTracker)
 {
     auto* sess = GetSession(session);
-    if (!sess || createInfo == nullptr || handTracker == nullptr)
+    if (!sess)
     {
-        return XR_ERROR_VALIDATION_FAILURE;
+        return XR_ERROR_HANDLE_INVALID;
     }
     if (!sess->GetInstance()->IsExtensionEnabled(XR_EXT_HAND_TRACKING_EXTENSION_NAME))
     {
         return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    if (createInfo == nullptr || handTracker == nullptr ||
+        createInfo->type != XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    if (createInfo->hand != XR_HAND_LEFT_EXT && createInfo->hand != XR_HAND_RIGHT_EXT)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+    if (createInfo->handJointSet != XR_HAND_JOINT_SET_DEFAULT_EXT)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
     }
 
     auto ht = std::make_unique<HandTracker>(sess, createInfo->hand);
@@ -3208,14 +3253,19 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrLocateHandJointsEXT(
     XrHandJointLocationsEXT* locations)
 {
     auto* ht = Runtime::Get().FromHandle<HandTracker>(reinterpret_cast<uint64_t>(handTracker));
-    if (!ht || locateInfo == nullptr || locations == nullptr)
+    if (!ht)
     {
-        return XR_ERROR_VALIDATION_FAILURE;
+        return XR_ERROR_HANDLE_INVALID;
     }
-
     if (!ht->GetSession()->GetInstance()->IsExtensionEnabled(XR_EXT_HAND_TRACKING_EXTENSION_NAME))
     {
         return XR_ERROR_FUNCTION_UNSUPPORTED;
+    }
+    if (locateInfo == nullptr || locations == nullptr ||
+        locateInfo->type != XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT ||
+        locations->type != XR_TYPE_HAND_JOINT_LOCATIONS_EXT)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
     }
     if (locateInfo->time <= 0)
     {
@@ -4052,7 +4102,8 @@ extern "C"
             loaderInfo->minInterfaceVersion > XR_CURRENT_LOADER_RUNTIME_VERSION ||
             loaderInfo->maxInterfaceVersion < XR_CURRENT_LOADER_RUNTIME_VERSION ||
             loaderInfo->minApiVersion < XR_MAKE_VERSION(0, 1, 0) ||
-            loaderInfo->minApiVersion >= XR_MAKE_VERSION(1, 1, 0))
+            loaderInfo->minApiVersion > XR_CURRENT_API_VERSION ||
+            (loaderInfo->maxApiVersion > 0 && loaderInfo->maxApiVersion < XR_MAKE_VERSION(1, 0, 0)))
         {
             return XR_ERROR_INITIALIZATION_FAILED;
         }

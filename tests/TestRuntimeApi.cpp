@@ -5,7 +5,9 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <openxr/openxr.h>
+#include <openxr/openxr_loader_negotiation.h>
 #include "OpenXRPlatform.h"
+#include <HandOrientationPacking.h>
 #include <Protocol.h>
 
 #include <algorithm>
@@ -13,8 +15,10 @@
 #include <set>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -621,6 +625,7 @@ TEST_CASE("Loader-backed runtime exposes CTS-focused extensions", "[runtime][loa
 
     CHECK(hasExtension(XR_KHR_METAL_ENABLE_EXTENSION_NAME));
     CHECK(hasExtension(UNITY_METAL_ENABLE_EXTENSION_ALIAS));
+    CHECK(hasExtension(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME));
     CHECK(hasExtension(XR_EXT_HAND_TRACKING_EXTENSION_NAME));
     CHECK(hasExtension(XR_EXT_CONFORMANCE_AUTOMATION_EXTENSION_NAME));
     CHECK(hasExtension(XR_EXT_HAND_INTERACTION_EXTENSION_NAME));
@@ -4266,7 +4271,7 @@ TEST_CASE("Swapchain creation validates supported flags and compatible usage",
     createInfo.mipCount = 1;
 
     XrSwapchain swapchain = reinterpret_cast<XrSwapchain>(static_cast<uintptr_t>(0x1));
-    createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT;
+    createInfo.usageFlags |= XR_SWAPCHAIN_USAGE_INPUT_ATTACHMENT_BIT_KHR;
     CHECK(xrCreateSwapchain(context.session, &createInfo, &swapchain) ==
           XR_ERROR_FEATURE_UNSUPPORTED);
     CHECK(swapchain == XR_NULL_HANDLE);
@@ -4888,4 +4893,309 @@ TEST_CASE("Haptic feedback reaches only the hands its action is bound to", "[run
     XR_CHECK(xrApplyHapticFeedback(context.session, &hapticActionInfo,
                                    reinterpret_cast<XrHapticBaseHeader*>(&vibration)));
     CHECK(readHands().empty());
+}
+
+TEST_CASE("XR_EXT_local_floor extension can be enabled on OpenXR 1.0 instances", "[runtime][loader][spaces]")
+{
+    const char* enabledExtensions[] = {
+        XR_KHR_METAL_ENABLE_EXTENSION_NAME,
+        XR_EXT_LOCAL_FLOOR_EXTENSION_NAME,
+    };
+
+    XrInstanceCreateInfo createInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
+    std::strncpy(createInfo.applicationInfo.applicationName, "oxrsys_ext_local_floor_test",
+                 XR_MAX_APPLICATION_NAME_SIZE);
+    createInfo.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 57);
+    createInfo.enabledExtensionCount = 2;
+    createInfo.enabledExtensionNames = enabledExtensions;
+
+    XrInstance instance = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateInstance(&createInfo, &instance));
+    XR_CHECK(xrDestroyInstance(instance));
+}
+
+TEST_CASE("xrNegotiateLoaderRuntimeInterface accepts OpenXR 1.1 minimum API version", "[runtime][loader]")
+{
+    const char* manifestPath = std::getenv("XR_RUNTIME_JSON");
+    REQUIRE(manifestPath != nullptr);
+    const std::filesystem::path dylibPath =
+        std::filesystem::path(manifestPath).parent_path() / "liboxrsys-runtime.dylib";
+
+    void* handle = dlopen(dylibPath.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    bool shouldClose = false;
+    if (handle == nullptr)
+    {
+        handle = dlopen(dylibPath.c_str(), RTLD_NOW);
+        shouldClose = (handle != nullptr);
+    }
+    REQUIRE(handle != nullptr);
+
+    auto negotiate = reinterpret_cast<PFN_xrNegotiateLoaderRuntimeInterface>(
+        dlsym(handle, "xrNegotiateLoaderRuntimeInterface"));
+    REQUIRE(negotiate != nullptr);
+
+    XrNegotiateLoaderInfo loaderInfo = {};
+    loaderInfo.structType = XR_LOADER_INTERFACE_STRUCT_LOADER_INFO;
+    loaderInfo.structVersion = XR_LOADER_INFO_STRUCT_VERSION;
+    loaderInfo.structSize = sizeof(XrNegotiateLoaderInfo);
+    loaderInfo.minInterfaceVersion = XR_CURRENT_LOADER_RUNTIME_VERSION;
+    loaderInfo.maxInterfaceVersion = XR_CURRENT_LOADER_RUNTIME_VERSION;
+    loaderInfo.minApiVersion = XR_MAKE_VERSION(1, 1, 0);
+    loaderInfo.maxApiVersion = XR_MAKE_VERSION(1, 1, 1023);
+
+    XrNegotiateRuntimeRequest runtimeRequest = {};
+    runtimeRequest.structType = XR_LOADER_INTERFACE_STRUCT_RUNTIME_REQUEST;
+    runtimeRequest.structVersion = XR_RUNTIME_INFO_STRUCT_VERSION;
+    runtimeRequest.structSize = sizeof(XrNegotiateRuntimeRequest);
+
+    CHECK(negotiate(&loaderInfo, &runtimeRequest) == XR_SUCCESS);
+    CHECK(runtimeRequest.runtimeApiVersion == XR_CURRENT_API_VERSION);
+    CHECK(runtimeRequest.getInstanceProcAddr != nullptr);
+
+    loaderInfo.minApiVersion = XR_MAKE_VERSION(1, 2, 0);
+    loaderInfo.maxApiVersion = XR_MAKE_VERSION(1, 2, 1023);
+    CHECK(negotiate(&loaderInfo, &runtimeRequest) == XR_ERROR_INITIALIZATION_FAILED);
+
+    if (shouldClose)
+    {
+        dlclose(handle);
+    }
+}
+
+TEST_CASE("Hand tracking validates createInfo fields and rejects invalid tracker handles", "[runtime][hand][validation]")
+{
+    RuntimeSessionContext context({
+        XR_KHR_METAL_ENABLE_EXTENSION_NAME,
+        XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+    });
+
+    auto createHandTracker = reinterpret_cast<PFN_xrCreateHandTrackerEXT>(
+        GetProc(context.instance, "xrCreateHandTrackerEXT"));
+    auto destroyHandTracker = reinterpret_cast<PFN_xrDestroyHandTrackerEXT>(
+        GetProc(context.instance, "xrDestroyHandTrackerEXT"));
+    auto locateHandJoints = reinterpret_cast<PFN_xrLocateHandJointsEXT>(
+        GetProc(context.instance, "xrLocateHandJointsEXT"));
+
+    XrHandTrackerEXT tracker = XR_NULL_HANDLE;
+    XrHandTrackerCreateInfoEXT createInfo = {XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+    createInfo.hand = XR_HAND_LEFT_EXT;
+    createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+
+    // Invalid session handle
+    CHECK(createHandTracker(XR_NULL_HANDLE, &createInfo, &tracker) == XR_ERROR_HANDLE_INVALID);
+
+    // Invalid structure type
+    createInfo.type = XR_TYPE_UNKNOWN;
+    CHECK(createHandTracker(context.session, &createInfo, &tracker) == XR_ERROR_VALIDATION_FAILURE);
+    createInfo.type = XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT;
+
+    // Invalid hand enum
+    createInfo.hand = static_cast<XrHandEXT>(99);
+    CHECK(createHandTracker(context.session, &createInfo, &tracker) == XR_ERROR_VALIDATION_FAILURE);
+    createInfo.hand = XR_HAND_LEFT_EXT;
+
+    // Unsupported handJointSet
+    createInfo.handJointSet = XR_HAND_JOINT_SET_HAND_WITH_FOREARM_ULTRALEAP;
+    CHECK(createHandTracker(context.session, &createInfo, &tracker) == XR_ERROR_VALIDATION_FAILURE);
+    createInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+
+    // Invalid tracker handle in xrLocateHandJointsEXT must return XR_ERROR_HANDLE_INVALID
+    std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> jointLocations = {};
+    XrHandJointLocationsEXT locations = {XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+    locations.jointCount = static_cast<uint32_t>(jointLocations.size());
+    locations.jointLocations = jointLocations.data();
+
+    XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+    locateInfo.baseSpace = context.localSpace;
+    locateInfo.time = 1;
+
+    CHECK(locateHandJoints(XR_NULL_HANDLE, &locateInfo, &locations) == XR_ERROR_HANDLE_INVALID);
+
+    XR_CHECK(createHandTracker(context.session, &createInfo, &tracker));
+    XR_CHECK(destroyHandTracker(tracker));
+    CHECK(locateHandJoints(tracker, &locateInfo, &locations) == XR_ERROR_HANDLE_INVALID);
+}
+
+TEST_CASE("Hand tracking preserves per-joint orientations and validity masks across reference spaces",
+          "[runtime][hand][loopback]")
+{
+    RuntimeSessionContext context({
+        XR_KHR_METAL_ENABLE_EXTENSION_NAME,
+        XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+    });
+
+    auto createHandTracker = reinterpret_cast<PFN_xrCreateHandTrackerEXT>(
+        GetProc(context.instance, "xrCreateHandTrackerEXT"));
+    auto destroyHandTracker = reinterpret_cast<PFN_xrDestroyHandTrackerEXT>(
+        GetProc(context.instance, "xrDestroyHandTrackerEXT"));
+    auto locateHandJoints = reinterpret_cast<PFN_xrLocateHandJointsEXT>(
+        GetProc(context.instance, "xrLocateHandJointsEXT"));
+
+    XrReferenceSpaceCreateInfo spaceInfo = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    XrSpace stageSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &stageSpace));
+
+    spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    XrSpace viewSpace = XR_NULL_HANDLE;
+    XR_CHECK(xrCreateReferenceSpace(context.session, &spaceInfo, &viewSpace));
+
+    XrHandTrackerCreateInfoEXT leftInfo = {XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+    leftInfo.hand = XR_HAND_LEFT_EXT;
+    leftInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+    XrHandTrackerEXT leftTracker = XR_NULL_HANDLE;
+    XR_CHECK(createHandTracker(context.session, &leftInfo, &leftTracker));
+
+    XrHandTrackerCreateInfoEXT rightInfo = {XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+    rightInfo.hand = XR_HAND_RIGHT_EXT;
+    rightInfo.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+    XrHandTrackerEXT rightTracker = XR_NULL_HANDLE;
+    XR_CHECK(createHandTracker(context.session, &rightInfo, &rightTracker));
+
+    struct Quat
+    {
+        float x, y, z, w;
+    };
+    auto makeAxisAngle = [](float ax, float ay, float az, float rad) -> Quat {
+        const float inv = 1.0f / std::sqrt(ax * ax + ay * ay + az * az);
+        const float s = std::sin(rad * 0.5f);
+        return {ax * inv * s, ay * inv * s, az * inv * s, std::cos(rad * 0.5f)};
+    };
+    auto mulQuat = [](Quat a, Quat b) -> Quat {
+        return {
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+            a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        };
+    };
+    auto conjQuat = [](Quat q) -> Quat { return {-q.x, -q.y, -q.z, q.w}; };
+    auto angleDeg = [](Quat a, XrQuaternionf b) -> float {
+        const float na = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w);
+        const float nb = std::sqrt(b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w);
+        const float dot = std::min(1.0f, std::fabs((a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w) / (na * nb)));
+        return 2.0f * std::acos(dot) * (180.0f / 3.14159265358979323846f);
+    };
+
+    const Quat headYaw90 = makeAxisAngle(0.0f, 1.0f, 0.0f, 1.5707963f);
+    const Quat headYaw90Inv = conjQuat(headYaw90);
+
+    LoopbackTrackingPeer peer(false);
+    oxr::protocol::TrackingPacket packet = {};
+    packet.headPosition[0] = 1.0f;
+    packet.headPosition[1] = 1.6f;
+    packet.headPosition[2] = -2.0f;
+    packet.headOrientation[0] = headYaw90.x;
+    packet.headOrientation[1] = headYaw90.y;
+    packet.headOrientation[2] = headYaw90.z;
+    packet.headOrientation[3] = headYaw90.w;
+    packet.trackingFlags = oxr::protocol::TRACKING_FLAG_LEFT_HAND_ACTIVE |
+                           oxr::protocol::TRACKING_FLAG_RIGHT_HAND_ACTIVE |
+                           oxr::protocol::TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
+
+    constexpr uint32_t kAllMask = (1u << oxr::protocol::HAND_JOINT_COUNT) - 1u;
+    constexpr uint32_t kPartialMask = kAllMask & ~(0x1Fu << XR_HAND_JOINT_LITTLE_METACARPAL_EXT);
+    packet.leftHandJointValidMask = kAllMask;
+    packet.rightHandJointValidMask = kPartialMask;
+
+    std::array<Quat, oxr::protocol::HAND_JOINT_COUNT> leftWorld{};
+    std::array<Quat, oxr::protocol::HAND_JOINT_COUNT> rightWorld{};
+    for (uint32_t i = 0; i < oxr::protocol::HAND_JOINT_COUNT; ++i)
+    {
+        leftWorld[i] = mulQuat(
+            makeAxisAngle(0.0f, 1.0f, 0.0f, 0.1f * static_cast<float>(i % 4)),
+            makeAxisAngle(1.0f, 0.0f, 0.0f, -0.35f * static_cast<float>(i % 5)));
+        rightWorld[i] = mulQuat(
+            makeAxisAngle(0.0f, 0.0f, 1.0f, 0.25f * static_cast<float>(i % 3)),
+            makeAxisAngle(1.0f, 0.0f, 0.0f, -0.40f * static_cast<float>(i % 5)));
+
+        packet.leftHandJoints[i][0] = 0.8f + 0.01f * static_cast<float>(i);
+        packet.leftHandJoints[i][1] = 1.3f;
+        packet.leftHandJoints[i][2] = -2.3f;
+        packet.leftHandJoints[i][3] = 0.012f;
+        packet.leftHandJointOrientations[i] = oxr::protocol::PackSmallestThreeQuaternion(
+            leftWorld[i].x, leftWorld[i].y, leftWorld[i].z, leftWorld[i].w);
+
+        packet.rightHandJoints[i][0] = 1.2f + 0.01f * static_cast<float>(i);
+        packet.rightHandJoints[i][1] = 1.3f;
+        packet.rightHandJoints[i][2] = -2.3f;
+        packet.rightHandJoints[i][3] = 0.012f;
+        packet.rightHandJointOrientations[i] = oxr::protocol::PackSmallestThreeQuaternion(
+            rightWorld[i].x, rightWorld[i].y, rightWorld[i].z, rightWorld[i].w);
+    }
+
+    std::array<XrHandJointLocationEXT, XR_HAND_JOINT_COUNT_EXT> joints = {};
+    XrHandJointLocationsEXT locations = {XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+    locations.jointCount = static_cast<uint32_t>(joints.size());
+    locations.jointLocations = joints.data();
+
+    XrTime sampleTime = 1;
+    bool received = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        peer.SendTracking(packet, sizeof(packet));
+        sampleTime = PumpTrackingFrame(context.session);
+        XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        locateInfo.baseSpace = stageSpace;
+        locateInfo.time = sampleTime;
+        XR_CHECK(locateHandJoints(leftTracker, &locateInfo, &locations));
+        if (locations.isActive == XR_TRUE)
+        {
+            received = true;
+            break;
+        }
+    }
+    REQUIRE(received);
+
+    // STAGE space: exact per-joint orientations matching world space (distinct from palm).
+    for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+    {
+        CHECK((joints[i].locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0);
+        CHECK(angleDeg(leftWorld[i], joints[i].pose.orientation) < 0.25f);
+    }
+    CHECK(angleDeg(leftWorld[XR_HAND_JOINT_PALM_EXT],
+                   joints[XR_HAND_JOINT_INDEX_DISTAL_EXT].pose.orientation) > 30.0f);
+
+    // LOCAL and VIEW spaces: transformed by inv(headYaw90).
+    for (XrSpace space : {context.localSpace, viewSpace})
+    {
+        XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+        locateInfo.baseSpace = space;
+        locateInfo.time = sampleTime;
+        XR_CHECK(locateHandJoints(leftTracker, &locateInfo, &locations));
+        REQUIRE(locations.isActive == XR_TRUE);
+        for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+        {
+            const Quat expected = mulQuat(headYaw90Inv, leftWorld[i]);
+            CHECK(angleDeg(expected, joints[i].pose.orientation) < 0.25f);
+        }
+    }
+
+    // Right hand partial mask: little finger joints (21..25) must have locationFlags == 0.
+    XrHandJointsLocateInfoEXT rightLocate = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+    rightLocate.baseSpace = stageSpace;
+    rightLocate.time = sampleTime;
+    XR_CHECK(locateHandJoints(rightTracker, &rightLocate, &locations));
+    REQUIRE(locations.isActive == XR_TRUE);
+    for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+    {
+        if (i >= XR_HAND_JOINT_LITTLE_METACARPAL_EXT)
+        {
+            CHECK(joints[i].locationFlags == 0);
+            CHECK(joints[i].radius == 0.0f);
+        }
+        else
+        {
+            CHECK((joints[i].locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0);
+            CHECK(angleDeg(rightWorld[i], joints[i].pose.orientation) < 0.25f);
+        }
+    }
+
+    XR_CHECK(destroyHandTracker(rightTracker));
+    XR_CHECK(destroyHandTracker(leftTracker));
+    XR_CHECK(xrDestroySpace(viewSpace));
+    XR_CHECK(xrDestroySpace(stageSpace));
 }

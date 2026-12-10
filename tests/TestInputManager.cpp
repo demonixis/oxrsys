@@ -5,10 +5,13 @@
 
 #include "InputManager.h"
 #include "TrackingReceiver.h"
+#include <HandOrientationPacking.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cmath>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <thread>
@@ -1150,4 +1153,353 @@ TEST_CASE("InputManager — tracked hand orientation follows OpenXR XR_EXT_hand_
         CHECK_THAT(palmar.y, WithinAbs(0.0f, 1e-4f));
         CHECK_THAT(palmar.z, WithinAbs(0.0f, 1e-4f));
     }
+}
+
+TEST_CASE("TrackingReceiver — short packets clear hand orientation flag and fields", "[input][hand]")
+{
+    using namespace oxr::protocol;
+    TrackingReceiver receiver;
+    TrackingPacket packet = {};
+    packet.timestampNs = 1'000'000'000;
+    packet.headOrientation[3] = 1.0f;
+    packet.trackingFlags = TRACKING_FLAG_LEFT_HAND_ACTIVE |
+                           TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
+    for (uint32_t i = 0; i < HAND_JOINT_COUNT; ++i)
+    {
+        packet.leftHandJointOrientations[i] = PackSmallestThreeQuaternion(0.1f, 0.2f, 0.3f, 0.9f);
+        packet.rightHandJointOrientations[i] = PackSmallestThreeQuaternion(-0.2f, 0.1f, 0.4f, 0.8f);
+    }
+    packet.leftHandJointValidMask = (1u << HAND_JOINT_COUNT) - 1u;
+    packet.rightHandJointValidMask = (1u << HAND_JOINT_COUNT) - 1u;
+
+    for (size_t truncatedSize : {TRACKING_PACKET_BASE_SIZE,
+                                 offsetof(TrackingPacket, leftHandJointOrientations),
+                                 offsetof(TrackingPacket, rightHandJointValidMask)})
+    {
+        packet.timestampNs += 10'000'000;
+        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), truncatedSize);
+        TrackingPacket received = {};
+        REQUIRE(receiver.GetLatestPose(received));
+        CHECK((received.trackingFlags & TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID) == 0);
+        CHECK(received.leftHandJointValidMask == 0);
+        CHECK(received.rightHandJointValidMask == 0);
+        CHECK(received.leftHandJointOrientations[0] == 0);
+        CHECK(received.rightHandJointOrientations[0] == 0);
+    }
+
+    packet.timestampNs += 10'000'000;
+    receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+    TrackingPacket full = {};
+    REQUIRE(receiver.GetLatestPose(full));
+    CHECK((full.trackingFlags & TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID) != 0);
+    CHECK(full.leftHandJointValidMask == ((1u << HAND_JOINT_COUNT) - 1u));
+    CHECK(full.leftHandJointOrientations[0] == packet.leftHandJointOrientations[0]);
+}
+
+TEST_CASE("InputManager — per-joint hand orientations pass through and respect validity mask", "[input][hand]")
+{
+    using namespace oxr::protocol;
+    InputManager im;
+    TrackingReceiver receiver;
+    im.SetTrackingReceiver(&receiver);
+
+    TrackingPacket packet = {};
+    packet.timestampNs = 1'000'000'000;
+    packet.headOrientation[3] = 1.0f;
+    packet.trackingFlags = TRACKING_FLAG_LEFT_HAND_ACTIVE |
+                           TRACKING_FLAG_RIGHT_HAND_ACTIVE |
+                           TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
+
+    std::array<glm::quat, HAND_JOINT_COUNT> expectedLeft{};
+    std::array<glm::quat, HAND_JOINT_COUNT> expectedRight{};
+    const uint32_t kAllMask = (1u << HAND_JOINT_COUNT) - 1u;
+    // Mask off the little finger (joints 21..25) on the right hand to verify partial occlusion.
+    const uint32_t kRightPartialMask = kAllMask & ~(0x1Fu << XR_HAND_JOINT_LITTLE_METACARPAL_EXT);
+    packet.leftHandJointValidMask = kAllMask;
+    packet.rightHandJointValidMask = kRightPartialMask;
+
+    for (uint32_t i = 0; i < HAND_JOINT_COUNT; ++i)
+    {
+        const float pitch = (i == XR_HAND_JOINT_PALM_EXT)
+                                ? 0.0f
+                                : (-0.25f * static_cast<float>((i % 5) + 1));
+        const float yaw = 0.08f * static_cast<float>(i / 5) - 0.16f;
+        const float roll = (i >= XR_HAND_JOINT_THUMB_METACARPAL_EXT && i <= XR_HAND_JOINT_THUMB_TIP_EXT)
+                               ? 0.9f
+                               : 0.05f * static_cast<float>(i % 3);
+        expectedLeft[i] = glm::normalize(
+            glm::angleAxis(yaw, glm::vec3(0, 1, 0)) *
+            glm::angleAxis(pitch, glm::vec3(1, 0, 0)) *
+            glm::angleAxis(roll, glm::vec3(0, 0, 1)));
+        expectedRight[i] = glm::normalize(
+            glm::angleAxis(-yaw, glm::vec3(0, 1, 0)) *
+            glm::angleAxis(pitch, glm::vec3(1, 0, 0)) *
+            glm::angleAxis(-roll, glm::vec3(0, 0, 1)));
+
+        packet.leftHandJoints[i][0] = -0.2f + 0.01f * static_cast<float>(i);
+        packet.leftHandJoints[i][1] = 1.2f;
+        packet.leftHandJoints[i][2] = -0.4f - 0.01f * static_cast<float>(i % 5);
+        packet.leftHandJoints[i][3] = 0.012f;
+        packet.leftHandJointOrientations[i] = PackSmallestThreeQuaternion(
+            expectedLeft[i].x, expectedLeft[i].y, expectedLeft[i].z, expectedLeft[i].w);
+
+        packet.rightHandJoints[i][0] = 0.2f + 0.01f * static_cast<float>(i);
+        packet.rightHandJoints[i][1] = 1.2f;
+        packet.rightHandJoints[i][2] = -0.4f - 0.01f * static_cast<float>(i % 5);
+        packet.rightHandJoints[i][3] = 0.012f;
+        packet.rightHandJointOrientations[i] = PackSmallestThreeQuaternion(
+            expectedRight[i].x, expectedRight[i].y, expectedRight[i].z, expectedRight[i].w);
+    }
+
+    receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+    im.Update(0.0f);
+
+    auto quatAngleDeg = [](const glm::quat& a, const glm::quat& b) {
+        const float dot = std::min(1.0f, std::fabs(glm::dot(glm::normalize(a), glm::normalize(b))));
+        return glm::degrees(2.0f * std::acos(dot));
+    };
+
+    XrHandJointLocationEXT leftJoints[XR_HAND_JOINT_COUNT_EXT] = {};
+    im.GetHandJointLocations(InputManager::Hand::Left, leftJoints, XR_HAND_JOINT_COUNT_EXT);
+    for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+    {
+        INFO("left joint " << i);
+        REQUIRE((leftJoints[i].locationFlags &
+                 (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                  XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT)) ==
+                (XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                 XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT));
+        const glm::quat actual(leftJoints[i].pose.orientation.w, leftJoints[i].pose.orientation.x,
+                               leftJoints[i].pose.orientation.y, leftJoints[i].pose.orientation.z);
+        CHECK_THAT(glm::length(actual), WithinAbs(1.0f, 1e-4f));
+        CHECK_THAT(glm::determinant(glm::mat3_cast(actual)), WithinAbs(1.0f, 1e-4f));
+        CHECK(quatAngleDeg(actual, expectedLeft[i]) < 0.25f);
+    }
+
+    // Articulated thumb and index distal orientations must differ from palm orientation.
+    const glm::quat leftPalm(leftJoints[XR_HAND_JOINT_PALM_EXT].pose.orientation.w,
+                             leftJoints[XR_HAND_JOINT_PALM_EXT].pose.orientation.x,
+                             leftJoints[XR_HAND_JOINT_PALM_EXT].pose.orientation.y,
+                             leftJoints[XR_HAND_JOINT_PALM_EXT].pose.orientation.z);
+    const glm::quat leftThumbDistal(leftJoints[XR_HAND_JOINT_THUMB_DISTAL_EXT].pose.orientation.w,
+                                    leftJoints[XR_HAND_JOINT_THUMB_DISTAL_EXT].pose.orientation.x,
+                                    leftJoints[XR_HAND_JOINT_THUMB_DISTAL_EXT].pose.orientation.y,
+                                    leftJoints[XR_HAND_JOINT_THUMB_DISTAL_EXT].pose.orientation.z);
+    CHECK(quatAngleDeg(leftPalm, leftThumbDistal) > 20.0f);
+
+    // poke_ext/pose uses INDEX_TIP orientation rather than PALM orientation.
+    const XrPosef pokePose = im.GetPoseComponentForProfile(
+        InputManager::Hand::Left, "poke_ext/pose", "/interaction_profiles/ext/hand_interaction_ext");
+    const glm::quat pokeRot(pokePose.orientation.w, pokePose.orientation.x,
+                            pokePose.orientation.y, pokePose.orientation.z);
+    CHECK(quatAngleDeg(pokeRot, expectedLeft[XR_HAND_JOINT_INDEX_TIP_EXT]) < 0.25f);
+    CHECK(quatAngleDeg(pokeRot, leftPalm) > 10.0f);
+
+    // Occluded right little finger joints (21..25) must report locationFlags == 0 and cleared pose/radius.
+    XrHandJointLocationEXT rightJoints[XR_HAND_JOINT_COUNT_EXT] = {};
+    im.GetHandJointLocations(InputManager::Hand::Right, rightJoints, XR_HAND_JOINT_COUNT_EXT);
+    for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+    {
+        INFO("right joint " << i);
+        if (i >= XR_HAND_JOINT_LITTLE_METACARPAL_EXT)
+        {
+            CHECK(rightJoints[i].locationFlags == 0);
+            CHECK(rightJoints[i].pose.position.x == 0.0f);
+            CHECK(rightJoints[i].pose.position.y == 0.0f);
+            CHECK(rightJoints[i].pose.position.z == 0.0f);
+            CHECK(rightJoints[i].pose.orientation.w == 1.0f);
+            CHECK(rightJoints[i].radius == 0.0f);
+        }
+        else
+        {
+            CHECK((rightJoints[i].locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0);
+            const glm::quat actual(rightJoints[i].pose.orientation.w, rightJoints[i].pose.orientation.x,
+                                   rightJoints[i].pose.orientation.y, rightJoints[i].pose.orientation.z);
+            CHECK(quatAngleDeg(actual, expectedRight[i]) < 0.25f);
+        }
+    }
+}
+
+TEST_CASE("InputManager — position-only hand tracking synthesizes articulated bone orientations", "[input][hand]")
+{
+    using namespace oxr::protocol;
+    InputManager im;
+    TrackingReceiver receiver;
+    im.SetTrackingReceiver(&receiver);
+
+    // Build anatomically plausible curled hands (left & right) with no packed orientations flag.
+    auto populateCurledHand = [](float (&joints)[HAND_JOINT_COUNT][4], float radialSign, float originX) {
+        auto set = [&](uint32_t idx, glm::vec3 p, float r = 0.01f) {
+            joints[idx][0] = p.x;
+            joints[idx][1] = p.y;
+            joints[idx][2] = p.z;
+            joints[idx][3] = r;
+        };
+
+        const glm::vec3 palm(originX, 1.2f, -0.4f);
+        set(XR_HAND_JOINT_PALM_EXT, palm, 0.025f);
+        set(XR_HAND_JOINT_WRIST_EXT, palm + glm::vec3(0.0f, 0.0f, 0.08f), 0.022f);
+
+        // Abducted thumb extending radially and forward, then curving inward toward palm.
+        const glm::vec3 tMeta = palm + glm::vec3(radialSign * 0.025f, -0.005f, 0.03f);
+        const glm::vec3 tProx = tMeta + glm::vec3(radialSign * 0.035f, -0.005f, -0.035f);
+        const glm::vec3 tDist = tProx + glm::vec3(radialSign * 0.020f, -0.012f, -0.028f);
+        const glm::vec3 tTip = tDist + glm::vec3(radialSign * 0.005f, -0.018f, -0.020f);
+        set(XR_HAND_JOINT_THUMB_METACARPAL_EXT, tMeta, 0.014f);
+        set(XR_HAND_JOINT_THUMB_PROXIMAL_EXT, tProx, 0.012f);
+        set(XR_HAND_JOINT_THUMB_DISTAL_EXT, tDist, 0.010f);
+        set(XR_HAND_JOINT_THUMB_TIP_EXT, tTip, 0.008f);
+
+        // Four fingers curled smoothly through 0 -> 50 -> 110 -> 165 deg (past 90 deg toward fist).
+        const float lateralOffsets[4] = {0.03f, 0.01f, -0.01f, -0.03f};
+        const float curlAnglesDeg[3] = {50.0f, 110.0f, 165.0f};
+        const float boneLengths[3] = {0.040f, 0.025f, 0.020f};
+        for (uint32_t f = 0; f < 4; ++f)
+        {
+            const uint32_t base = XR_HAND_JOINT_INDEX_METACARPAL_EXT + f * 5;
+            const float x = originX + radialSign * lateralOffsets[f];
+            const glm::vec3 meta(x * 0.5f + originX * 0.5f, 1.2f, -0.36f);
+            const glm::vec3 prox(x, 1.2f, -0.45f);
+            set(base + 0, meta, 0.013f);
+            set(base + 1, prox, 0.010f);
+
+            glm::vec3 cursor = prox;
+            for (uint32_t seg = 0; seg < 3; ++seg)
+            {
+                const float rad = glm::radians(curlAnglesDeg[seg]);
+                // Curled downward toward palm (-Y) and then back toward wrist (+Z).
+                const glm::vec3 boneDir(0.0f, -std::sin(rad), -std::cos(rad));
+                cursor += boneDir * boneLengths[seg];
+                set(base + 2 + seg, cursor, 0.008f - 0.001f * static_cast<float>(seg));
+            }
+        }
+    };
+
+    TrackingPacket packet = {};
+    packet.timestampNs = 1'000'000'000;
+    packet.headOrientation[3] = 1.0f;
+    packet.trackingFlags = TRACKING_FLAG_LEFT_HAND_ACTIVE | TRACKING_FLAG_RIGHT_HAND_ACTIVE;
+    populateCurledHand(packet.leftHandJoints, 1.0f, -0.2f);
+    populateCurledHand(packet.rightHandJoints, -1.0f, 0.2f);
+
+    receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+    im.Update(0.0f);
+
+    for (InputManager::Hand hand : {InputManager::Hand::Left, InputManager::Hand::Right})
+    {
+        XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
+        im.GetHandJointLocations(hand, joints, XR_HAND_JOINT_COUNT_EXT);
+
+        auto posOf = [&](uint32_t j) {
+            return glm::vec3(joints[j].pose.position.x, joints[j].pose.position.y, joints[j].pose.position.z);
+        };
+        auto rotOf = [&](uint32_t j) {
+            return glm::quat(joints[j].pose.orientation.w, joints[j].pose.orientation.x,
+                             joints[j].pose.orientation.y, joints[j].pose.orientation.z);
+        };
+
+        // Every joint orientation must be unit-length and right-handed (det = +1).
+        for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
+        {
+            const glm::quat q = rotOf(i);
+            CHECK_THAT(glm::length(q), WithinAbs(1.0f, 1e-4f));
+            CHECK_THAT(glm::determinant(glm::mat3_cast(q)), WithinAbs(1.0f, 1e-4f));
+        }
+
+        // Verify -Z points strictly along every bone (j -> child).
+        const std::pair<uint32_t, uint32_t> bones[] = {
+            {XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_PALM_EXT},
+            {XR_HAND_JOINT_THUMB_METACARPAL_EXT, XR_HAND_JOINT_THUMB_PROXIMAL_EXT},
+            {XR_HAND_JOINT_THUMB_PROXIMAL_EXT, XR_HAND_JOINT_THUMB_DISTAL_EXT},
+            {XR_HAND_JOINT_THUMB_DISTAL_EXT, XR_HAND_JOINT_THUMB_TIP_EXT},
+            {XR_HAND_JOINT_INDEX_METACARPAL_EXT, XR_HAND_JOINT_INDEX_PROXIMAL_EXT},
+            {XR_HAND_JOINT_INDEX_PROXIMAL_EXT, XR_HAND_JOINT_INDEX_INTERMEDIATE_EXT},
+            {XR_HAND_JOINT_INDEX_INTERMEDIATE_EXT, XR_HAND_JOINT_INDEX_DISTAL_EXT},
+            {XR_HAND_JOINT_INDEX_DISTAL_EXT, XR_HAND_JOINT_INDEX_TIP_EXT},
+            {XR_HAND_JOINT_MIDDLE_METACARPAL_EXT, XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT},
+            {XR_HAND_JOINT_MIDDLE_PROXIMAL_EXT, XR_HAND_JOINT_MIDDLE_INTERMEDIATE_EXT},
+            {XR_HAND_JOINT_MIDDLE_INTERMEDIATE_EXT, XR_HAND_JOINT_MIDDLE_DISTAL_EXT},
+            {XR_HAND_JOINT_MIDDLE_DISTAL_EXT, XR_HAND_JOINT_MIDDLE_TIP_EXT},
+            {XR_HAND_JOINT_RING_METACARPAL_EXT, XR_HAND_JOINT_RING_PROXIMAL_EXT},
+            {XR_HAND_JOINT_RING_PROXIMAL_EXT, XR_HAND_JOINT_RING_INTERMEDIATE_EXT},
+            {XR_HAND_JOINT_RING_INTERMEDIATE_EXT, XR_HAND_JOINT_RING_DISTAL_EXT},
+            {XR_HAND_JOINT_RING_DISTAL_EXT, XR_HAND_JOINT_RING_TIP_EXT},
+            {XR_HAND_JOINT_LITTLE_METACARPAL_EXT, XR_HAND_JOINT_LITTLE_PROXIMAL_EXT},
+            {XR_HAND_JOINT_LITTLE_PROXIMAL_EXT, XR_HAND_JOINT_LITTLE_INTERMEDIATE_EXT},
+            {XR_HAND_JOINT_LITTLE_INTERMEDIATE_EXT, XR_HAND_JOINT_LITTLE_DISTAL_EXT},
+            {XR_HAND_JOINT_LITTLE_DISTAL_EXT, XR_HAND_JOINT_LITTLE_TIP_EXT},
+        };
+        for (const auto& [parent, child] : bones)
+        {
+            INFO("hand=" << (hand == InputManager::Hand::Left ? "left" : "right")
+                 << " bone=" << parent << "->" << child);
+            const glm::vec3 expectedDistal = glm::normalize(posOf(child) - posOf(parent));
+            const glm::vec3 actualDistal = rotOf(parent) * glm::vec3(0.0f, 0.0f, -1.0f);
+            CHECK(glm::dot(actualDistal, expectedDistal) > 0.999f);
+        }
+
+        // Smooth dorsal +Y along curled index finger without flipping across 165 deg flexion.
+        const glm::vec3 dorsalProx = rotOf(XR_HAND_JOINT_INDEX_PROXIMAL_EXT) * glm::vec3(0, 1, 0);
+        const glm::vec3 dorsalInter = rotOf(XR_HAND_JOINT_INDEX_INTERMEDIATE_EXT) * glm::vec3(0, 1, 0);
+        const glm::vec3 dorsalDist = rotOf(XR_HAND_JOINT_INDEX_DISTAL_EXT) * glm::vec3(0, 1, 0);
+        CHECK(glm::dot(dorsalProx, dorsalInter) > 0.4f);
+        CHECK(glm::dot(dorsalInter, dorsalDist) > 0.4f);
+        CHECK(dorsalDist.y < -0.5f); // At 165 deg curl, dorsal (+Y) faces downward out the back of the fist.
+
+        // Thumb pronation respects left (+X radial) vs right (-X radial) chirality.
+        const float radialSign = (hand == InputManager::Hand::Left) ? 1.0f : -1.0f;
+        const glm::vec3 thumbDorsal = rotOf(XR_HAND_JOINT_THUMB_METACARPAL_EXT) * glm::vec3(0, 1, 0);
+        CHECK(thumbDorsal.y > 0.4f);
+        CHECK(thumbDorsal.x * radialSign > 0.3f);
+
+        // Fingertips copy distal joint orientations.
+        for (uint32_t tip : {XR_HAND_JOINT_THUMB_TIP_EXT, XR_HAND_JOINT_INDEX_TIP_EXT,
+                             XR_HAND_JOINT_MIDDLE_TIP_EXT, XR_HAND_JOINT_RING_TIP_EXT,
+                             XR_HAND_JOINT_LITTLE_TIP_EXT})
+        {
+            const float dot = std::fabs(glm::dot(rotOf(tip), rotOf(tip - 1)));
+            CHECK(dot > 0.9999f);
+        }
+    }
+}
+
+TEST_CASE("InputManager — concurrent update and pose queries remain consistent", "[input][threading]")
+{
+    InputManager im;
+    TrackingReceiver receiver;
+    im.SetTrackingReceiver(&receiver);
+
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (int i = 1; i <= 200; ++i)
+        {
+            oxr::protocol::TrackingPacket packet = {};
+            packet.timestampNs = static_cast<int64_t>(i) * 1'000'000;
+            packet.headPosition[0] = static_cast<float>(i) * 0.001f;
+            packet.headOrientation[3] = 1.0f;
+            packet.trackingFlags = oxr::protocol::TRACKING_FLAG_LEFT_HAND_ACTIVE |
+                                   oxr::protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE;
+            packet.leftControllerRot[3] = 1.0f;
+            PopulateLeftPinchingHand(packet, 0.1f, 1.3f, -0.2f);
+            receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+            im.Update(0.0f);
+        }
+        stop.store(true);
+    });
+
+    std::thread reader([&] {
+        XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
+        XrView views[2] = {};
+        while (!stop.load())
+        {
+            const XrPosef head = im.GetHeadPose();
+            CHECK(std::isfinite(head.position.x));
+            im.GetEyeViews(views, 2);
+            im.GetHandJointLocations(InputManager::Hand::Left, joints, XR_HAND_JOINT_COUNT_EXT);
+            (void)im.GetCurrentInteractionProfile(InputManager::Hand::Left);
+        }
+    });
+
+    writer.join();
+    reader.join();
 }

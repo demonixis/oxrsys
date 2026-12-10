@@ -225,14 +225,23 @@ void TrackingReceiver::Reset()
 static constexpr size_t kMinTrackingPacketSize =
     oxr::protocol::TRACKING_PACKET_BASE_SIZE;
 
-// controllerProfile and touchState were appended last. Only a packet that reaches the end of touchState carries
-// them; a shorter one is from a client that does not send them.
+// Trailing fields were appended after TRACKING_PACKET_BASE_SIZE. Clear any optional fields
+// that extend beyond the received byte count so partial/legacy packets never expose unvalidated data.
 static void ClearFieldsBeyond(oxr::protocol::TrackingPacket& packet, size_t received)
 {
     if (received < offsetof(oxr::protocol::TrackingPacket, touchState) + sizeof(packet.touchState))
     {
         packet.controllerProfile = oxr::protocol::CONTROLLER_PROFILE_UNKNOWN;
         packet.touchState = 0;
+    }
+    if (received < offsetof(oxr::protocol::TrackingPacket, rightHandJointValidMask) +
+                       sizeof(packet.rightHandJointValidMask))
+    {
+        packet.trackingFlags &= ~oxr::protocol::TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
+        std::memset(packet.leftHandJointOrientations, 0, sizeof(packet.leftHandJointOrientations));
+        std::memset(packet.rightHandJointOrientations, 0, sizeof(packet.rightHandJointOrientations));
+        packet.leftHandJointValidMask = 0;
+        packet.rightHandJointValidMask = 0;
     }
 }
 
@@ -305,6 +314,8 @@ void TrackingReceiver::StorePayload(const uint8_t* data, size_t size, const uint
          offsetof(TrackingPacket, rightControllerAimLinearVelocity) + sizeof(packet.rightControllerAimLinearVelocity)},
         {TRACKING_FLAG_RIGHT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID,
          offsetof(TrackingPacket, rightControllerAimAngularVelocity) + sizeof(packet.rightControllerAimAngularVelocity)},
+        {TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID,
+         offsetof(TrackingPacket, rightHandJointValidMask) + sizeof(packet.rightHandJointValidMask)},
     };
     for (const auto& field : fields)
     {

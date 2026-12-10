@@ -6,6 +6,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <array>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,14 +33,25 @@ public:
     struct StreamingHandState
     {
         bool active = false;
+        bool hasJointOrientations = false;
+        uint32_t validJointMask = 0;
         std::array<glm::vec4, oxr::protocol::HAND_JOINT_COUNT> joints = {};
+        std::array<glm::quat, oxr::protocol::HAND_JOINT_COUNT> orientations = [] {
+            std::array<glm::quat, oxr::protocol::HAND_JOINT_COUNT> values{};
+            values.fill(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+            return values;
+        }();
     };
 
     InputManager();
 
     // Set the tracking receiver to read poses from (streaming client)
     void SetTrackingReceiver(TrackingReceiver* receiver);
-    bool IsStreaming() const { return trackingReceiver_ != nullptr; }
+    bool IsStreaming() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+        return trackingReceiver_ != nullptr;
+    }
 
     // Per-frame update
     void Update(float deltaTime);
@@ -59,7 +71,11 @@ public:
 
     // Re-anchor the LOCAL reference to the current head pose (recenter).
     void RecenterLocalReference();
-    uint64_t GetLocalReferenceGeneration() const { return localReferenceGeneration_; }
+    uint64_t GetLocalReferenceGeneration() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+        return localReferenceGeneration_;
+    }
 
     // Controller poses (world space)
     XrPosef GetControllerPose(Hand hand) const;
@@ -97,7 +113,11 @@ public:
                                              const std::string& profilePath) const;
     void SetStreamingClientName(const std::string& clientName);
     // OXRSYS_FRAME_XBOX (read at construction); see ApplyFrameXboxLayout.
-    void SetFrameXboxLayout(bool on) { frameXboxLayout_ = on; }
+    void SetFrameXboxLayout(bool on)
+    {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex_);
+        frameXboxLayout_ = on;
+    }
     static void ApplyFrameXboxLayout(uint32_t& buttons, float& leftGrip, float& rightGrip);
 
     // Conformance automation overrides
@@ -110,10 +130,12 @@ public:
     // Mode
     InputMode GetInputMode() const
     {
+        std::lock_guard<std::recursive_mutex> lock(stateMutex_);
         return mode_;
     }
 
 private:
+    mutable std::recursive_mutex stateMutex_;
     bool frameXboxLayout_ = false;
     struct AutomationHandState
     {

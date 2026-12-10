@@ -372,6 +372,13 @@ public struct TrackingPacket: Sendable {
     public var controllerProfile: UInt32 = 0
     public var touchState: UInt32 = 0
 
+    // Optional packed per-joint hand orientations (smallest-three 32-bit unit quaternions) and
+    // per-joint validity masks (bits 0..25). Valid only when handJointOrientationsValid is set.
+    public var leftHandJointOrientations: HandJointOrientationData = HandJointOrientationData()
+    public var rightHandJointOrientations: HandJointOrientationData = HandJointOrientationData()
+    public var leftHandJointValidMask: UInt32 = 0
+    public var rightHandJointValidMask: UInt32 = 0
+
     public init() {}
 }
 
@@ -416,6 +423,39 @@ public struct HandJointData: Sendable {
     }
 }
 
+public struct HandJointOrientationData: Sendable {
+    // 26 joints x 1 packed uint32_t = 104 bytes
+    public var data: (
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+        UInt32, UInt32
+    ) = (
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0
+    )
+
+    public init() {}
+
+    public mutating func setPackedOrientation(index: Int, packed: UInt32) {
+        withUnsafeMutableBytes(of: &data) { buf in
+            let values = buf.bindMemory(to: UInt32.self)
+            guard index >= 0 && index < values.count else { return }
+            values[index] = packed
+        }
+    }
+
+    public func packedOrientation(at index: Int) -> UInt32 {
+        withUnsafeBytes(of: data) { buf in
+            let values = buf.bindMemory(to: UInt32.self)
+            guard index >= 0 && index < values.count else { return 0 }
+            return values[index]
+        }
+    }
+}
+
 public struct TrackingFlagsValues {
     public static let leftHandActive: UInt32 = 0x0001
     public static let rightHandActive: UInt32 = 0x0002
@@ -432,6 +472,7 @@ public struct TrackingFlagsValues {
     public static let leftControllerAimAngularVelocityValid: UInt32 = 0x1000
     public static let rightControllerAimLinearVelocityValid: UInt32 = 0x2000
     public static let rightControllerAimAngularVelocityValid: UInt32 = 0x4000
+    public static let handJointOrientationsValid: UInt32 = 0x8000
 }
 
 public struct ButtonFlags {

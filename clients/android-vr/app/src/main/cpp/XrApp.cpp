@@ -26,6 +26,7 @@
 #include <GLES2/gl2ext.h>
 #include <openxr/openxr_platform.h>
 #include <Foveation.h>
+#include <HandOrientationPacking.h>
 
 #define LOG_TAG "OXRSys-Android"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -368,9 +369,7 @@ uint32_t CountValidHandJoints(const XrHandJointLocationEXT* joints)
 bool HasUsableHandJoints(const XrHandJointLocationEXT* joints)
 {
     return CountValidHandJoints(joints) >= 8 &&
-           HasValidJointPosition(joints[XR_HAND_JOINT_PALM_EXT]) &&
-           HasValidJointPosition(joints[XR_HAND_JOINT_THUMB_TIP_EXT]) &&
-           HasValidJointPosition(joints[XR_HAND_JOINT_INDEX_TIP_EXT]);
+           HasValidCriticalHandJoints(joints);
 }
 
 std::string MissingCriticalHandJoints(const XrHandJointLocationEXT* joints)
@@ -3196,9 +3195,12 @@ void XrApp::StreamConfigWorkerMain()
             else if (videoDecoder_)
             {
                 const protocol::VideoCodec codec = activeVideoCodec_.load();
+                const uint32_t maxWidth = std::max(update.encodedWidth, videoWidth_);
+                const uint32_t maxHeight =
+                    std::max(update.encodedHeight, videoHeight_ + protocol::PackedAlphaRows(videoHeight_));
                 videoDecoder_->Shutdown();
-                accepted = videoDecoder_->Initialize(update.encodedWidth, update.encodedHeight, update.encodedWidth,
-                                                     update.encodedHeight, codec);
+                accepted = videoDecoder_->Initialize(update.encodedWidth, update.encodedHeight,
+                                                     maxWidth, maxHeight, codec);
             }
             if (accepted)
             {
@@ -3693,13 +3695,17 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     {
         const uint32_t decoderWidth = decoderEncodedWidth_ > 0 ? decoderEncodedWidth_ : videoWidth_;
         const uint32_t decoderHeight = decoderEncodedHeight_ > 0 ? decoderEncodedHeight_ : videoHeight_;
+        const uint32_t decoderMaxWidth = std::max(decoderWidth, videoWidth_);
+        const uint32_t decoderMaxHeight =
+            std::max(decoderHeight, videoHeight_ + protocol::PackedAlphaRows(videoHeight_));
         if (videoDecoder_->IsInitialized())
         {
             LOGW("Video codec changed from %u to %u; recreating decoder",
                  static_cast<uint32_t>(videoDecoder_->GetCodec()),
                  static_cast<uint32_t>(videoCodec));
         }
-        if (!videoDecoder_->Initialize(decoderWidth, decoderHeight, decoderWidth, decoderHeight, videoCodec))
+        if (!videoDecoder_->Initialize(decoderWidth, decoderHeight,
+                                       decoderMaxWidth, decoderMaxHeight, videoCodec))
         {
             LOGE("Failed to initialize decoder for codec=%u (%s)",
                  codec, VideoCodecName(videoCodec));
@@ -5122,14 +5128,45 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
                 : protocol::TRACKING_FLAG_RIGHT_HAND_ACTIVE;
 
             auto& jointPayload = (hand == 0) ? packet.leftHandJoints : packet.rightHandJoints;
+            auto& jointOrientations = (hand == 0) ? packet.leftHandJointOrientations
+                                                  : packet.rightHandJointOrientations;
+            uint32_t& jointValidMask = (hand == 0) ? packet.leftHandJointValidMask
+                                                   : packet.rightHandJointValidMask;
+            jointValidMask = 0;
+
+            uint32_t fallbackOrientationPacked = 0;
+            if (HasValidJointOrientation(jointLocations[XR_HAND_JOINT_PALM_EXT]))
+            {
+                const XrQuaternionf palmQ =
+                    NormalizeQuaternion(jointLocations[XR_HAND_JOINT_PALM_EXT].pose.orientation);
+                fallbackOrientationPacked =
+                    protocol::PackSmallestThreeQuaternion(palmQ.x, palmQ.y, palmQ.z, palmQ.w);
+            }
+
+            bool hasAnyValidOrientation = false;
             for (uint32_t i = 0; i < XR_HAND_JOINT_COUNT_EXT; ++i)
             {
-                jointPayload[i][0] = jointLocations[i].pose.position.x;
-                jointPayload[i][1] = jointLocations[i].pose.position.y;
-                jointPayload[i][2] = jointLocations[i].pose.position.z;
-                jointPayload[i][3] = jointLocations[i].radius;
                 if (HasValidJointPosition(jointLocations[i]))
                 {
+                    jointValidMask |= (1u << i);
+                    jointPayload[i][0] = jointLocations[i].pose.position.x;
+                    jointPayload[i][1] = jointLocations[i].pose.position.y;
+                    jointPayload[i][2] = jointLocations[i].pose.position.z;
+                    jointPayload[i][3] = jointLocations[i].radius;
+
+                    if (HasValidJointOrientation(jointLocations[i]))
+                    {
+                        const XrQuaternionf q =
+                            NormalizeQuaternion(jointLocations[i].pose.orientation);
+                        jointOrientations[i] =
+                            protocol::PackSmallestThreeQuaternion(q.x, q.y, q.z, q.w);
+                        hasAnyValidOrientation = true;
+                    }
+                    else
+                    {
+                        jointOrientations[i] = fallbackOrientationPacked;
+                    }
+
                     shellHands_[hand].jointActive[i] = true;
                     shellHands_[hand].joints[i] = {
                         jointLocations[i].pose.position.x,
@@ -5137,6 +5174,18 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
                         jointLocations[i].pose.position.z,
                     };
                 }
+                else
+                {
+                    jointPayload[i][0] = 0.0f;
+                    jointPayload[i][1] = 0.0f;
+                    jointPayload[i][2] = 0.0f;
+                    jointPayload[i][3] = 0.0f;
+                    jointOrientations[i] = 0;
+                }
+            }
+            if (hasAnyValidOrientation)
+            {
+                packet.trackingFlags |= protocol::TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID;
             }
             quest_shell::Vec3 indexTip = {
                 jointLocations[XR_HAND_JOINT_INDEX_TIP_EXT].pose.position.x,

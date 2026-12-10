@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import XCTest
+import simd
 @testable import OXRSysStreaming
 
 final class ProtocolLayoutTests: XCTestCase {
@@ -128,8 +129,9 @@ final class ProtocolLayoutTests: XCTestCase {
     }
 
     func testTrackingLayoutMatchesCppWireFormat() {
-        XCTAssertEqual(MemoryLayout<TrackingPacket>.size, 1176)
-        XCTAssertEqual(MemoryLayout<TrackingPacket>.stride, 1176)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.size, 1392)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.stride, 1392)
+        XCTAssertLessThanOrEqual(MemoryLayout<TrackingPacket>.size, OXRProtocol.maxPacketPayload)
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.headLinearVelocity), 152)
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.headAngularVelocity), 164)
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.leftHandJoints), 176)
@@ -151,6 +153,10 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.rightControllerAimAngularVelocity), 1156)
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.controllerProfile), 1168)
         XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.touchState), 1172)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.leftHandJointOrientations), 1176)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.rightHandJointOrientations), 1280)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.leftHandJointValidMask), 1384)
+        XCTAssertEqual(MemoryLayout<TrackingPacket>.offset(of: \.rightHandJointValidMask), 1388)
         XCTAssertEqual(TrackingFlagsValues.leftControllerActive, 0x0004)
         XCTAssertEqual(TrackingFlagsValues.rightControllerActive, 0x0008)
         XCTAssertEqual(TrackingFlagsValues.headLinearVelocityValid, 0x0010)
@@ -164,6 +170,7 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(TrackingFlagsValues.leftControllerAimAngularVelocityValid, 0x1000)
         XCTAssertEqual(TrackingFlagsValues.rightControllerAimLinearVelocityValid, 0x2000)
         XCTAssertEqual(TrackingFlagsValues.rightControllerAimAngularVelocityValid, 0x4000)
+        XCTAssertEqual(TrackingFlagsValues.handJointOrientationsValid, 0x8000)
         XCTAssertEqual(VideoFlags.alphaBlend, 0x40)
         XCTAssertEqual(VideoFlags.packedAlpha, 0x80)
     }
@@ -175,5 +182,63 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(packet.stageBoundsHeight, 0)
         XCTAssertEqual(packet.controllerProfile, 0)
         XCTAssertEqual(packet.touchState, 0)
+        XCTAssertEqual(packet.leftHandJointValidMask, 0)
+        XCTAssertEqual(packet.rightHandJointValidMask, 0)
+    }
+
+    func testSmallestThreeQuaternionPackingMatchesCppWireFormat() {
+        let invSqrt2: Float = 0.70710678118654752440
+        // Golden wire values synchronized with TestProtocolLayout.cpp.
+        XCTAssertEqual(packSmallestThreeQuaternion(x: 0, y: 0, z: 0, w: 1), 0x00000000)
+        XCTAssertEqual(packSmallestThreeQuaternion(x: invSqrt2, y: 0, z: 0, w: invSqrt2), 0xC00001FF)
+        XCTAssertEqual(packSmallestThreeQuaternion(x: 0, y: 1, z: 0, w: 0), 0x80000000)
+        XCTAssertEqual(packSmallestThreeQuaternion(x: 1, y: -2, z: 3, w: 4), 0x084BE18C)
+
+        let cases: [(x: Float, y: Float, z: Float, w: Float, maxDeg: Float)] = [
+            (0, 0, 0, 1, 0.001),
+            (1, 0, 0, 0, 0.001),
+            (0, 1, 0, 0, 0.001),
+            (0, 0, 1, 0, 0.001),
+            (invSqrt2, 0, 0, invSqrt2, 0.001),
+            (0, -invSqrt2, 0, invSqrt2, 0.001),
+            (0, 0, invSqrt2, -invSqrt2, 0.001),
+            (1, -2, 3, 4, 0.15),
+            (-4, 1, -2, 3, 0.15),
+            (2, -5, 1, -2, 0.15),
+            (1, 2, -6, 3, 0.15),
+            (0.25, 0.45, -0.35, 0.78, 0.15),
+        ]
+
+        for c in cases {
+            let packedPos = packSmallestThreeQuaternion(x: c.x, y: c.y, z: c.z, w: c.w)
+            let packedNeg = packSmallestThreeQuaternion(x: -c.x, y: -c.y, z: -c.z, w: -c.w)
+            XCTAssertEqual(packedPos, packedNeg)
+
+            let unpacked = unpackSmallestThreeQuaternion(packedPos)
+            let norm = (unpacked.x * unpacked.x + unpacked.y * unpacked.y +
+                        unpacked.z * unpacked.z + unpacked.w * unpacked.w).squareRoot()
+            XCTAssertEqual(norm, 1.0, accuracy: 1e-5)
+
+            let srcNorm = (c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w).squareRoot()
+            let dot = min(1.0, abs((c.x * unpacked.x + c.y * unpacked.y +
+                                    c.z * unpacked.z + c.w * unpacked.w) / (srcNorm * norm)))
+            let deg = 2.0 * acos(dot) * (180.0 / Float.pi)
+            XCTAssertLessThan(deg, c.maxDeg)
+
+            let simdQ = simd_normalize(simd_quatf(ix: c.x, iy: c.y, iz: c.z, r: c.w))
+            XCTAssertEqual(packSmallestThreeQuaternion(simdQ), packedPos)
+            let simdUnpacked = unpackSmallestThreeQuaternionSIMD(packedPos)
+            XCTAssertEqual(simdUnpacked.vector.x, unpacked.x, accuracy: 1e-6)
+            XCTAssertEqual(simdUnpacked.vector.w, unpacked.w, accuracy: 1e-6)
+        }
+
+        XCTAssertEqual(packSmallestThreeQuaternion(x: 0, y: 0, z: 0, w: 0), 0)
+        XCTAssertEqual(packSmallestThreeQuaternion(x: .nan, y: 0, z: 0, w: 1), 0)
+        XCTAssertEqual(packSmallestThreeQuaternion(x: .infinity, y: 0, z: 0, w: 1), 0)
+        let identity = unpackSmallestThreeQuaternion(0)
+        XCTAssertEqual(identity.x, 0)
+        XCTAssertEqual(identity.y, 0)
+        XCTAssertEqual(identity.z, 0)
+        XCTAssertEqual(identity.w, 1)
     }
 }

@@ -5,6 +5,7 @@
 #include "Space.h"
 #include "Runtime.h"
 #include "InputManager.h"
+#include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -121,8 +122,13 @@ XrResult HandTracker::LocateHandJoints(XrSpace baseSpace, XrTime /*time*/,
     locations->isActive = XR_TRUE;
     inputManager.GetHandJointLocations(hand, locations->jointLocations, locations->jointCount);
 
-    const glm::quat baseRotInv = glm::inverse(glm::quat(
-        basePose.orientation.w, basePose.orientation.x, basePose.orientation.y, basePose.orientation.z));
+    const glm::quat baseRotRaw(
+        basePose.orientation.w, basePose.orientation.x, basePose.orientation.y, basePose.orientation.z);
+    const float baseRotLenSq = glm::dot(baseRotRaw, baseRotRaw);
+    const glm::quat baseRot = (std::isfinite(baseRotLenSq) && baseRotLenSq > 1e-12f)
+                                  ? glm::normalize(baseRotRaw)
+                                  : glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    const glm::quat baseRotInv = glm::inverse(baseRot);
     const glm::vec3 basePos(basePose.position.x, basePose.position.y, basePose.position.z);
 
     for (uint32_t i = 0; i < locations->jointCount; ++i)

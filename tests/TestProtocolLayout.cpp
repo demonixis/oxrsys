@@ -3,10 +3,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <Foveation.h>
+#include <HandOrientationPacking.h>
 #include <Protocol.h>
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 using namespace oxr::protocol;
 
@@ -51,8 +53,9 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(SERVER_FEATURE_STREAM_RECONFIGURE == 0x00000010);
     STATIC_REQUIRE(CLIENT_CAPABILITY_STREAM_RECONFIGURE == 0x00000010);
 
-    // controllerProfile and touchState end at 1176, already a multiple of the struct's int64 alignment.
-    STATIC_REQUIRE(sizeof(TrackingPacket) == 1176);
+    // Packed hand joint orientations and validity masks end at 1392 (8-byte aligned, <= 1400 B MTU).
+    STATIC_REQUIRE(sizeof(TrackingPacket) == 1392);
+    STATIC_REQUIRE(sizeof(TrackingPacket) <= MAX_PACKET_PAYLOAD);
     STATIC_REQUIRE(TRACKING_PACKET_BASE_SIZE == 1008);
     STATIC_REQUIRE(offsetof(TrackingPacket, headLinearVelocity) == 152);
     STATIC_REQUIRE(offsetof(TrackingPacket, headAngularVelocity) == 164);
@@ -75,6 +78,10 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(offsetof(TrackingPacket, rightControllerAimAngularVelocity) == 1156);
     STATIC_REQUIRE(offsetof(TrackingPacket, controllerProfile) == 1168);
     STATIC_REQUIRE(offsetof(TrackingPacket, touchState) == 1172);
+    STATIC_REQUIRE(offsetof(TrackingPacket, leftHandJointOrientations) == 1176);
+    STATIC_REQUIRE(offsetof(TrackingPacket, rightHandJointOrientations) == 1280);
+    STATIC_REQUIRE(offsetof(TrackingPacket, leftHandJointValidMask) == 1384);
+    STATIC_REQUIRE(offsetof(TrackingPacket, rightHandJointValidMask) == 1388);
     STATIC_REQUIRE(TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE == 0x0004);
     STATIC_REQUIRE(TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE == 0x0008);
     STATIC_REQUIRE(TRACKING_FLAG_HEAD_LINEAR_VELOCITY_VALID == 0x0010);
@@ -88,6 +95,7 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(TRACKING_FLAG_LEFT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID == 0x1000);
     STATIC_REQUIRE(TRACKING_FLAG_RIGHT_CONTROLLER_AIM_LINEAR_VELOCITY_VALID == 0x2000);
     STATIC_REQUIRE(TRACKING_FLAG_RIGHT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID == 0x4000);
+    STATIC_REQUIRE(TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID == 0x8000);
 }
 
 TEST_CASE("Foveated encoding presets calculate ALVR-style optimized eye sizes", "[protocol][foveation]")
@@ -208,4 +216,68 @@ TEST_CASE("Packed alpha rows recover the eye height from the encoded height", "[
         INFO("eye height " << eyeHeight);
         CHECK(PackedAlphaEyeHeight(eyeHeight + PackedAlphaRows(eyeHeight)) == eyeHeight);
     }
+}
+
+TEST_CASE("Smallest-three quaternion packing round-trips accurately and canonicalizes -q", "[protocol][hand]")
+{
+    auto angularErrorDegrees = [](float ax, float ay, float az, float aw,
+                                  float bx, float by, float bz, float bw) -> float {
+        const float na = std::sqrt(ax * ax + ay * ay + az * az + aw * aw);
+        const float nb = std::sqrt(bx * bx + by * by + bz * bz + bw * bw);
+        const float dot = std::min(1.0f, std::fabs((ax * bx + ay * by + az * bz + aw * bw) / (na * nb)));
+        return 2.0f * std::acos(dot) * (180.0f / 3.14159265358979323846f);
+    };
+
+    // Golden wire values synchronized with ProtocolLayoutTests.swift.
+    constexpr float kInvSqrt2 = 0.70710678118654752440f;
+    CHECK(PackSmallestThreeQuaternion(0.0f, 0.0f, 0.0f, 1.0f) == 0x00000000u);
+    CHECK(PackSmallestThreeQuaternion(kInvSqrt2, 0.0f, 0.0f, kInvSqrt2) == 0xC00001FFu);
+    CHECK(PackSmallestThreeQuaternion(0.0f, 1.0f, 0.0f, 0.0f) == 0x80000000u);
+    CHECK(PackSmallestThreeQuaternion(1.0f, -2.0f, 3.0f, 4.0f) == 0x084BE18Cu);
+
+    struct QuatCase
+    {
+        float x, y, z, w;
+        float maxDeg;
+    };
+    const QuatCase cases[] = {
+        {0.0f, 0.0f, 0.0f, 1.0f, 0.001f},
+        {1.0f, 0.0f, 0.0f, 0.0f, 0.001f},
+        {0.0f, 1.0f, 0.0f, 0.0f, 0.001f},
+        {0.0f, 0.0f, 1.0f, 0.0f, 0.001f},
+        {kInvSqrt2, 0.0f, 0.0f, kInvSqrt2, 0.001f},
+        {0.0f, -kInvSqrt2, 0.0f, kInvSqrt2, 0.001f},
+        {0.0f, 0.0f, kInvSqrt2, -kInvSqrt2, 0.001f},
+        {1.0f, -2.0f, 3.0f, 4.0f, 0.15f},
+        {-4.0f, 1.0f, -2.0f, 3.0f, 0.15f},
+        {2.0f, -5.0f, 1.0f, -2.0f, 0.15f},
+        {1.0f, 2.0f, -6.0f, 3.0f, 0.15f},
+        {0.25f, 0.45f, -0.35f, 0.78f, 0.15f},
+    };
+
+    for (const QuatCase& c : cases)
+    {
+        const uint32_t packedPos = PackSmallestThreeQuaternion(c.x, c.y, c.z, c.w);
+        const uint32_t packedNeg = PackSmallestThreeQuaternion(-c.x, -c.y, -c.z, -c.w);
+        CHECK(packedPos == packedNeg);
+
+        float ux = 0.0f, uy = 0.0f, uz = 0.0f, uw = 0.0f;
+        UnpackSmallestThreeQuaternion(packedPos, ux, uy, uz, uw);
+        const float norm = std::sqrt(ux * ux + uy * uy + uz * uz + uw * uw);
+        CHECK(std::fabs(norm - 1.0f) < 1e-5f);
+        CHECK(angularErrorDegrees(c.x, c.y, c.z, c.w, ux, uy, uz, uw) < c.maxDeg);
+    }
+
+    // Degenerate and non-finite inputs pack cleanly to identity.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(PackSmallestThreeQuaternion(0.0f, 0.0f, 0.0f, 0.0f) == 0u);
+    CHECK(PackSmallestThreeQuaternion(nan, 0.0f, 0.0f, 1.0f) == 0u);
+    CHECK(PackSmallestThreeQuaternion(inf, 0.0f, 0.0f, 1.0f) == 0u);
+    float ix = 1.0f, iy = 1.0f, iz = 1.0f, iw = 0.0f;
+    UnpackSmallestThreeQuaternion(0u, ix, iy, iz, iw);
+    CHECK(ix == 0.0f);
+    CHECK(iy == 0.0f);
+    CHECK(iz == 0.0f);
+    CHECK(iw == 1.0f);
 }

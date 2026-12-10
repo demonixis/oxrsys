@@ -366,6 +366,14 @@ struct TrackingPacket
     // Capacitive touch, one bit per input in the ButtonFlags layout (a set BUTTON_A bit = A is touched).
     // Valid only with a known controllerProfile.
     uint32_t touchState;
+
+    // Optional packed per-joint hand orientations (smallest-three 32-bit unit quaternions; see
+    // HandOrientationPacking.h) and per-joint validity masks (bits 0..25). Valid only when
+    // TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID is set.
+    uint32_t leftHandJointOrientations[HAND_JOINT_COUNT];
+    uint32_t rightHandJointOrientations[HAND_JOINT_COUNT];
+    uint32_t leftHandJointValidMask;
+    uint32_t rightHandJointValidMask;
 };
 
 enum ControllerProfile : uint32_t
@@ -424,6 +432,7 @@ enum TrackingFlags : uint32_t
     TRACKING_FLAG_LEFT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID = 0x1000,
     TRACKING_FLAG_RIGHT_CONTROLLER_AIM_LINEAR_VELOCITY_VALID = 0x2000,
     TRACKING_FLAG_RIGHT_CONTROLLER_AIM_ANGULAR_VELOCITY_VALID = 0x4000,
+    TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID = 0x8000,
 };
 
 // ─── Control Channel (bidirectional, UDP on CONTROL_PORT) ───────────────────

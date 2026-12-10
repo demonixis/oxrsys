@@ -4,8 +4,11 @@
 #include "Config.h"
 #include "Instance.h"
 #include "TrackingReceiver.h"
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <HandOrientationPacking.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cctype>
 #include <cmath>
@@ -176,6 +179,118 @@ glm::quat BuildTrackedHandOrientation(InputManager::Hand hand,
     return glm::normalize(glm::quat_cast(basis));
 }
 
+glm::quat ParallelTransportDistal(const glm::quat& parentRot, const glm::vec3& newDistal)
+{
+    const glm::vec3 prevDistal = glm::normalize(parentRot * glm::vec3(0.0f, 0.0f, -1.0f));
+    const float cosAngle = glm::clamp(glm::dot(prevDistal, newDistal), -1.0f, 1.0f);
+    if (cosAngle > 0.999999f)
+    {
+        return glm::normalize(parentRot);
+    }
+    if (cosAngle < -0.9999f)
+    {
+        const glm::vec3 hingeAxis = glm::normalize(parentRot * glm::vec3(1.0f, 0.0f, 0.0f));
+        return glm::normalize(glm::angleAxis(glm::pi<float>(), hingeAxis) * parentRot);
+    }
+
+    const glm::vec3 crossAxis = glm::cross(prevDistal, newDistal);
+    const glm::quat swing = glm::normalize(
+        glm::quat(1.0f + cosAngle, crossAxis.x, crossAxis.y, crossAxis.z));
+    return glm::normalize(swing * parentRot);
+}
+
+glm::quat BuildFrameFromDistalAndDorsalRef(const glm::vec3& distal, const glm::vec3& dorsalRef,
+                                           const glm::quat& fallbackRot)
+{
+    const glm::vec3 zAxis = -distal;
+    glm::vec3 xAxis = glm::cross(dorsalRef, zAxis);
+    if (glm::dot(xAxis, xAxis) < 1e-6f)
+    {
+        return ParallelTransportDistal(fallbackRot, distal);
+    }
+    xAxis = glm::normalize(xAxis);
+    const glm::vec3 yAxis = glm::normalize(glm::cross(zAxis, xAxis));
+    const glm::mat3 basis(xAxis, yAxis, zAxis);
+    return glm::normalize(glm::quat_cast(basis));
+}
+
+bool TryNormalizedBoneDirection(const InputManager::StreamingHandState& handState,
+                                uint32_t fromJoint, uint32_t toJoint, glm::vec3& outDir)
+{
+    const glm::vec3 delta = JointVec3(handState, toJoint) - JointVec3(handState, fromJoint);
+    const float lenSq = glm::dot(delta, delta);
+    if (!std::isfinite(lenSq) || lenSq < 1e-8f)
+    {
+        return false;
+    }
+    outDir = delta / std::sqrt(lenSq);
+    return true;
+}
+
+std::array<glm::quat, oxr::protocol::HAND_JOINT_COUNT> SynthesizeHandJointOrientations(
+    InputManager::Hand hand, const InputManager::StreamingHandState& handState)
+{
+    const glm::quat palmRot = BuildTrackedHandOrientation(hand, handState);
+    std::array<glm::quat, oxr::protocol::HAND_JOINT_COUNT> orientations;
+    orientations.fill(palmRot);
+
+    const glm::vec3 palmX = glm::normalize(palmRot * glm::vec3(1.0f, 0.0f, 0.0f));
+    const glm::vec3 palmY = glm::normalize(palmRot * glm::vec3(0.0f, 1.0f, 0.0f));
+    const float radialSign = (hand == InputManager::Hand::Left) ? 1.0f : -1.0f;
+    const glm::vec3 radialAxis = radialSign * palmX;
+
+    glm::vec3 dir(0.0f);
+    if (TryNormalizedBoneDirection(handState, XR_HAND_JOINT_WRIST_EXT, XR_HAND_JOINT_PALM_EXT, dir))
+    {
+        orientations[XR_HAND_JOINT_WRIST_EXT] = ParallelTransportDistal(palmRot, dir);
+    }
+
+    // Thumb chain (2..5): abducted and pronated ~45 deg from the palm plane respecting chirality.
+    const glm::vec3 thumbDorsalRef = glm::normalize(palmY * 0.70710678f + radialAxis * 0.70710678f);
+    glm::quat thumbParent = palmRot;
+    if (TryNormalizedBoneDirection(handState, XR_HAND_JOINT_THUMB_METACARPAL_EXT,
+                                   XR_HAND_JOINT_THUMB_PROXIMAL_EXT, dir))
+    {
+        thumbParent = BuildFrameFromDistalAndDorsalRef(dir, thumbDorsalRef, palmRot);
+    }
+    orientations[XR_HAND_JOINT_THUMB_METACARPAL_EXT] = thumbParent;
+    for (uint32_t j = XR_HAND_JOINT_THUMB_PROXIMAL_EXT; j <= XR_HAND_JOINT_THUMB_DISTAL_EXT; ++j)
+    {
+        if (TryNormalizedBoneDirection(handState, j, j + 1, dir))
+        {
+            thumbParent = ParallelTransportDistal(thumbParent, dir);
+        }
+        orientations[j] = thumbParent;
+    }
+    orientations[XR_HAND_JOINT_THUMB_TIP_EXT] = orientations[XR_HAND_JOINT_THUMB_DISTAL_EXT];
+
+    // Finger chains: Index (6..10), Middle (11..15), Ring (16..20), Little (21..25).
+    // Parallel-transport the palm frame along each chain so curled fingers pitch smoothly up to
+    // 180 deg without flipping.
+    constexpr std::array<uint32_t, 4> fingerBases = {
+        XR_HAND_JOINT_INDEX_METACARPAL_EXT,
+        XR_HAND_JOINT_MIDDLE_METACARPAL_EXT,
+        XR_HAND_JOINT_RING_METACARPAL_EXT,
+        XR_HAND_JOINT_LITTLE_METACARPAL_EXT,
+    };
+    for (uint32_t base : fingerBases)
+    {
+        glm::quat parentRot = palmRot;
+        for (uint32_t offset = 0; offset < 4; ++offset)
+        {
+            const uint32_t j = base + offset;
+            if (TryNormalizedBoneDirection(handState, j, j + 1, dir))
+            {
+                parentRot = ParallelTransportDistal(parentRot, dir);
+            }
+            orientations[j] = parentRot;
+        }
+        orientations[base + 4] = orientations[base + 3];
+    }
+
+    return orientations;
+}
+
 XrPosef MakePose(const glm::vec3& position, const glm::quat& orientation)
 {
     XrPosef pose{};
@@ -220,6 +335,7 @@ InputManager::InputManager()
 
 void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     trackingReceiver_ = receiver;
     if (receiver == nullptr)
     {
@@ -227,7 +343,7 @@ void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
         streamingControllerActive_.fill(false);
         for (auto& handState : streamingHands_)
         {
-            handState.active = false;
+            handState = StreamingHandState{};
         }
         streamingClientName_.clear();
         streamingControllerProfile_.clear();
@@ -238,6 +354,7 @@ void InputManager::SetTrackingReceiver(TrackingReceiver* receiver)
 
 void InputManager::SetStreamingClientName(const std::string& clientName)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     streamingClientName_ = clientName;
     streamingControllerProfile_ = DetectStreamingControllerProfile(clientName);
     spdlog::info("InputManager: streaming client='{}' controller_profile='{}'",
@@ -246,12 +363,14 @@ void InputManager::SetStreamingClientName(const std::string& clientName)
 
 glm::quat InputManager::GetHeadRotation() const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     return headQuat_;
 }
 
 void InputManager::Update(float deltaTime)
 {
     (void)deltaTime;
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (trackingReceiver_ != nullptr && trackingReceiver_->IsReceiving())
     {
         UpdateFromStreaming();
@@ -260,6 +379,7 @@ void InputManager::Update(float deltaTime)
 
 void InputManager::UpdateFromStreaming()
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     oxr::protocol::TrackingPacket packet;
     if (!trackingReceiver_->GetPredictedPose(packet) &&
         !trackingReceiver_->GetLatestPose(packet))
@@ -376,6 +496,10 @@ void InputManager::UpdateFromStreaming()
     streamingFov_[2] = packet.eyeFov[2];
     streamingFov_[3] = packet.eyeFov[3];
 
+    const bool hasJointOrientations =
+        (packet.trackingFlags & oxr::protocol::TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID) != 0;
+    constexpr uint32_t kAllJointsMask = (1u << oxr::protocol::HAND_JOINT_COUNT) - 1u;
+
     for (size_t handIndex = 0; handIndex < 2; ++handIndex)
     {
         const bool streamedHandActive =
@@ -392,7 +516,15 @@ void InputManager::UpdateFromStreaming()
                          packet.trackingFlags);
         }
 
+        streamingHands_[handIndex].hasJointOrientations = hasJointOrientations;
+        const uint32_t rawValidMask =
+            handIndex == 0 ? packet.leftHandJointValidMask : packet.rightHandJointValidMask;
+        streamingHands_[handIndex].validJointMask =
+            hasJointOrientations ? (rawValidMask & kAllJointsMask) : kAllJointsMask;
+
         const auto& sourceJoints = handIndex == 0 ? packet.leftHandJoints : packet.rightHandJoints;
+        const auto& sourceOrientations = handIndex == 0 ? packet.leftHandJointOrientations
+                                                        : packet.rightHandJointOrientations;
         for (size_t jointIndex = 0; jointIndex < oxr::protocol::HAND_JOINT_COUNT; ++jointIndex)
         {
             streamingHands_[handIndex].joints[jointIndex] = glm::vec4(
@@ -400,12 +532,29 @@ void InputManager::UpdateFromStreaming()
                 sourceJoints[jointIndex][1],
                 sourceJoints[jointIndex][2],
                 sourceJoints[jointIndex][3]);
+
+            if (hasJointOrientations &&
+                ((streamingHands_[handIndex].validJointMask & (1u << jointIndex)) != 0))
+            {
+                float qx = 0.0f;
+                float qy = 0.0f;
+                float qz = 0.0f;
+                float qw = 1.0f;
+                oxr::protocol::UnpackSmallestThreeQuaternion(
+                    sourceOrientations[jointIndex], qx, qy, qz, qw);
+                streamingHands_[handIndex].orientations[jointIndex] = glm::quat(qw, qx, qy, qz);
+            }
+            else
+            {
+                streamingHands_[handIndex].orientations[jointIndex] =
+                    glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
     }
 
     // Debug: log streaming pose periodically
-    static uint32_t streamLogCounter = 0;
-    if (++streamLogCounter % 270 == 0) // ~3 seconds
+    static std::atomic<uint32_t> streamLogCounter{0};
+    if ((streamLogCounter.fetch_add(1) + 1) % 270 == 0) // ~3 seconds
     {
         spdlog::info("InputManager: streaming pos=({:.3f}, {:.3f}, {:.3f}) "
                       "L=({:.3f},{:.3f},{:.3f}) R=({:.3f},{:.3f},{:.3f}) "
@@ -424,15 +573,14 @@ void InputManager::UpdateFromStreaming()
     }
 
     // Log Quest IPD/FOV on first packet for debugging
-    static bool loggedOnce = false;
-    if (!loggedOnce && packet.ipd > 0.0f)
+    static std::atomic<bool> loggedOnce{false};
+    if (packet.ipd > 0.0f && !loggedOnce.exchange(true))
     {
         spdlog::info("InputManager: Quest IPD={:.1f}mm FOV L={:.2f} R={:.2f} U={:.2f} D={:.2f} (rad), prediction={:.1f}ms",
                       packet.ipd * 1000.0f,
                       packet.eyeFov[0], packet.eyeFov[1],
                       packet.eyeFov[2], packet.eyeFov[3],
                       trackingReceiver_->GetPredictionHorizonMs());
-        loggedOnce = true;
     }
 }
 
@@ -467,6 +615,7 @@ void InputManager::ApplyFrameXboxLayout(uint32_t& buttons, float& leftGrip, floa
 
 XrPosef InputManager::GetHeadPose() const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     glm::quat rot = GetHeadRotation();
 
     XrPosef pose{};
@@ -482,6 +631,7 @@ XrPosef InputManager::GetHeadPose() const
 
 void InputManager::RecenterLocalReference()
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     localReferencePosition_ = headPosition_;
 
     // Yaw-only, gravity-aligned orientation: project the head forward vector onto
@@ -498,6 +648,7 @@ void InputManager::RecenterLocalReference()
 
 XrPosef InputManager::GetReferenceSpacePose(XrReferenceSpaceType referenceSpaceType) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     XrPosef pose{};
     pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
     pose.position = {0.0f, 0.0f, 0.0f};
@@ -547,6 +698,7 @@ XrPosef InputManager::GetReferenceSpacePose(XrReferenceSpaceType referenceSpaceT
 
 void InputManager::GetEyeViews(XrView* views, uint32_t viewCount) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (viewCount < 2)
     {
         return;
@@ -615,20 +767,20 @@ void InputManager::GetEyeViews(XrView* views, uint32_t viewCount) const
         }
     }
 
-    static bool loggedFov = false;
-    if (!loggedFov)
+    static std::atomic<bool> loggedFov{false};
+    if (!loggedFov.exchange(true))
     {
         spdlog::info("InputManager: Using {} FOV/IPD (L={:.2f} R={:.2f} U={:.2f} D={:.2f}, IPD={:.1f}mm)",
                       hasStreamingFov ? "streaming" : "default",
                       views[0].fov.angleLeft, views[0].fov.angleRight,
                       views[0].fov.angleUp, views[0].fov.angleDown,
                       ipd * 1000.0f);
-        loggedFov = true;
     }
 }
 
 XrSpaceVelocity InputManager::GetHeadVelocity() const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     oxr::protocol::TrackingPacket packet = {};
     if (trackingReceiver_ == nullptr || !trackingReceiver_->GetFreshPose(packet))
     {
@@ -642,6 +794,7 @@ XrSpaceVelocity InputManager::GetHeadVelocity() const
 
 bool InputManager::GetStageBounds(XrExtent2Df& bounds) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     bounds = {};
     oxr::protocol::TrackingPacket packet = {};
     if (trackingReceiver_ == nullptr || !trackingReceiver_->GetFreshPose(packet) ||
@@ -657,6 +810,7 @@ bool InputManager::GetStageBounds(XrExtent2Df& bounds) const
 
 XrPosef InputManager::GetControllerPose(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const glm::vec3& pos = (hand == Hand::Left) ? leftControllerPos_ : rightControllerPos_;
 
     glm::quat rot = (hand == Hand::Left) ? leftControllerRot_ : rightControllerRot_;
@@ -674,6 +828,7 @@ XrPosef InputManager::GetControllerPose(Hand hand) const
 
 XrPosef InputManager::GetControllerAimPose(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const glm::vec3& pos = (hand == Hand::Left) ? leftControllerAimPos_ : rightControllerAimPos_;
     glm::quat rot = (hand == Hand::Left) ? leftControllerAimRot_ : rightControllerAimRot_;
 
@@ -700,21 +855,25 @@ XrPosef InputManager::GetControllerAimPose(Hand hand) const
 
 float InputManager::GetGrabValue(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     return (hand == Hand::Left) ? leftGripValue_ : rightGripValue_;
 }
 
 bool InputManager::GetMenuClick() const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     return menuClick_;
 }
 
 float InputManager::GetTriggerValue(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     return (hand == Hand::Left) ? leftTrigger_ : rightTrigger_;
 }
 
 XrVector2f InputManager::GetThumbstickValue(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     return (hand == Hand::Left) ? leftThumbstick_ : rightThumbstick_;
 }
 
@@ -730,6 +889,7 @@ InputManager::AutomationHandState& InputManager::GetAutomationState(Hand hand)
 
 void InputManager::SetAutomationInteractionProfile(Hand hand, const std::string& interactionProfile, bool isActive)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     auto& automation = GetAutomationState(hand);
     automation.hasExplicitActivity = true;
     automation.isActive = isActive;
@@ -738,26 +898,31 @@ void InputManager::SetAutomationInteractionProfile(Hand hand, const std::string&
 
 void InputManager::SetAutomationBoolean(Hand hand, const std::string& componentPath, bool state)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     GetAutomationState(hand).boolStates[componentPath] = state;
 }
 
 void InputManager::SetAutomationFloat(Hand hand, const std::string& componentPath, float state)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     GetAutomationState(hand).floatStates[componentPath] = state;
 }
 
 void InputManager::SetAutomationVector2f(Hand hand, const std::string& componentPath, XrVector2f state)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     GetAutomationState(hand).vector2fStates[componentPath] = state;
 }
 
 void InputManager::SetAutomationPose(Hand hand, const std::string& componentPath, const XrPosef& pose)
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     GetAutomationState(hand).poseStates[componentPath] = pose;
 }
 
 bool InputManager::IsInputDeviceActive(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     if (automation.hasExplicitActivity)
     {
@@ -769,6 +934,7 @@ bool InputManager::IsInputDeviceActive(Hand hand) const
 
 bool InputManager::IsControllerTrackingActive(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (IsStreaming())
     {
         return streamingControllerActive_[HandIndex(hand)];
@@ -779,6 +945,7 @@ bool InputManager::IsControllerTrackingActive(Hand hand) const
 
 bool InputManager::IsHandTrackingActive(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (IsStreaming())
     {
         return streamingHands_[HandIndex(hand)].active;
@@ -789,12 +956,14 @@ bool InputManager::IsHandTrackingActive(Hand hand) const
 
 std::string InputManager::GetCurrentInteractionProfile(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const std::vector<std::string> candidates = GetCurrentInteractionProfileCandidates(hand);
     return candidates.empty() ? "" : candidates.front();
 }
 
 std::vector<std::string> InputManager::GetCurrentInteractionProfileCandidates(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     if (automation.hasExplicitActivity)
     {
@@ -834,6 +1003,7 @@ std::vector<std::string> InputManager::GetCurrentInteractionProfileCandidates(Ha
 
 std::vector<std::string> InputManager::GetActiveInteractionProfiles(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     std::vector<std::string> profiles;
     const std::string currentProfile = GetCurrentInteractionProfile(hand);
     AddProfileIfMissing(profiles, currentProfile);
@@ -869,6 +1039,7 @@ std::vector<std::string> InputManager::GetActiveInteractionProfiles(Hand hand) c
 
 bool InputManager::GetButtonClick(Hand hand, const std::string& componentPath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     auto boolIt = automation.boolStates.find(componentPath);
     if (boolIt != automation.boolStates.end())
@@ -961,6 +1132,7 @@ bool InputManager::GetButtonClick(Hand hand, const std::string& componentPath) c
 // The right hand has A, B, X, Y and menu; the left a four-way d-pad and view; both a bumper.
 bool InputManager::GetFrameControllerComponent(Hand hand, const std::string& componentPath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     using namespace oxr::protocol;
     const bool left = hand == Hand::Left;
     const size_t slash = componentPath.find('/');
@@ -1002,6 +1174,7 @@ bool InputManager::GetBooleanComponent(Hand hand, const std::string& componentPa
 bool InputManager::GetBooleanComponentForProfile(Hand hand, const std::string& componentPath,
                                                  const std::string& profilePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     auto boolIt = automation.boolStates.find(componentPath);
     if (boolIt != automation.boolStates.end())
@@ -1042,6 +1215,7 @@ float InputManager::GetFloatComponent(Hand hand, const std::string& componentPat
 float InputManager::GetFloatComponentForProfile(Hand hand, const std::string& componentPath,
                                                 const std::string& profilePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     auto floatIt = automation.floatStates.find(componentPath);
     if (floatIt != automation.floatStates.end())
@@ -1110,6 +1284,7 @@ XrVector2f InputManager::GetVector2fComponent(Hand hand, const std::string& comp
 XrVector2f InputManager::GetVector2fComponentForProfile(Hand hand, const std::string& componentPath,
                                                         const std::string& profilePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     auto vecIt = automation.vector2fStates.find(componentPath);
     if (vecIt != automation.vector2fStates.end())
@@ -1139,6 +1314,7 @@ XrPosef InputManager::GetPoseComponent(Hand hand, const std::string& componentPa
 XrPosef InputManager::GetPoseComponentForProfile(Hand hand, const std::string& componentPath,
                                                  const std::string& profilePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     auto poseIt = automation.poseStates.find(componentPath);
     if (poseIt != automation.poseStates.end())
@@ -1187,6 +1363,7 @@ XrPosef InputManager::GetPoseComponentForProfile(Hand hand, const std::string& c
 XrSpaceVelocity InputManager::GetPoseVelocityForProfile(Hand hand, const std::string& componentPath,
                                                        const std::string& profilePath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     const auto& automation = GetAutomationState(hand);
     if ((componentPath != "grip/pose" && componentPath != "aim/pose") ||
         automation.poseStates.contains(componentPath) ||
@@ -1238,12 +1415,19 @@ XrSpaceVelocity InputManager::GetPoseVelocityForProfile(Hand hand, const std::st
 
 float InputManager::GetTrackedPinchValue(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (!IsHandTrackingActive(hand))
     {
         return 0.0f;
     }
 
     const auto& handState = streamingHands_[HandIndex(hand)];
+    if (handState.hasJointOrientations &&
+        ((handState.validJointMask & (1u << XR_HAND_JOINT_THUMB_TIP_EXT)) == 0 ||
+         (handState.validJointMask & (1u << XR_HAND_JOINT_INDEX_TIP_EXT)) == 0))
+    {
+        return 0.0f;
+    }
     glm::vec3 thumbTip = JointVec3(handState, XR_HAND_JOINT_THUMB_TIP_EXT);
     glm::vec3 indexTip = JointVec3(handState, XR_HAND_JOINT_INDEX_TIP_EXT);
     float distance = glm::length(thumbTip - indexTip);
@@ -1256,12 +1440,18 @@ float InputManager::GetTrackedPinchValue(Hand hand) const
 
 float InputManager::GetTrackedGraspValue(Hand hand) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (!IsHandTrackingActive(hand))
     {
         return 0.0f;
     }
 
     const auto& handState = streamingHands_[HandIndex(hand)];
+    if (handState.hasJointOrientations &&
+        (handState.validJointMask & (1u << XR_HAND_JOINT_PALM_EXT)) == 0)
+    {
+        return 0.0f;
+    }
     glm::vec3 palm = JointVec3(handState, XR_HAND_JOINT_PALM_EXT);
     constexpr std::array<uint32_t, 4> FingerTips = {
         XR_HAND_JOINT_INDEX_TIP_EXT,
@@ -1271,44 +1461,65 @@ float InputManager::GetTrackedGraspValue(Hand hand) const
     };
 
     float total = 0.0f;
+    uint32_t validCount = 0;
     for (uint32_t joint : FingerTips)
     {
+        if (handState.hasJointOrientations && (handState.validJointMask & (1u << joint)) == 0)
+        {
+            continue;
+        }
         float distance = glm::length(JointVec3(handState, joint) - palm);
         constexpr float ClosedDistance = 0.035f;
         constexpr float OpenDistance = 0.110f;
         total += 1.0f - std::clamp((distance - ClosedDistance) / (OpenDistance - ClosedDistance),
                                    0.0f, 1.0f);
+        ++validCount;
     }
 
-    return total / static_cast<float>(FingerTips.size());
+    return validCount > 0 ? (total / static_cast<float>(validCount)) : 0.0f;
 }
 
 XrPosef InputManager::GetTrackedHandPose(Hand hand, const std::string& componentPath) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (!IsHandTrackingActive(hand))
     {
         return GetControllerPose(hand);
     }
 
     const auto& handState = streamingHands_[HandIndex(hand)];
-    glm::quat orientation = BuildTrackedHandOrientation(hand, handState);
+    const auto resolveJointOrientation = [&](uint32_t jointIndex) -> glm::quat {
+        if (handState.hasJointOrientations &&
+            (handState.validJointMask & (1u << jointIndex)) != 0)
+        {
+            return handState.orientations[jointIndex];
+        }
+        if (jointIndex == XR_HAND_JOINT_PALM_EXT)
+        {
+            return BuildTrackedHandOrientation(hand, handState);
+        }
+        return SynthesizeHandJointOrientations(hand, handState)[jointIndex];
+    };
 
     if (componentPath == "poke_ext/pose")
     {
-        return MakePose(JointVec3(handState, XR_HAND_JOINT_INDEX_TIP_EXT), orientation);
+        return MakePose(JointVec3(handState, XR_HAND_JOINT_INDEX_TIP_EXT),
+                        resolveJointOrientation(XR_HAND_JOINT_INDEX_TIP_EXT));
     }
+
+    const glm::quat palmOrientation = resolveJointOrientation(XR_HAND_JOINT_PALM_EXT);
     if (componentPath == "pinch_ext/pose")
     {
         glm::vec3 thumbTip = JointVec3(handState, XR_HAND_JOINT_THUMB_TIP_EXT);
         glm::vec3 indexTip = JointVec3(handState, XR_HAND_JOINT_INDEX_TIP_EXT);
-        return MakePose((thumbTip + indexTip) * 0.5f, orientation);
+        return MakePose((thumbTip + indexTip) * 0.5f, palmOrientation);
     }
     if (componentPath == "aim/pose")
     {
-        return MakePose(JointVec3(handState, XR_HAND_JOINT_INDEX_PROXIMAL_EXT), orientation);
+        return MakePose(JointVec3(handState, XR_HAND_JOINT_INDEX_PROXIMAL_EXT), palmOrientation);
     }
 
-    return MakePose(JointVec3(handState, XR_HAND_JOINT_PALM_EXT), orientation);
+    return MakePose(JointVec3(handState, XR_HAND_JOINT_PALM_EXT), palmOrientation);
 }
 
 void InputManager::GenerateHandJoints(Hand hand, const glm::vec3& palmPos, const glm::quat& palmRot,
@@ -1376,6 +1587,7 @@ void InputManager::GenerateHandJoints(Hand hand, const glm::vec3& palmPos, const
 
 void InputManager::GetHandJointLocations(Hand hand, XrHandJointLocationEXT* joints, uint32_t jointCount) const
 {
+    std::lock_guard<std::recursive_mutex> lock(stateMutex_);
     if (IsStreaming() && IsHandTrackingActive(hand) &&
         jointCount >= oxr::protocol::HAND_JOINT_COUNT)
     {
@@ -1384,12 +1596,39 @@ void InputManager::GetHandJointLocations(Hand hand, XrHandJointLocationEXT* join
                                                     XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT |
                                                     XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
         const auto& handState = streamingHands_[HandIndex(hand)];
-        glm::quat orientation = BuildTrackedHandOrientation(hand, handState);
+        if (handState.hasJointOrientations)
+        {
+            for (uint32_t i = 0; i < oxr::protocol::HAND_JOINT_COUNT; ++i)
+            {
+                const glm::vec4& joint = handState.joints[i];
+                const bool jointValid =
+                    (handState.validJointMask & (1u << i)) != 0 &&
+                    std::isfinite(joint.x) && std::isfinite(joint.y) &&
+                    std::isfinite(joint.z) && std::isfinite(joint.w);
+                if (jointValid)
+                {
+                    joints[i].locationFlags = validFlags;
+                    joints[i].pose = MakePose(glm::vec3(joint.x, joint.y, joint.z),
+                                              handState.orientations[i]);
+                    joints[i].radius = joint.w;
+                }
+                else
+                {
+                    joints[i].locationFlags = 0;
+                    joints[i].pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+                    joints[i].pose.position = {0.0f, 0.0f, 0.0f};
+                    joints[i].radius = 0.0f;
+                }
+            }
+            return;
+        }
+
+        const auto orientations = SynthesizeHandJointOrientations(hand, handState);
         for (uint32_t i = 0; i < oxr::protocol::HAND_JOINT_COUNT; ++i)
         {
             const glm::vec4& joint = handState.joints[i];
             joints[i].locationFlags = validFlags;
-            joints[i].pose = MakePose(glm::vec3(joint.x, joint.y, joint.z), orientation);
+            joints[i].pose = MakePose(glm::vec3(joint.x, joint.y, joint.z), orientations[i]);
             joints[i].radius = joint.w;
         }
         return;
