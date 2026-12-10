@@ -1183,6 +1183,23 @@ struct HomeAdbStatus: Equatable, Sendable {
         return executablePath != Self.nativeUsb.executablePath
     }
 
+    nonisolated static func resolve(
+        nativeUsbAvailable: Bool,
+        serverAvailable: Bool,
+        executablePath: String?
+    ) -> HomeAdbStatus {
+        if serverAvailable {
+            return .nativeServer
+        }
+        if let executablePath, !executablePath.isEmpty {
+            return .available(at: executablePath)
+        }
+        if nativeUsbAvailable {
+            return .nativeUsb
+        }
+        return .missing
+    }
+
     nonisolated static var unknown: HomeAdbStatus {
         HomeAdbStatus(
             executablePath: nil,
@@ -2500,16 +2517,14 @@ enum QuestUsbBridge {
             return .invalidCustomPath(custom)
         }
 
-        if AdbUsbBridge.isAvailable() {
-            return .nativeUsb
-        }
-        if AdbServerBridge.isAvailable() {
-            return .nativeServer
-        }
-        if let path = resolveAdbExecutablePath() {
-            return .available(at: path)
-        }
-        return .missing
+        let serverAvailable = AdbServerBridge.isAvailable()
+        let executablePath = serverAvailable ? nil : resolveAdbExecutablePath()
+        let nativeUsbAvailable = (serverAvailable || executablePath != nil) ? false : AdbUsbBridge.isAvailable()
+        return HomeAdbStatus.resolve(
+            nativeUsbAvailable: nativeUsbAvailable,
+            serverAvailable: serverAvailable,
+            executablePath: executablePath
+        )
     }
 
     nonisolated static func resolveAdbExecutablePath(
