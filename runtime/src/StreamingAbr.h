@@ -46,7 +46,7 @@ struct Decision
     State state = State::Stable;
     uint32_t targetBitrateMbps = 0;
     bool bitrateChanged = false;
-    std::string profile = "balanced";
+    std::string profile = "bitrate_only";
     float targetResolutionScale = 1.0f;
 };
 
@@ -96,31 +96,45 @@ class Controller
 public:
     void Reset(Mode mode, uint32_t currentBitrateMbps, uint32_t maxBitrateMbps,
                float configuredResolutionScale = 1.0f,
-               float minimumResolutionScale = 0.5f)
+               float minimumResolutionScale = 0.5f,
+               bool liveReconfigureSupported = true)
     {
         mode_ = mode;
-        maxBitrateMbps_ = std::max(maxBitrateMbps, kMinBitrateMbps);
-        currentBitrateMbps_ = std::clamp(currentBitrateMbps, kMinBitrateMbps, maxBitrateMbps_);
+        maxBitrateMbps_ = std::max(maxBitrateMbps, kAbsoluteMinBitrateMbps);
+        minBitrateMbps_ = std::min(
+            kMinBitrateMbps,
+            std::max(kAbsoluteMinBitrateMbps, maxBitrateMbps_ / 2u));
+        currentBitrateMbps_ = std::clamp(currentBitrateMbps, minBitrateMbps_, maxBitrateMbps_);
         configuredResolutionScale_ = std::clamp(configuredResolutionScale, 0.25f, 1.0f);
         minimumResolutionScale_ = std::clamp(minimumResolutionScale, 0.25f, configuredResolutionScale_);
+        liveReconfigureSupported_ = liveReconfigureSupported;
         state_ = State::Stable;
+        resolutionTier_ = ResolutionTier::Full;
         stableWindows_ = 0;
         minimumProfileHoldWindows_ = 0;
-        profile_ = "balanced";
+        profile_ = ProfileNameForTier(resolutionTier_);
         samples_.clear();
     }
+
+    const std::string& CurrentProfile() const { return profile_; }
+    float ConfiguredResolutionScale() const { return configuredResolutionScale_; }
+    float MinimumResolutionScale() const { return minimumResolutionScale_; }
 
     Decision Update(const Sample& sample)
     {
         Decision decision = {};
         decision.targetBitrateMbps = currentBitrateMbps_;
         decision.profile = profile_;
-        decision.targetResolutionScale = ProfileResolutionScale(profile_);
+        decision.targetResolutionScale = TierResolutionScale(resolutionTier_);
 
         if (mode_ == Mode::Off)
         {
             state_ = State::Stable;
+            resolutionTier_ = ResolutionTier::Full;
+            minimumProfileHoldWindows_ = 0;
+            profile_ = ProfileNameForTier(resolutionTier_);
             decision.state = state_;
+            decision.profile = profile_;
             decision.targetResolutionScale = configuredResolutionScale_;
             return decision;
         }
@@ -176,8 +190,8 @@ public:
         state_ = immediateRecovery ? State::Recovery : (constrained ? State::Constrained : State::Stable);
 
         const uint32_t minBitrateForLink = sample.isUsbTransport
-            ? std::min(maxBitrateMbps_, std::max(kMinBitrateMbps, maxBitrateMbps_ / 2u))
-            : kMinBitrateMbps;
+            ? std::min(maxBitrateMbps_, std::max(minBitrateMbps_, maxBitrateMbps_ / 2u))
+            : minBitrateMbps_;
 
         uint32_t nextBitrate = currentBitrateMbps_;
         if (state_ == State::Recovery || state_ == State::Constrained)
@@ -185,14 +199,9 @@ public:
             stableWindows_ = 0;
             const uint32_t numerator = state_ == State::Recovery ? 80u : 90u;
             nextBitrate = std::max(currentBitrateMbps_ * numerator / 100u, minBitrateForLink);
-            minimumProfileHoldWindows_ = std::max(minimumProfileHoldWindows_, kMinimumProfileHoldWindows);
         }
         else
         {
-            if (minimumProfileHoldWindows_ > 0)
-            {
-                minimumProfileHoldWindows_--;
-            }
             stableWindows_++;
             if (stableWindows_ >= kStableWindowsBeforeIncrease &&
                 currentBitrateMbps_ < maxBitrateMbps_)
@@ -209,15 +218,25 @@ public:
             decision.bitrateChanged = true;
         }
 
+        UpdateResolutionTier();
+
         decision.targetBitrateMbps = currentBitrateMbps_;
         decision.state = state_;
-        decision.profile = SelectProfile(averageFrameAgeMs, averageReprojectedFrames);
-        decision.targetResolutionScale = ProfileResolutionScale(decision.profile);
+        decision.profile = profile_;
+        decision.targetResolutionScale = TierResolutionScale(resolutionTier_);
         return decision;
     }
 
 private:
+    enum class ResolutionTier : uint8_t
+    {
+        Full = 0,
+        Reduced = 1,
+        Minimum = 2,
+    };
+
     static constexpr size_t kWindowSize = 5;
+    static constexpr uint32_t kAbsoluteMinBitrateMbps = 1;
     static constexpr uint32_t kMinBitrateMbps = 10;
     static constexpr uint32_t kStableWindowsBeforeIncrease = 5;
     static constexpr uint32_t kMinimumProfileHoldWindows = 4;
@@ -280,62 +299,104 @@ private:
         return total / static_cast<float>(samples_.size());
     }
 
-    std::string SelectProfile(float averageFrameAgeMs, float averageReprojectedFrames)
+    bool CanScaleResolution() const
     {
-        if (mode_ != Mode::Full)
+        return mode_ == Mode::Full &&
+               liveReconfigureSupported_ &&
+               configuredResolutionScale_ > minimumResolutionScale_ + 0.001f;
+    }
+
+    void UpdateResolutionTier()
+    {
+        if (!CanScaleResolution())
         {
-            profile_ = "bitrate";
-            return profile_;
+            resolutionTier_ = ResolutionTier::Full;
+            minimumProfileHoldWindows_ = 0;
+            profile_ = ProfileNameForTier(resolutionTier_);
+            return;
         }
 
         if (state_ == State::Recovery)
         {
-            profile_ = "wifi_smooth";
-            return profile_;
+            resolutionTier_ = ResolutionTier::Minimum;
+            minimumProfileHoldWindows_ = kMinimumProfileHoldWindows;
         }
-        if (state_ == State::Constrained)
+        else if (state_ == State::Constrained)
         {
-            profile_ = "smooth";
-            return profile_;
+            if (resolutionTier_ == ResolutionTier::Full)
+            {
+                resolutionTier_ = ResolutionTier::Reduced;
+            }
+            minimumProfileHoldWindows_ = kMinimumProfileHoldWindows;
         }
-        if (minimumProfileHoldWindows_ == 0 &&
-            averageFrameAgeMs < 30.0f &&
-            averageReprojectedFrames < 1.0f &&
-            currentBitrateMbps_ >= maxBitrateMbps_ * 9u / 10u)
+        else if (resolutionTier_ != ResolutionTier::Full)
         {
-            profile_ = "quality";
-            return profile_;
+            if (minimumProfileHoldWindows_ > 0)
+            {
+                minimumProfileHoldWindows_--;
+            }
+            else if (resolutionTier_ == ResolutionTier::Minimum)
+            {
+                resolutionTier_ = ResolutionTier::Reduced;
+                minimumProfileHoldWindows_ = kMinimumProfileHoldWindows;
+            }
+            else
+            {
+                resolutionTier_ = ResolutionTier::Full;
+            }
         }
-        profile_ = "balanced";
-        return profile_;
+
+        profile_ = ProfileNameForTier(resolutionTier_);
     }
 
-    float ProfileResolutionScale(const std::string& profile) const
+    std::string ProfileNameForTier(ResolutionTier tier) const
     {
-        if (mode_ != Mode::Full)
+        if (mode_ != Mode::Full || !liveReconfigureSupported_)
+        {
+            return "bitrate_only";
+        }
+        switch (tier)
+        {
+            case ResolutionTier::Minimum:
+                return "minimum";
+            case ResolutionTier::Reduced:
+                return "reduced";
+            case ResolutionTier::Full:
+            default:
+                return "full";
+        }
+    }
+
+    float TierResolutionScale(ResolutionTier tier) const
+    {
+        if (mode_ != Mode::Full || !liveReconfigureSupported_)
         {
             return configuredResolutionScale_;
         }
-        if (profile == "wifi_smooth")
+        switch (tier)
         {
-            return std::max(minimumResolutionScale_, configuredResolutionScale_ * 0.70f);
+            case ResolutionTier::Minimum:
+                return minimumResolutionScale_;
+            case ResolutionTier::Reduced:
+                return 0.5f * (configuredResolutionScale_ + minimumResolutionScale_);
+            case ResolutionTier::Full:
+            default:
+                return configuredResolutionScale_;
         }
-        if (profile == "smooth")
-        {
-            return std::max(minimumResolutionScale_, configuredResolutionScale_ * 0.85f);
-        }
-        return configuredResolutionScale_;
     }
 
     Mode mode_ = Mode::Bitrate;
     State state_ = State::Stable;
+    ResolutionTier resolutionTier_ = ResolutionTier::Full;
     uint32_t currentBitrateMbps_ = 50;
     uint32_t maxBitrateMbps_ = 50;
+    uint32_t minBitrateMbps_ = kMinBitrateMbps;
     float configuredResolutionScale_ = 1.0f;
     float minimumResolutionScale_ = 0.5f;
+    bool liveReconfigureSupported_ = true;
     uint32_t stableWindows_ = 0;
     uint32_t minimumProfileHoldWindows_ = 0;
-    std::string profile_ = "balanced";
+    std::string profile_ = "bitrate_only";
     std::deque<Sample> samples_;
 };
 

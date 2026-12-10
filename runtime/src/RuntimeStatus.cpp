@@ -153,6 +153,7 @@ void WriteStreamingStats(std::ofstream& file, const RuntimeStatus::StreamingStat
     file << "    \"encoded_height\": " << stats.encodedHeight << ",\n";
     file << "    \"video_codec\": \"" << JsonEscape(stats.videoCodec) << "\",\n";
     file << "    \"encoder_preset\": \"" << JsonEscape(stats.encoderPreset) << "\",\n";
+    file << "    \"encoder_10bit_active\": " << (stats.encoder10BitActive ? "true" : "false") << ",\n";
     file << "    \"foveated_encoding_preset\": \"" << JsonEscape(stats.foveatedEncodingPreset) << "\",\n";
     file << "    \"foveated_encoding_requested_preset\": \"" << JsonEscape(stats.foveatedEncodingRequestedPreset) << "\",\n";
     file << "    \"foveated_encoding_status\": \"" << JsonEscape(stats.foveatedEncodingStatus) << "\",\n";

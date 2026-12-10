@@ -442,3 +442,49 @@ TEST_CASE("Send pacing preserves valid settings after malformed numbers", "[conf
         CHECK(values.sendPacingKeyframeMs == 8.0f);
     }
 }
+
+TEST_CASE("Config parser clamps dynamic_resolution_min_scale to resolution_scale", "[config]")
+{
+    {
+        std::istringstream input(R"TOML(
+[streaming]
+resolution_scale = 0.50
+dynamic_resolution_min_scale = 0.85
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.resolutionScale == 0.50f);
+        CHECK(values.dynamicResolutionMinScale == 0.50f);
+    }
+    {
+        // Order independent: min scale appearing before resolution_scale still clamps.
+        std::istringstream input(R"TOML(
+[streaming]
+dynamic_resolution_min_scale = 0.90
+resolution_scale = 0.45
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.resolutionScale == 0.45f);
+        CHECK(values.dynamicResolutionMinScale == 0.45f);
+    }
+    {
+        // Omitting dynamic_resolution_min_scale clamps default 0.50 down to resolution_scale.
+        std::istringstream input(R"TOML(
+[streaming]
+resolution_scale = 0.40
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.resolutionScale == 0.40f);
+        CHECK(values.dynamicResolutionMinScale == 0.40f);
+    }
+    {
+        // Valid pair where min <= scale is preserved unchanged.
+        std::istringstream input(R"TOML(
+[streaming]
+resolution_scale = 0.75
+dynamic_resolution_min_scale = 0.50
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.resolutionScale == 0.75f);
+        CHECK(values.dynamicResolutionMinScale == 0.50f);
+    }
+}

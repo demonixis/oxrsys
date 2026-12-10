@@ -82,50 +82,6 @@ size_t BoundedStringLength(const char* value, size_t capacity)
     return length;
 }
 
-oxr::protocol::FoveationPreset ParseFoveationPreset(const std::string& value)
-{
-    if (value == "light")
-    {
-        return oxr::protocol::FoveationPreset::Light;
-    }
-    // medium_plus travels as Medium: clients read the centre/edge parameters the
-    // announce carries, and need only a non-Off preset.
-    if (value == "medium" || value == "medium_plus")
-    {
-        return oxr::protocol::FoveationPreset::Medium;
-    }
-    if (value == "high")
-    {
-        return oxr::protocol::FoveationPreset::High;
-    }
-    return oxr::protocol::FoveationPreset::Off;
-}
-
-// The parameters for a configured preset name. medium_plus is centre 0.50x0.45,
-// edges 4x5: 2752x1216 for 2160x2160 eyes, 17 % more pixels than medium. On the
-// M5 Pro low-latency encoder it measured +0.7 ms per frame over medium (sparse
-// bench, 2026-10-18); whether it holds 90 Hz live is not yet measured.
-oxr::protocol::FoveationPresetParameters FoveationParametersForConfig(const std::string& value)
-{
-    if (value == "medium_plus")
-    {
-        return oxr::protocol::MediumPlusParameters();
-    }
-    return oxr::protocol::ParametersForPreset(ParseFoveationPreset(value));
-}
-
-oxr::protocol::FoveationLayout ConfiguredFoveationLayout(uint32_t targetEyeWidth,
-                                                         uint32_t targetEyeHeight,
-                                                         oxr::protocol::FoveationPreset preset,
-                                                         const std::string& configPreset)
-{
-    return oxr::protocol::CalculateFoveationLayout(
-        targetEyeWidth, targetEyeHeight, preset,
-        preset == oxr::protocol::FoveationPreset::Off
-            ? oxr::protocol::ParametersForPreset(preset)
-            : FoveationParametersForConfig(configPreset));
-}
-
 oxr::protocol::ClientFoveationPreset ParseClientFoveationPreset(const std::string& value)
 {
     if (value == "light")
@@ -201,87 +157,6 @@ const char* VideoCodecName(oxr::protocol::VideoCodec codec)
         default:
             return "h265";
     }
-}
-
-bool IsGraphicsContextValid(const GraphicsContext& context);
-
-struct StreamLayout
-{
-    float resolutionScale = 1.0f;
-    uint32_t scaledWidth = 0;
-    uint32_t scaledHeight = 0;
-    uint32_t encodedWidth = 0;
-    uint32_t encodedHeight = 0;
-    uint32_t foveatedTargetEyeWidth = 0;
-    uint32_t foveatedTargetEyeHeight = 0;
-    bool foveatedEncodingActive = false;
-    oxr::protocol::FoveationLayout foveationLayout = {};
-    oxr::protocol::FoveationPreset foveationPreset = oxr::protocol::FoveationPreset::Off;
-};
-
-StreamLayout BuildStreamLayout(uint32_t renderWidth,
-                               uint32_t renderHeight,
-                               float requestedScale,
-                               const ConfigValues& config,
-                               const GraphicsContext& graphicsContext)
-{
-    StreamLayout layout = {};
-    layout.resolutionScale = std::clamp(requestedScale, 0.25f, 1.0f);
-    layout.scaledWidth = static_cast<uint32_t>(renderWidth * layout.resolutionScale);
-    layout.scaledHeight = static_cast<uint32_t>(renderHeight * layout.resolutionScale);
-    layout.scaledWidth = std::max((layout.scaledWidth + 15) & ~15u, 16u);
-    layout.scaledHeight = std::max((layout.scaledHeight + 15) & ~15u, 16u);
-    layout.encodedWidth = layout.scaledWidth * 2;
-    layout.encodedHeight = layout.scaledHeight;
-    layout.foveatedTargetEyeWidth = layout.scaledWidth;
-    layout.foveatedTargetEyeHeight = layout.scaledHeight;
-
-    layout.foveationPreset = ParseFoveationPreset(config.foveatedEncodingPreset);
-    if (layout.foveationPreset != oxr::protocol::FoveationPreset::Off &&
-        PlatformSupportsFoveatedEncoding() &&
-        IsGraphicsContextValid(graphicsContext) &&
-        VideoEncoder::SupportsFoveatedEncoding(graphicsContext))
-    {
-        const bool unscaledFoveationTarget =
-            std::fabs(layout.resolutionScale - 1.0f) <= 0.001f;
-        layout.foveatedTargetEyeWidth =
-            unscaledFoveationTarget ? renderWidth : layout.scaledWidth;
-        layout.foveatedTargetEyeHeight =
-            unscaledFoveationTarget ? renderHeight : layout.scaledHeight;
-        layout.foveationLayout = ConfiguredFoveationLayout(
-            layout.foveatedTargetEyeWidth,
-            layout.foveatedTargetEyeHeight,
-            layout.foveationPreset,
-            config.foveatedEncodingPreset);
-        if (unscaledFoveationTarget &&
-            oxr::protocol::IsFoveatedEncodingLayoutUsable(
-                layout.foveationLayout, renderWidth, renderHeight))
-        {
-            layout.encodedWidth = layout.foveationLayout.optimizedEyeWidth * 2;
-            layout.encodedHeight = layout.foveationLayout.optimizedEyeHeight;
-            layout.foveatedEncodingActive = layout.encodedWidth < renderWidth * 2 ||
-                                            layout.encodedHeight < renderHeight;
-        }
-        else
-        {
-            layout.foveatedTargetEyeWidth = layout.scaledWidth;
-            layout.foveatedTargetEyeHeight = layout.scaledHeight;
-            layout.foveationLayout = oxr::protocol::CalculateFoveationLayout(
-                layout.foveatedTargetEyeWidth,
-                layout.foveatedTargetEyeHeight,
-                oxr::protocol::FoveationPreset::Off);
-        }
-    }
-    else
-    {
-        layout.foveationPreset = oxr::protocol::FoveationPreset::Off;
-        layout.foveationLayout = oxr::protocol::CalculateFoveationLayout(
-            layout.foveatedTargetEyeWidth,
-            layout.foveatedTargetEyeHeight,
-            oxr::protocol::FoveationPreset::Off);
-    }
-
-    return layout;
 }
 
 VideoEncoder::FoveationSettings BuildEncoderFoveationSettings(
@@ -622,24 +497,14 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     wifiEnabled_ = config.streamingTransport != "usb_adb";
     // usb_ncm runs the WiFi UDP path over the USB network link.
     usbAdbEnabled_ = config.streamingTransport != "wifi" && config.streamingTransport != "usb_ncm";
-    StreamLayout streamLayout = BuildStreamLayout(
-        renderWidth, renderHeight, config.resolutionScale, config, graphicsContext_);
-    {
-        std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
-        streamLayout_.activeResolutionScale = streamLayout.resolutionScale;
-        streamLayout_.scaledWidth = streamLayout.scaledWidth;
-        streamLayout_.scaledHeight = streamLayout.scaledHeight;
-        streamLayout_.encodedWidth = streamLayout.encodedWidth;
-        streamLayout_.encodedHeight = streamLayout.encodedHeight;
-        streamLayout_.foveatedTargetEyeWidth = streamLayout.foveatedTargetEyeWidth;
-        streamLayout_.foveatedTargetEyeHeight = streamLayout.foveatedTargetEyeHeight;
-        streamLayout_.foveatedEncodingActive = streamLayout.foveatedEncodingActive;
-        streamLayout_.foveation = oxrsys::streaming_foveation::TakeSnapshot(
-            streamLayout.foveatedEncodingActive, streamLayout.foveationPreset,
-            streamLayout.foveationLayout);
-        streamLayout_.streamConfigSequence = 0;
-    }
+    foveatedEncodingSupported_ =
+        PlatformSupportsFoveatedEncoding() &&
+        IsGraphicsContextValid(graphicsContext_) &&
+        VideoEncoder::SupportsFoveatedEncoding(graphicsContext_);
+    const StreamLayout streamLayout = ResetStreamLayoutFromConfig(config);
+    SetActiveSessionConfig({});
     clientFoveatedEncodingActive_.store(false);
+    tenBitEncodingRequested_.store(false);
     tenBitEncodingActive_.store(false);
     packedAlphaActive_.store(false);
     clientSupportsFoveatedEncoding_.store(false);
@@ -655,14 +520,11 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
         ResetPendingStreamConfigLocked();
     }
 
-    if (streamLayout.foveationPreset != oxr::protocol::FoveationPreset::Off &&
+    if (oxrsys::streaming_layout::ParseFoveationPreset(config.foveatedEncodingPreset) !=
+            oxr::protocol::FoveationPreset::Off &&
         !streamLayout.foveatedEncodingActive)
     {
-        const bool unavailable =
-            !PlatformSupportsFoveatedEncoding() ||
-            !IsGraphicsContextValid(graphicsContext_) ||
-            !VideoEncoder::SupportsFoveatedEncoding(graphicsContext_);
-        if (unavailable)
+        if (!foveatedEncodingSupported_)
         {
             spdlog::warn("StreamingServer: foveated encoding preset '{}' is configured but unavailable; advertising normal video",
                          config.foveatedEncodingPreset);
@@ -880,8 +742,6 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
 
 void StreamingServer::BroadcastThread()
 {
-    oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
-
     // Beacon to the subnet broadcast and to loopback: macOS does not loop a
     // 255.255.255.255 broadcast back to local listeners, so a same-machine
     // client (e.g. the simulator) needs the explicit loopback copy.
@@ -899,6 +759,8 @@ void StreamingServer::BroadcastThread()
 
     while (running_.load() && state_.load() == State::Broadcasting)
     {
+        ResetStreamLayoutIfBroadcasting();
+        const oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
         for (const sockaddr_in& target : targets)
         {
             oxrsys::runtime_socket::SendTo(broadcastSocket_,
@@ -916,6 +778,46 @@ void StreamingServer::BroadcastThread()
     }
 
     spdlog::info("StreamingServer: Broadcast thread ended");
+}
+
+StreamingServer::StreamLayout StreamingServer::ResetStreamLayoutFromConfig(const ConfigValues& config)
+{
+    const StreamLayout layout = oxrsys::streaming_layout::CalculateStreamLayout(
+        renderWidth_, renderHeight_, config.resolutionScale,
+        config.foveatedEncodingPreset, foveatedEncodingSupported_);
+    std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
+    streamLayout_ = oxrsys::streaming_layout::MakeStreamLayoutState(layout, 0);
+    return layout;
+}
+
+void StreamingServer::ResetStreamLayoutIfBroadcasting()
+{
+    if (state_.load() != State::Broadcasting)
+    {
+        return;
+    }
+    const ConfigValues config = Config::Get().GetValues();
+    const StreamLayout layout = oxrsys::streaming_layout::CalculateStreamLayout(
+        renderWidth_, renderHeight_, config.resolutionScale,
+        config.foveatedEncodingPreset, foveatedEncodingSupported_);
+    std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
+    if (state_.load() != State::Broadcasting)
+    {
+        return;
+    }
+    streamLayout_ = oxrsys::streaming_layout::MakeStreamLayoutState(layout, 0);
+}
+
+void StreamingServer::SetActiveSessionConfig(const ActiveSessionConfig& config)
+{
+    std::lock_guard<std::mutex> lock(activeSessionConfigMutex_);
+    activeSessionConfig_ = config;
+}
+
+StreamingServer::ActiveSessionConfig StreamingServer::GetActiveSessionConfig() const
+{
+    std::lock_guard<std::mutex> lock(activeSessionConfigMutex_);
+    return activeSessionConfig_;
 }
 
 StreamingServer::StreamLayoutState StreamingServer::GetStreamLayoutState() const
@@ -1025,6 +927,7 @@ void StreamingServer::ControlThread()
             // ClientConnect handshake still selects codecs, capabilities, and stream state.
             if (wifiEnabled_ && state_.load() == State::Broadcasting)
             {
+                ResetStreamLayoutIfBroadcasting();
                 const oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(false);
                 oxrsys::runtime_socket::SendTo(controlSocket_,
                                                &announce,
@@ -1156,6 +1059,7 @@ void StreamingServer::TcpControlThread()
             tcpControlClientSocket_ = clientSocket;
         }
 
+        ResetStreamLayoutIfBroadcasting();
         oxr::protocol::ServerAnnounce announce = BuildServerAnnounce(true);
         if (!SendTcpRecord(clientSocket, oxr::protocol::TcpRecordType::ServerAnnounce,
                            &announce, sizeof(announce)))
@@ -1432,7 +1336,7 @@ void StreamingServer::EncodeThread()
                     BuildEncoderFoveationSettings(useFoveatedEncoding, layoutState.foveation.layout);
                 foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
                 newEncoder->SetFoveationSettings(foveationSettings);
-                newEncoder->SetTenBitEncoding(tenBitEncodingActive_.load());
+                newEncoder->SetTenBitEncoding(tenBitEncodingRequested_.load());
                 newEncoder->SetPackedAlpha(true);
                 const uint32_t bitrateMbps = currentBitrateMbps_.load();
                 const oxr::protocol::VideoCodec codec = activeVideoCodec_.load();
@@ -1449,6 +1353,7 @@ void StreamingServer::EncodeThread()
                             encoder_.reset();
                             RenewCallbackAccess();
                             encoder_ = std::move(newEncoder);
+                            tenBitEncodingActive_.store(encoder_->IsTenBitActive());
                             packedAlphaActive_.store(true);
                             spdlog::info("StreamingServer: enabled packed alpha on first alpha-blend frame");
                         }
@@ -1608,6 +1513,9 @@ void StreamingServer::EncodeThread()
                     }
 
                     const StreamLayoutState layoutState = server->GetStreamLayoutState();
+                    const ActiveSessionConfig sessionConfig = server->GetActiveSessionConfig();
+                    const bool tenBitActive = encoder->IsTenBitActive();
+                    server->tenBitEncodingActive_.store(tenBitActive);
                     const bool liveReconfigureReady =
                         oxrsys::streaming_reconfigure::AllowsLiveReconfigure(
                             server->clientUsesUsbAdb_.load(),
@@ -1623,14 +1531,15 @@ void StreamingServer::EncodeThread()
                     stats.encodedHeight = layoutState.encodedHeight;
                     stats.videoCodec = VideoCodecName(server->activeVideoCodec_.load());
                     stats.encoderPreset = config.encoderPreset;
+                    stats.encoder10BitActive = tenBitActive;
                     const bool foveatedEncodingActive =
                         server->clientFoveatedEncodingActive_.load();
                     stats.foveatedEncodingPreset = foveatedEncodingActive
-                        ? config.foveatedEncodingPreset
+                        ? sessionConfig.foveatedEncodingPreset
                         : "off";
-                    stats.foveatedEncodingRequestedPreset = config.foveatedEncodingPreset;
+                    stats.foveatedEncodingRequestedPreset = sessionConfig.foveatedEncodingPreset;
                     stats.foveatedEncodingActive = foveatedEncodingActive;
-                    if (config.foveatedEncodingPreset == "off")
+                    if (sessionConfig.foveatedEncodingPreset == "off")
                     {
                         stats.foveatedEncodingStatus = "off";
                     }
@@ -1663,7 +1572,7 @@ void StreamingServer::EncodeThread()
                     stats.abrState = abrStateName;
                     stats.abrProfile = abrProfileName;
                     stats.resolutionScale = layoutState.activeResolutionScale;
-                    stats.dynamicResolutionMinScale = config.dynamicResolutionMinScale;
+                    stats.dynamicResolutionMinScale = sessionConfig.dynamicResolutionMinScale;
                     stats.streamReconfigure = liveReconfigureReady;
                     stats.streamConfigSequence = layoutState.streamConfigSequence;
                     stats.passthroughEnabled = config.passthroughEnabled;
@@ -1944,19 +1853,23 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
                 submittedFramesTotalForAbr_.store(0);
-                abrController_.Reset(oxrsys::streaming_abr::ParseMode(config.abrMode),
-                                     bitrateMbps,
-                                     bitrateMbps,
-                                     config.resolutionScale,
-                                     config.dynamicResolutionMinScale);
                 {
-                    std::lock_guard<std::mutex> abrLock(abrStateMutex_);
-                    abrModeName_ = oxrsys::streaming_abr::ToString(
-                        oxrsys::streaming_abr::ParseMode(config.abrMode));
-                    abrStateName_ = "stable";
-                    abrProfileName_ = config.abrMode == "full" ? "balanced" : "bitrate";
+                    std::lock_guard<std::mutex> streamConfigLock(streamConfigMutex_);
+                    ResetPendingStreamConfigLocked();
                 }
-                const StreamLayoutState layoutState = GetStreamLayoutState();
+                const oxrsys::streaming_layout::SessionConfigSnapshot sessionSnapshot =
+                    oxrsys::streaming_layout::BuildSessionSnapshot(
+                        renderWidth_, renderHeight_,
+                        config.resolutionScale, config.dynamicResolutionMinScale,
+                        config.abrMode, config.foveatedEncodingPreset,
+                        config.clientUpscaling, foveatedEncodingSupported_,
+                        /*reliableControlTransport=*/false,
+                        clientSupportsStreamReconfigure_.load());
+                {
+                    std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
+                    streamLayout_ = sessionSnapshot.layoutState;
+                }
+                const StreamLayoutState& layoutState = sessionSnapshot.layoutState;
                 const oxr::protocol::FoveationLayout& layout = layoutState.foveation.layout;
                 const bool clientSupportsFoveatedEncoding =
                     HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_FOVEATED_ENCODING);
@@ -1968,6 +1881,29 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 const bool useFoveatedEncoding =
                     layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding;
                 clientFoveatedEncodingActive_.store(useFoveatedEncoding);
+
+                ActiveSessionConfig sessionConfig = {};
+                sessionConfig.abrMode = sessionSnapshot.abrMode;
+                sessionConfig.resolutionScale = sessionSnapshot.resolutionScale;
+                sessionConfig.dynamicResolutionMinScale = sessionSnapshot.dynamicResolutionMinScale;
+                sessionConfig.foveatedEncodingPreset = sessionSnapshot.foveatedEncodingPreset;
+                sessionConfig.clientUpscaling = sessionSnapshot.clientUpscaling;
+                sessionConfig.baselineEncodedPixels = sessionSnapshot.baselineEncodedPixels;
+                SetActiveSessionConfig(sessionConfig);
+
+                abrController_.Reset(sessionConfig.abrMode,
+                                     bitrateMbps,
+                                     bitrateMbps,
+                                     sessionConfig.resolutionScale,
+                                     sessionConfig.dynamicResolutionMinScale,
+                                     sessionSnapshot.liveReconfigureAllowed);
+                {
+                    std::lock_guard<std::mutex> abrLock(abrStateMutex_);
+                    abrModeName_ = oxrsys::streaming_abr::ToString(sessionConfig.abrMode);
+                    abrStateName_ = "stable";
+                    abrProfileName_ = abrController_.CurrentProfile();
+                }
+
                 VideoEncoder::FoveationSettings foveationSettings =
                     BuildEncoderFoveationSettings(useFoveatedEncoding, layout);
                 foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
@@ -1979,12 +1915,12 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 }
                 for (const oxr::protocol::VideoCodec selectedCodec : codecCandidates)
                 {
-                    const bool useTenBit = backendCapabilities.supportsTenBitH265 &&
+                    const bool requestTenBit = backendCapabilities.supportsTenBitH265 &&
                         config.encoder10Bit &&
                         selectedCodec == oxr::protocol::VideoCodec::H265 &&
                         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_TEN_BIT_ENCODING);
-                    tenBitEncodingActive_.store(useTenBit);
-                    encoder_->SetTenBitEncoding(useTenBit);
+                    tenBitEncodingRequested_.store(requestTenBit);
+                    encoder_->SetTenBitEncoding(requestTenBit);
                     const bool usePackedAlpha = oxrsys::runtime::ShouldEnablePackedAlpha(
                         config.passthroughEnabled,
                         config.appAlphaBlendPassthrough,
@@ -1995,6 +1931,8 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                     if (encoder_->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, negotiatedRefresh,
                                              bitrateMbps, graphicsContext_, selectedCodec))
                     {
+                        const bool activeTenBit = encoder_->IsTenBitActive();
+                        tenBitEncodingActive_.store(activeTenBit);
                         if (config.videoCodec != "auto" &&
                             selectedCodec != oxrsys::video_codec_selection::ParseConfiguredVideoCodec(config.videoCodec))
                         {
@@ -2010,10 +1948,10 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         encoderReady = true;
                         const bool usbNetworkClient =
                             oxrsys::streaming_transport::IsUsbNetworkClientAddress(clientIp_);
-                        spdlog::info("StreamingServer: Client connected via {}: {} ({}:{}) refresh={}Hz codec={} backend={}",
+                        spdlog::info("StreamingServer: Client connected via {}: {} ({}:{}) refresh={}Hz codec={} tenBit={} backend={}",
                                       usbNetworkClient ? "USB network" : "WiFi",
                                       clientName, clientIp_, clientPort_, negotiatedRefresh,
-                                      VideoCodecName(selectedCodec), backendCapabilities.backendName);
+                                      VideoCodecName(selectedCodec), activeTenBit, backendCapabilities.backendName);
                         RuntimeStatus::SetStreaming(usbNetworkClient ? "usb_ncm" : "wifi", clientName);
                         break;
                     }
@@ -2023,6 +1961,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 }
                 if (!encoderReady)
                 {
+                    tenBitEncodingRequested_.store(false);
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible WiFi codec");
@@ -2218,19 +2157,23 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
                 submittedFramesTotalForAbr_.store(0);
-                abrController_.Reset(oxrsys::streaming_abr::ParseMode(config.abrMode),
-                                     bitrateMbps,
-                                     bitrateMbps,
-                                     config.resolutionScale,
-                                     config.dynamicResolutionMinScale);
                 {
-                    std::lock_guard<std::mutex> abrLock(abrStateMutex_);
-                    abrModeName_ = oxrsys::streaming_abr::ToString(
-                        oxrsys::streaming_abr::ParseMode(config.abrMode));
-                    abrStateName_ = "stable";
-                    abrProfileName_ = config.abrMode == "full" ? "balanced" : "bitrate";
+                    std::lock_guard<std::mutex> streamConfigLock(streamConfigMutex_);
+                    ResetPendingStreamConfigLocked();
                 }
-                const StreamLayoutState layoutState = GetStreamLayoutState();
+                const oxrsys::streaming_layout::SessionConfigSnapshot sessionSnapshot =
+                    oxrsys::streaming_layout::BuildSessionSnapshot(
+                        renderWidth_, renderHeight_,
+                        config.resolutionScale, config.dynamicResolutionMinScale,
+                        config.abrMode, config.foveatedEncodingPreset,
+                        config.clientUpscaling, foveatedEncodingSupported_,
+                        /*reliableControlTransport=*/true,
+                        clientSupportsStreamReconfigure_.load());
+                {
+                    std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
+                    streamLayout_ = sessionSnapshot.layoutState;
+                }
+                const StreamLayoutState& layoutState = sessionSnapshot.layoutState;
                 const oxr::protocol::FoveationLayout& layout = layoutState.foveation.layout;
                 const bool clientSupportsFoveatedEncoding =
                     HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_FOVEATED_ENCODING);
@@ -2242,6 +2185,29 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 const bool useFoveatedEncoding =
                     layoutState.foveatedEncodingActive && clientSupportsFoveatedEncoding;
                 clientFoveatedEncodingActive_.store(useFoveatedEncoding);
+
+                ActiveSessionConfig sessionConfig = {};
+                sessionConfig.abrMode = sessionSnapshot.abrMode;
+                sessionConfig.resolutionScale = sessionSnapshot.resolutionScale;
+                sessionConfig.dynamicResolutionMinScale = sessionSnapshot.dynamicResolutionMinScale;
+                sessionConfig.foveatedEncodingPreset = sessionSnapshot.foveatedEncodingPreset;
+                sessionConfig.clientUpscaling = sessionSnapshot.clientUpscaling;
+                sessionConfig.baselineEncodedPixels = sessionSnapshot.baselineEncodedPixels;
+                SetActiveSessionConfig(sessionConfig);
+
+                abrController_.Reset(sessionConfig.abrMode,
+                                     bitrateMbps,
+                                     bitrateMbps,
+                                     sessionConfig.resolutionScale,
+                                     sessionConfig.dynamicResolutionMinScale,
+                                     sessionSnapshot.liveReconfigureAllowed);
+                {
+                    std::lock_guard<std::mutex> abrLock(abrStateMutex_);
+                    abrModeName_ = oxrsys::streaming_abr::ToString(sessionConfig.abrMode);
+                    abrStateName_ = "stable";
+                    abrProfileName_ = abrController_.CurrentProfile();
+                }
+
                 VideoEncoder::FoveationSettings foveationSettings =
                     BuildEncoderFoveationSettings(useFoveatedEncoding, layout);
                 foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
@@ -2253,12 +2219,12 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 }
                 for (const oxr::protocol::VideoCodec selectedCodec : codecCandidates)
                 {
-                    const bool useTenBit = backendCapabilities.supportsTenBitH265 &&
+                    const bool requestTenBit = backendCapabilities.supportsTenBitH265 &&
                         config.encoder10Bit &&
                         selectedCodec == oxr::protocol::VideoCodec::H265 &&
                         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_TEN_BIT_ENCODING);
-                    tenBitEncodingActive_.store(useTenBit);
-                    encoder_->SetTenBitEncoding(useTenBit);
+                    tenBitEncodingRequested_.store(requestTenBit);
+                    encoder_->SetTenBitEncoding(requestTenBit);
                     const bool usePackedAlpha = oxrsys::runtime::ShouldEnablePackedAlpha(
                         config.passthroughEnabled,
                         config.appAlphaBlendPassthrough,
@@ -2269,6 +2235,8 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                     if (encoder_->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, negotiatedRefresh,
                                              bitrateMbps, graphicsContext_, selectedCodec))
                     {
+                        const bool activeTenBit = encoder_->IsTenBitActive();
+                        tenBitEncodingActive_.store(activeTenBit);
                         if (config.videoCodec != "auto" &&
                             selectedCodec != oxrsys::video_codec_selection::ParseConfiguredVideoCodec(config.videoCodec))
                         {
@@ -2282,9 +2250,9 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         encoder_->ForceKeyframe();
                         frameIndex_ = 0;
                         encoderReady = true;
-                        spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
+                        spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} tenBit={} backend={}",
                                       clientName, negotiatedRefresh,
-                                      VideoCodecName(selectedCodec), backendCapabilities.backendName);
+                                      VideoCodecName(selectedCodec), activeTenBit, backendCapabilities.backendName);
                         RuntimeStatus::SetStreaming("usb_adb", clientName);
                         break;
                     }
@@ -2294,6 +2262,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 }
                 if (!encoderReady)
                 {
+                    tenBitEncodingRequested_.store(false);
                     tenBitEncodingActive_.store(false);
                     packedAlphaActive_.store(false);
                     spdlog::error("StreamingServer: Failed to initialize VideoEncoder for any compatible USB ADB codec");
@@ -2400,6 +2369,7 @@ void StreamingServer::HandleClientDisconnect()
 
     targetRefreshRateHz_.store(refreshRateHz_);
     clientFoveatedEncodingActive_.store(false);
+    tenBitEncodingRequested_.store(false);
     tenBitEncodingActive_.store(false);
     packedAlphaActive_.store(false);
     clientSupportsFoveatedEncoding_.store(false);
@@ -2410,10 +2380,17 @@ void StreamingServer::HandleClientDisconnect()
     appSubmittedAlphaBlendFrame_.store(false);
     clientUsesUsbNetwork_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
+    SetActiveSessionConfig({});
+    {
+        std::lock_guard<std::mutex> abrLock(abrStateMutex_);
+        abrStateName_ = "stable";
+        abrProfileName_ = "bitrate_only";
+    }
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
         ResetPendingStreamConfigLocked();
     }
+    ResetStreamLayoutIfBroadcasting();
     clientDisplayedFrameAgeMs_.store(0.0f);
     clientReprojectedFramesDelta_.store(0);
     clientStaleFrameReusesDelta_.store(0);
@@ -2615,8 +2592,8 @@ bool StreamingServer::SendControlPayload(const void* payload, size_t payloadSize
 void StreamingServer::ResetPendingStreamConfigLocked()
 {
     pendingStreamConfigUpdate_ = {};
+    pendingStreamLayout_ = {};
     pendingStreamConfigSequence_.store(0);
-    pendingResolutionScale_.store(0.0f);
     streamConfigPending_.Reset();
 }
 
@@ -2678,9 +2655,9 @@ void StreamingServer::TickPendingStreamConfigTimeout(int64_t nowNs)
 
 void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
 {
-    const ConfigValues config = Config::Get().GetValues();
+    const ActiveSessionConfig sessionConfig = GetActiveSessionConfig();
     const bool reliableControlTransport = clientUsesUsbAdb_.load();
-    if (config.abrMode != "full" ||
+    if (sessionConfig.abrMode != oxrsys::streaming_abr::Mode::Full ||
         !oxrsys::streaming_reconfigure::AllowsLiveReconfigure(
             reliableControlTransport, clientSupportsStreamReconfigure_.load()) ||
         state_.load() != State::Connected)
@@ -2697,15 +2674,21 @@ void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
 
     const StreamLayoutState currentLayout = GetStreamLayoutState();
     const float minScale = std::clamp(
-        config.dynamicResolutionMinScale, 0.25f, config.resolutionScale);
-    const float clampedScale = std::clamp(targetResolutionScale, minScale, config.resolutionScale);
+        sessionConfig.dynamicResolutionMinScale, 0.25f, sessionConfig.resolutionScale);
+    const float clampedScale = std::clamp(targetResolutionScale, minScale, sessionConfig.resolutionScale);
     if (std::fabs(clampedScale - currentLayout.activeResolutionScale) < 0.025f)
     {
         return;
     }
 
-    const StreamLayout layout = BuildStreamLayout(
-        renderWidth_, renderHeight_, clampedScale, config, graphicsContext_);
+    const StreamLayout layout = oxrsys::streaming_layout::CalculateStreamLayout(
+        renderWidth_, renderHeight_, clampedScale,
+        sessionConfig.foveatedEncodingPreset, foveatedEncodingSupported_);
+    if (!oxrsys::streaming_layout::AllowAbrStreamReconfigure(
+            currentLayout, layout, sessionConfig.baselineEncodedPixels))
+    {
+        return;
+    }
     if (layout.encodedWidth == currentLayout.encodedWidth &&
         layout.encodedHeight == currentLayout.encodedHeight)
     {
@@ -2729,7 +2712,7 @@ void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
         update.flags |= oxr::protocol::STREAM_CONFIG_FLAG_FOVEATED_ENCODING;
         update.foveatedEncodingPreset = layout.foveationPreset;
     }
-    if (config.clientUpscaling)
+    if (sessionConfig.clientUpscaling)
     {
         update.flags |= oxr::protocol::STREAM_CONFIG_FLAG_CLIENT_UPSCALING;
         update.clientUpscalingMode = oxr::protocol::ClientUpscalingMode::SnapdragonGsr;
@@ -2744,7 +2727,7 @@ void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
         pendingStreamConfigUpdate_ = update;
-        pendingResolutionScale_.store(layout.resolutionScale);
+        pendingStreamLayout_ = layout;
         pendingStreamConfigSequence_.store(update.sequence);
         streamConfigPending_.Begin(update.sequence, nowNs);
     }
@@ -2764,39 +2747,37 @@ void StreamingServer::MaybeRequestStreamReconfigure(float targetResolutionScale)
 }
 
 void StreamingServer::ApplyPendingStreamConfigLocked(
-    const oxr::protocol::StreamConfigUpdate& update)
+    const oxr::protocol::StreamConfigUpdate& update,
+    const StreamLayout& pendingLayout)
 {
-    const ConfigValues config = Config::Get().GetValues();
-    const float targetScale = pendingResolutionScale_.load();
-    const StreamLayout layout = BuildStreamLayout(
-        renderWidth_, renderHeight_, targetScale, config, graphicsContext_);
-    if (layout.encodedWidth != update.encodedWidth ||
-        layout.encodedHeight != update.encodedHeight)
+    if (!oxrsys::streaming_layout::PendingLayoutMatchesUpdate(pendingLayout, update))
     {
         {
             std::lock_guard<std::mutex> lock(streamConfigMutex_);
             ResetPendingStreamConfigLocked();
         }
-        spdlog::warn("StreamingServer: stream config seq={} no longer matches current layout after config reload; reconnecting client",
-                     update.sequence);
+        spdlog::warn("StreamingServer: pending stream config seq={} layout mismatch ({}x{} vs {}x{}); reconnecting client",
+                     update.sequence,
+                     pendingLayout.encodedWidth, pendingLayout.encodedHeight,
+                     update.encodedWidth, update.encodedHeight);
         HandleClientDisconnect();
         return;
     }
 
     auto newEncoder = std::make_shared<VideoEncoder>();
     const bool useFoveatedEncoding =
-        layout.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
+        pendingLayout.foveatedEncodingActive && clientSupportsFoveatedEncoding_.load();
     VideoEncoder::FoveationSettings foveationSettings =
-        BuildEncoderFoveationSettings(useFoveatedEncoding, layout.foveationLayout);
+        BuildEncoderFoveationSettings(useFoveatedEncoding, pendingLayout.foveationLayout);
     foveationSettings.eyeCentered = clientSupportsFoveationEyeCenter_.load();
     newEncoder->SetFoveationSettings(foveationSettings);
-    newEncoder->SetTenBitEncoding(tenBitEncodingActive_.load());
+    newEncoder->SetTenBitEncoding(tenBitEncodingRequested_.load());
     newEncoder->SetPackedAlpha(packedAlphaActive_.load());
 
     const uint32_t bitrateMbps = currentBitrateMbps_.load();
     const uint32_t refreshHz = std::max(targetRefreshRateHz_.load(), 1u);
     const oxr::protocol::VideoCodec codec = activeVideoCodec_.load();
-    if (!newEncoder->Initialize(layout.encodedWidth, layout.encodedHeight,
+    if (!newEncoder->Initialize(pendingLayout.encodedWidth, pendingLayout.encodedHeight,
                                 refreshHz, bitrateMbps, graphicsContext_, codec))
     {
         {
@@ -2804,7 +2785,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
             ResetPendingStreamConfigLocked();
         }
         spdlog::error("StreamingServer: failed to initialize encoder for stream config seq={} encoded={}x{}",
-                      update.sequence, layout.encodedWidth, layout.encodedHeight);
+                      update.sequence, pendingLayout.encodedWidth, pendingLayout.encodedHeight);
         return;
     }
 
@@ -2813,6 +2794,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
     newEncoder->ForceKeyframe();
 
     bool previousEncoderDrained = true;
+    const bool activeTenBit = newEncoder->IsTenBitActive();
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         // Do not let the last old-generation shared_ptr disappear from a VT
@@ -2846,31 +2828,25 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
 
     {
         std::lock_guard<std::mutex> layoutLock(streamLayoutMutex_);
-        streamLayout_.activeResolutionScale = layout.resolutionScale;
-        streamLayout_.scaledWidth = layout.scaledWidth;
-        streamLayout_.scaledHeight = layout.scaledHeight;
-        streamLayout_.encodedWidth = layout.encodedWidth;
-        streamLayout_.encodedHeight = layout.encodedHeight;
-        streamLayout_.foveatedTargetEyeWidth = layout.foveatedTargetEyeWidth;
-        streamLayout_.foveatedTargetEyeHeight = layout.foveatedTargetEyeHeight;
-        streamLayout_.foveatedEncodingActive = layout.foveatedEncodingActive;
-        streamLayout_.foveation = oxrsys::streaming_foveation::TakeSnapshot(
-            layout.foveatedEncodingActive, layout.foveationPreset, layout.foveationLayout);
-        streamLayout_.streamConfigSequence = update.sequence;
+        streamLayout_ = oxrsys::streaming_layout::MakeStreamLayoutState(
+            pendingLayout, update.sequence);
     }
     clientFoveatedEncodingActive_.store(useFoveatedEncoding);
+    tenBitEncodingActive_.store(activeTenBit);
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
         ResetPendingStreamConfigLocked();
     }
 
     spdlog::info("StreamingServer: applied stream config seq={} scale={:.2f} encoded={}x{} bitrate={}Mbps",
-                 update.sequence, layout.resolutionScale, layout.encodedWidth, layout.encodedHeight, bitrateMbps);
+                 update.sequence, pendingLayout.resolutionScale,
+                 pendingLayout.encodedWidth, pendingLayout.encodedHeight, bitrateMbps);
 }
 
 void StreamingServer::HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack)
 {
     oxr::protocol::StreamConfigUpdate update = {};
+    StreamLayout pendingLayout = {};
     bool accepted = false;
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
@@ -2880,6 +2856,7 @@ void StreamingServer::HandleStreamConfigAck(const oxr::protocol::StreamConfigAck
             return;
         }
         update = pendingStreamConfigUpdate_;
+        pendingLayout = pendingStreamLayout_;
         accepted = ack.status == oxr::protocol::STREAM_CONFIG_ACK_OK &&
                    ack.encodedWidth == update.encodedWidth &&
                    ack.encodedHeight == update.encodedHeight &&
@@ -2903,7 +2880,7 @@ void StreamingServer::HandleStreamConfigAck(const oxr::protocol::StreamConfigAck
         return;
     }
 
-    ApplyPendingStreamConfigLocked(update);
+    ApplyPendingStreamConfigLocked(update, pendingLayout);
 }
 
 void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)

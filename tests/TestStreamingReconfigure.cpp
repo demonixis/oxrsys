@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "StreamingFoveationSnapshot.h"
 #include "StreamingReconfigure.h"
+#include "StreamingServer.h"
 #include "StreamingTransportPolicy.h"
 
 using namespace oxrsys::streaming_reconfigure;
+using Catch::Matchers::WithinAbs;
 
 TEST_CASE("Stream reconfiguration is allowed only on reliable control transport", "[streaming][reconfigure]")
 {
@@ -121,4 +124,127 @@ TEST_CASE("Stream foveation snapshot keeps the preset its encoded size was built
     CHECK(inactive.layout.optimizedEyeHeight == 1680);
     CHECK(inactive.layout.parameters.edgeRatioX == 1.0f);
     CHECK(inactive.layout.parameters.edgeRatioY == 1.0f);
+}
+
+TEST_CASE("ABR stream reconfigure never disables foveation or explodes encoded pixel count",
+          "[streaming][reconfigure][foveation][abr]")
+{
+    using namespace oxrsys::streaming_layout;
+
+    // Quest 3 base eye 1512x1680 at resolution_scale=1.0 with medium foveated encoding
+    // produces a compact 1792x896 foveated frame (~1.61 Mpx).
+    const SessionConfigSnapshot ffeSession = BuildSessionSnapshot(
+        1512, 1680,
+        /*configuredResolutionScale=*/1.0f,
+        /*configuredDynamicResolutionMinScale=*/0.50f,
+        /*configuredAbrMode=*/"full",
+        /*configuredFoveatedEncodingPreset=*/"medium",
+        /*configuredClientUpscaling=*/false,
+        /*foveatedEncodingSupported=*/true,
+        /*reliableControlTransport=*/true,
+        /*clientSupportsStreamReconfigure=*/true);
+
+    REQUIRE(ffeSession.initialLayout.foveatedEncodingActive);
+    CHECK(ffeSession.initialLayout.encodedWidth == 1792);
+    CHECK(ffeSession.initialLayout.encodedHeight == 896);
+    // ABR full keeps bitrate adaptation active and disables dynamic resolution while FFE is active.
+    CHECK_FALSE(ffeSession.liveReconfigureAllowed);
+
+    // Stepping scale down to 0.85 or 0.75 turns foveation off and explodes pixel count
+    // (2592x1440 = +132.5%, 2272x1264 = +78.9%); the guard must reject both.
+    const StreamLayout candidate85 = CalculateStreamLayout(1512, 1680, 0.85f, "medium", true);
+    CHECK_FALSE(candidate85.foveatedEncodingActive);
+    CHECK(candidate85.EncodedPixelCount() > ffeSession.layoutState.EncodedPixelCount());
+    CHECK_FALSE(AllowAbrStreamReconfigure(
+        ffeSession.layoutState, candidate85, ffeSession.baselineEncodedPixels));
+
+    const StreamLayout candidate75 = CalculateStreamLayout(1512, 1680, 0.75f, "medium", true);
+    CHECK_FALSE(candidate75.foveatedEncodingActive);
+    CHECK(candidate75.EncodedPixelCount() > ffeSession.layoutState.EncodedPixelCount());
+    CHECK_FALSE(AllowAbrStreamReconfigure(
+        ffeSession.layoutState, candidate75, ffeSession.baselineEncodedPixels));
+
+    // Even at 0.50 (fewer pixels than foveated medium), the guard must not disable active FFE.
+    const StreamLayout candidate50 = CalculateStreamLayout(1512, 1680, 0.50f, "medium", true);
+    CHECK_FALSE(candidate50.foveatedEncodingActive);
+    CHECK_FALSE(AllowAbrStreamReconfigure(
+        ffeSession.layoutState, candidate50, ffeSession.baselineEncodedPixels));
+
+    // Without foveation, ABR full allows step-down and recovery up to baseline, never above.
+    const SessionConfigSnapshot normalSession = BuildSessionSnapshot(
+        1512, 1680,
+        /*configuredResolutionScale=*/0.75f,
+        /*configuredDynamicResolutionMinScale=*/0.50f,
+        /*configuredAbrMode=*/"full",
+        /*configuredFoveatedEncodingPreset=*/"off",
+        /*configuredClientUpscaling=*/false,
+        /*foveatedEncodingSupported=*/true,
+        /*reliableControlTransport=*/true,
+        /*clientSupportsStreamReconfigure=*/true);
+    CHECK(normalSession.liveReconfigureAllowed);
+    CHECK_FALSE(normalSession.initialLayout.foveatedEncodingActive);
+
+    const StreamLayout reduced = CalculateStreamLayout(1512, 1680, 0.625f, "off", true);
+    const StreamLayout minimum = CalculateStreamLayout(1512, 1680, 0.50f, "off", true);
+    const StreamLayout aboveBaseline = CalculateStreamLayout(1512, 1680, 1.0f, "off", true);
+
+    CHECK(AllowAbrStreamReconfigure(
+        normalSession.layoutState, reduced, normalSession.baselineEncodedPixels));
+    const StreamLayoutState reducedState = MakeStreamLayoutState(reduced, 1);
+    CHECK(AllowAbrStreamReconfigure(
+        reducedState, minimum, normalSession.baselineEncodedPixels));
+    const StreamLayoutState minimumState = MakeStreamLayoutState(minimum, 2);
+    // Recovery back toward baseline is permitted, exceeding baseline is rejected.
+    CHECK(AllowAbrStreamReconfigure(
+        minimumState, reduced, normalSession.baselineEncodedPixels));
+    CHECK(AllowAbrStreamReconfigure(
+        reducedState, normalSession.initialLayout, normalSession.baselineEncodedPixels));
+    CHECK_FALSE(AllowAbrStreamReconfigure(
+        normalSession.layoutState, aboveBaseline, normalSession.baselineEncodedPixels));
+}
+
+TEST_CASE("Stream layout resets cleanly across disconnect/reconnect and validates pending updates",
+          "[streaming][reconfigure]")
+{
+    using namespace oxrsys::streaming_layout;
+
+    // Initial connection starts at 0.75 scale, then ABR downgrades to 0.50 at sequence 3.
+    const SessionConfigSnapshot firstSession = BuildSessionSnapshot(
+        1512, 1680, 0.75f, 0.50f, "full", "off", false, true, true, true);
+    const StreamLayout downgraded = CalculateStreamLayout(1512, 1680, 0.50f, "off", true);
+    StreamLayoutState activeLayout = MakeStreamLayoutState(downgraded, 3);
+    CHECK(activeLayout.streamConfigSequence == 3);
+    CHECK_THAT(activeLayout.activeResolutionScale, WithinAbs(0.50f, 0.001f));
+    CHECK(activeLayout.encodedWidth < firstSession.layoutState.encodedWidth);
+
+    // Pending StreamConfigUpdate validation checks the saved pending layout, so a concurrent
+    // config edit mid-ACK does not break validation or force a disconnect.
+    oxr::protocol::StreamConfigUpdate update = {};
+    update.sequence = 3;
+    update.encodedWidth = downgraded.encodedWidth;
+    update.encodedHeight = downgraded.encodedHeight;
+    CHECK(PendingLayoutMatchesUpdate(downgraded, update));
+
+    oxr::protocol::StreamConfigUpdate mismatched = update;
+    mismatched.encodedWidth += 16;
+    CHECK_FALSE(PendingLayoutMatchesUpdate(downgraded, mismatched));
+    CHECK_FALSE(PendingLayoutMatchesUpdate(StreamLayout{}, update));
+
+    // On disconnect, rebuilding from current config resets sequence to 0 and restores the
+    // configured scale instead of leaking the ABR-downgraded layout into broadcast/reconnect.
+    const StreamLayout resetOnDisconnect = CalculateStreamLayout(1512, 1680, 0.75f, "off", true);
+    activeLayout = MakeStreamLayoutState(resetOnDisconnect, 0);
+    CHECK(activeLayout.streamConfigSequence == 0);
+    CHECK_THAT(activeLayout.activeResolutionScale, WithinAbs(0.75f, 0.001f));
+    CHECK(activeLayout.encodedWidth == firstSession.layoutState.encodedWidth);
+    CHECK(activeLayout.encodedHeight == firstSession.layoutState.encodedHeight);
+
+    // Reconnect after a config edit (e.g. resolution_scale = 0.60, min = 0.80) produces one
+    // consistent snapshot shared between streamLayout_ and abrController_.Reset().
+    const SessionConfigSnapshot reconnectSession = BuildSessionSnapshot(
+        1512, 1680, 0.60f, 0.80f, "full", "off", false, true, false, true);
+    CHECK(reconnectSession.layoutState.streamConfigSequence == 0);
+    CHECK_THAT(reconnectSession.resolutionScale, WithinAbs(0.60f, 0.001f));
+    CHECK_THAT(reconnectSession.dynamicResolutionMinScale, WithinAbs(0.60f, 0.001f));
+    CHECK_FALSE(reconnectSession.liveReconfigureAllowed); // WiFi cannot live-reconfigure.
 }

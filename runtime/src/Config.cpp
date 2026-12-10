@@ -620,6 +620,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         values.appAlphaBlendPassthrough = legacyAppAlphaBlendPassthrough;
     }
 
+    values.resolutionScale = std::clamp(values.resolutionScale, 0.25f, 1.0f);
+    values.dynamicResolutionMinScale =
+        std::clamp(values.dynamicResolutionMinScale, 0.25f, values.resolutionScale);
+
     return values;
 }
 

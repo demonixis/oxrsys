@@ -59,6 +59,7 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     stats.encodedHeight = 1440;
     stats.videoCodec = "h264";
     stats.encoderPreset = "quality";
+    stats.encoder10BitActive = true;
     stats.foveatedEncodingPreset = "medium";
     stats.foveatedEncodingRequestedPreset = "medium";
     stats.foveatedEncodingStatus = "active";
@@ -68,7 +69,7 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     stats.clientReprojectionMode = "pose_warp";
     stats.abrMode = "full";
     stats.abrState = "constrained";
-    stats.abrProfile = "smooth";
+    stats.abrProfile = "reduced";
     stats.resolutionScale = 0.68;
     stats.dynamicResolutionMinScale = 0.50;
     stats.streamReconfigure = true;
@@ -123,6 +124,7 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     CHECK(Contains(streamingStatus, "\"configured_bitrate_mbps\": 80"));
     CHECK(Contains(streamingStatus, "\"video_codec\": \"h264\""));
     CHECK(Contains(streamingStatus, "\"encoder_preset\": \"quality\""));
+    CHECK(Contains(streamingStatus, "\"encoder_10bit_active\": true"));
     CHECK(Contains(streamingStatus, "\"foveated_encoding_preset\": \"medium\""));
     CHECK(Contains(streamingStatus, "\"foveated_encoding_requested_preset\": \"medium\""));
     CHECK(Contains(streamingStatus, "\"foveated_encoding_status\": \"active\""));
@@ -132,7 +134,7 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     CHECK(Contains(streamingStatus, "\"client_reprojection_mode\": \"pose_warp\""));
     CHECK(Contains(streamingStatus, "\"abr_mode\": \"full\""));
     CHECK(Contains(streamingStatus, "\"abr_state\": \"constrained\""));
-    CHECK(Contains(streamingStatus, "\"abr_profile\": \"smooth\""));
+    CHECK(Contains(streamingStatus, "\"abr_profile\": \"reduced\""));
     CHECK(Contains(streamingStatus, "\"resolution_scale\": 0.68"));
     CHECK(Contains(streamingStatus, "\"dynamic_resolution_min_scale\": 0.5"));
     CHECK(Contains(streamingStatus, "\"stream_reconfigure\": true"));
@@ -155,6 +157,10 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     CHECK(Contains(streamingStatus, "\"reprojected_frames_delta\": 5"));
     CHECK(Contains(streamingStatus, "\"stale_frame_reuses_delta\": 6"));
     CHECK(Contains(streamingStatus, "\"render_pose_fallbacks_delta\": 2"));
+
+    stats.encoder10BitActive = false;
+    RuntimeStatus::SetStreamingStats(stats);
+    CHECK(Contains(ReadFile(statusPath), "\"encoder_10bit_active\": false"));
 
     RuntimeStatus::SetIdle();
     const std::string idleStatus = ReadFile(statusPath);

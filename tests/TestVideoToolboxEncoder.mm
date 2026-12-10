@@ -493,6 +493,118 @@ TEST_CASE("Software VideoToolbox sessions keep the limited-range colour contract
     }
 }
 
+TEST_CASE("Software HEVC fallback downgrades Main10 to 8-bit Main and reports ten-bit state",
+          "[video][encoder][videotoolbox][tenbit]")
+{
+    auto parseHevcGeneralProfileIdc = [](const std::vector<std::vector<uint8_t>>& nals) -> int {
+        for (const auto& nal : nals)
+        {
+            // Annex-B 4-byte start code + 2-byte HEVC NAL header + SPS flags + profile byte.
+            if (nal.size() < 8)
+            {
+                continue;
+            }
+            const uint8_t* body = nal.data() + 4;
+            const unsigned nalType = (body[0] >> 1) & 0x3f;
+            if (nalType == 33)
+            {
+                // In HEVC SPS RBSP: byte 2 = vps_id/max_sub_layers/nesting,
+                // byte 3 = profile_space(2) | tier_flag(1) | general_profile_idc(5).
+                return static_cast<int>(body[3] & 0x1f);
+            }
+        }
+        return -1;
+    };
+
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    // Software fallback must downgrade HEVC Main10 to 8-bit Main (general_profile_idc == 1).
+    {
+        std::mutex mutex;
+        std::vector<std::vector<uint8_t>> nals;
+        VideoEncoder encoder;
+        encoder.SetTenBitEncoding(true);
+        encoder.SetForceSoftwareEncoderForTesting(true);
+        REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H265));
+        CHECK_FALSE(encoder.InProcessSessionUsesHardware());
+        CHECK(encoder.EncoderHelperPid() == -1);
+        CHECK_FALSE(encoder.IsTenBitActive());
+
+        FrameSource frame = {};
+        frame.left = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm);
+        frame.right = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm);
+        encoder.ForceKeyframe();
+        REQUIRE(encoder.EncodeStereo(
+            std::move(frame),
+            1'000'000,
+            [&](const uint8_t* data, size_t size, bool, int64_t) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (data != nullptr && size > 0)
+                {
+                    nals.emplace_back(data, data + size);
+                }
+            },
+            [](const VideoEncoder::FrameMetrics&) {}));
+        encoder.FlushPendingFrames();
+        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+        CHECK_FALSE(encoder.IsTenBitActive());
+
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(parseHevcGeneralProfileIdc(nals) == 1);
+    }
+
+    // Hardware HEVC with tenBit enabled reports active 10-bit and emits Main10 (profile 2).
+    {
+        std::mutex mutex;
+        std::vector<std::vector<uint8_t>> nals;
+        VideoEncoder encoder;
+        encoder.SetTenBitEncoding(true);
+        REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H265));
+        const bool hardwareActive =
+            encoder.InProcessSessionUsesHardware() || encoder.EncoderHelperPid() > 0;
+        CHECK(encoder.IsTenBitActive() == hardwareActive);
+
+        FrameSource frame = {};
+        frame.left = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm);
+        frame.right = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm);
+        encoder.ForceKeyframe();
+        REQUIRE(encoder.EncodeStereo(
+            std::move(frame),
+            2'000'000,
+            [&](const uint8_t* data, size_t size, bool, int64_t) {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (data != nullptr && size > 0)
+                {
+                    nals.emplace_back(data, data + size);
+                }
+            },
+            [](const VideoEncoder::FrameMetrics&) {}));
+        encoder.FlushPendingFrames();
+        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+        CHECK_FALSE(encoder.IsTenBitActive());
+
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(parseHevcGeneralProfileIdc(nals) == (hardwareActive ? 2 : 1));
+    }
+
+    // H.264 never activates 10-bit even if requested.
+    {
+        VideoEncoder encoder;
+        encoder.SetTenBitEncoding(true);
+        REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+        CHECK_FALSE(encoder.IsTenBitActive());
+        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+    }
+
+    [queue release];
+    [device release];
+}
+
 TEST_CASE("VideoEncoder falls back in-process when the encoder helper dies mid-stream",
           "[video][encoder][videotoolbox][helper][lifecycle]")
 {

@@ -21,6 +21,7 @@ public:
         uint32_t encodedHeight = 0;
         std::string videoCodec;
         std::string encoderPreset;
+        bool encoder10BitActive = false;
         std::string foveatedEncodingPreset;
         std::string foveatedEncodingRequestedPreset;
         std::string foveatedEncodingStatus;

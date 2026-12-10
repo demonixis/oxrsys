@@ -4,8 +4,10 @@
 
 #include "ClientAdmission.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <chrono>
 #include <cstdint>
@@ -30,6 +32,249 @@
 
 class VideoEncoder;
 class TrackingReceiver;
+struct ConfigValues;
+
+namespace oxrsys::streaming_layout
+{
+
+inline oxr::protocol::FoveationPreset ParseFoveationPreset(const std::string& value)
+{
+    if (value == "light")
+    {
+        return oxr::protocol::FoveationPreset::Light;
+    }
+    // medium_plus travels as Medium: clients read the centre/edge parameters the
+    // announce carries, and need only a non-Off preset.
+    if (value == "medium" || value == "medium_plus")
+    {
+        return oxr::protocol::FoveationPreset::Medium;
+    }
+    if (value == "high")
+    {
+        return oxr::protocol::FoveationPreset::High;
+    }
+    return oxr::protocol::FoveationPreset::Off;
+}
+
+inline oxr::protocol::FoveationPresetParameters FoveationParametersForConfig(const std::string& value)
+{
+    if (value == "medium_plus")
+    {
+        return oxr::protocol::MediumPlusParameters();
+    }
+    return oxr::protocol::ParametersForPreset(ParseFoveationPreset(value));
+}
+
+inline oxr::protocol::FoveationLayout ConfiguredFoveationLayout(uint32_t targetEyeWidth,
+                                                                uint32_t targetEyeHeight,
+                                                                oxr::protocol::FoveationPreset preset,
+                                                                const std::string& configPreset)
+{
+    return oxr::protocol::CalculateFoveationLayout(
+        targetEyeWidth, targetEyeHeight, preset,
+        preset == oxr::protocol::FoveationPreset::Off
+            ? oxr::protocol::ParametersForPreset(preset)
+            : FoveationParametersForConfig(configPreset));
+}
+
+struct StreamLayout
+{
+    float resolutionScale = 1.0f;
+    uint32_t scaledWidth = 0;
+    uint32_t scaledHeight = 0;
+    uint32_t encodedWidth = 0;
+    uint32_t encodedHeight = 0;
+    uint32_t foveatedTargetEyeWidth = 0;
+    uint32_t foveatedTargetEyeHeight = 0;
+    bool foveatedEncodingActive = false;
+    oxr::protocol::FoveationLayout foveationLayout = {};
+    oxr::protocol::FoveationPreset foveationPreset = oxr::protocol::FoveationPreset::Off;
+
+    uint64_t EncodedPixelCount() const
+    {
+        return static_cast<uint64_t>(encodedWidth) * static_cast<uint64_t>(encodedHeight);
+    }
+};
+
+struct StreamLayoutState
+{
+    uint32_t scaledWidth = 0;
+    uint32_t scaledHeight = 0;
+    uint32_t encodedWidth = 0;
+    uint32_t encodedHeight = 0;
+    uint32_t foveatedTargetEyeWidth = 0;
+    uint32_t foveatedTargetEyeHeight = 0;
+    float activeResolutionScale = 0.75f;
+    bool foveatedEncodingActive = false;
+    oxrsys::streaming_foveation::Snapshot foveation;
+    uint32_t streamConfigSequence = 0;
+
+    uint64_t EncodedPixelCount() const
+    {
+        return static_cast<uint64_t>(encodedWidth) * static_cast<uint64_t>(encodedHeight);
+    }
+};
+
+inline StreamLayout CalculateStreamLayout(uint32_t renderWidth,
+                                          uint32_t renderHeight,
+                                          float requestedScale,
+                                          const std::string& foveatedEncodingPreset,
+                                          bool foveatedEncodingSupported)
+{
+    StreamLayout layout = {};
+    layout.resolutionScale = std::clamp(requestedScale, 0.25f, 1.0f);
+    layout.scaledWidth = static_cast<uint32_t>(renderWidth * layout.resolutionScale);
+    layout.scaledHeight = static_cast<uint32_t>(renderHeight * layout.resolutionScale);
+    layout.scaledWidth = std::max((layout.scaledWidth + 15) & ~15u, 16u);
+    layout.scaledHeight = std::max((layout.scaledHeight + 15) & ~15u, 16u);
+    layout.encodedWidth = layout.scaledWidth * 2;
+    layout.encodedHeight = layout.scaledHeight;
+    layout.foveatedTargetEyeWidth = layout.scaledWidth;
+    layout.foveatedTargetEyeHeight = layout.scaledHeight;
+
+    layout.foveationPreset = ParseFoveationPreset(foveatedEncodingPreset);
+    if (layout.foveationPreset != oxr::protocol::FoveationPreset::Off &&
+        foveatedEncodingSupported)
+    {
+        const bool unscaledFoveationTarget =
+            std::fabs(layout.resolutionScale - 1.0f) <= 0.001f;
+        layout.foveatedTargetEyeWidth =
+            unscaledFoveationTarget ? renderWidth : layout.scaledWidth;
+        layout.foveatedTargetEyeHeight =
+            unscaledFoveationTarget ? renderHeight : layout.scaledHeight;
+        layout.foveationLayout = ConfiguredFoveationLayout(
+            layout.foveatedTargetEyeWidth,
+            layout.foveatedTargetEyeHeight,
+            layout.foveationPreset,
+            foveatedEncodingPreset);
+        if (unscaledFoveationTarget &&
+            oxr::protocol::IsFoveatedEncodingLayoutUsable(
+                layout.foveationLayout, renderWidth, renderHeight))
+        {
+            layout.encodedWidth = layout.foveationLayout.optimizedEyeWidth * 2;
+            layout.encodedHeight = layout.foveationLayout.optimizedEyeHeight;
+            layout.foveatedEncodingActive = layout.encodedWidth < renderWidth * 2 ||
+                                            layout.encodedHeight < renderHeight;
+        }
+        else
+        {
+            layout.foveatedTargetEyeWidth = layout.scaledWidth;
+            layout.foveatedTargetEyeHeight = layout.scaledHeight;
+            layout.foveationLayout = oxr::protocol::CalculateFoveationLayout(
+                layout.foveatedTargetEyeWidth,
+                layout.foveatedTargetEyeHeight,
+                oxr::protocol::FoveationPreset::Off);
+        }
+    }
+    else
+    {
+        layout.foveationPreset = oxr::protocol::FoveationPreset::Off;
+        layout.foveationLayout = oxr::protocol::CalculateFoveationLayout(
+            layout.foveatedTargetEyeWidth,
+            layout.foveatedTargetEyeHeight,
+            oxr::protocol::FoveationPreset::Off);
+    }
+
+    return layout;
+}
+
+inline StreamLayoutState MakeStreamLayoutState(const StreamLayout& layout,
+                                               uint32_t streamConfigSequence = 0)
+{
+    StreamLayoutState state = {};
+    state.activeResolutionScale = layout.resolutionScale;
+    state.scaledWidth = layout.scaledWidth;
+    state.scaledHeight = layout.scaledHeight;
+    state.encodedWidth = layout.encodedWidth;
+    state.encodedHeight = layout.encodedHeight;
+    state.foveatedTargetEyeWidth = layout.foveatedTargetEyeWidth;
+    state.foveatedTargetEyeHeight = layout.foveatedTargetEyeHeight;
+    state.foveatedEncodingActive = layout.foveatedEncodingActive;
+    state.foveation = oxrsys::streaming_foveation::TakeSnapshot(
+        layout.foveatedEncodingActive, layout.foveationPreset, layout.foveationLayout);
+    state.streamConfigSequence = streamConfigSequence;
+    return state;
+}
+
+inline bool AllowAbrStreamReconfigure(const StreamLayoutState& currentLayout,
+                                      const StreamLayout& candidateLayout,
+                                      uint64_t baselineEncodedPixels)
+{
+    // Never disable active foveated encoding via ABR resolution scaling;
+    // bitrate ABR continues to adapt while foveated geometry stays intact.
+    if (currentLayout.foveatedEncodingActive && !candidateLayout.foveatedEncodingActive)
+    {
+        return false;
+    }
+
+    const uint64_t currentPixels = currentLayout.EncodedPixelCount();
+    const uint64_t candidatePixels = candidateLayout.EncodedPixelCount();
+    if (baselineEncodedPixels > 0 && candidatePixels > baselineEncodedPixels)
+    {
+        return false;
+    }
+    if (candidateLayout.resolutionScale < currentLayout.activeResolutionScale &&
+        candidatePixels > currentPixels)
+    {
+        return false;
+    }
+    return true;
+}
+
+inline bool PendingLayoutMatchesUpdate(const StreamLayout& pendingLayout,
+                                       const oxr::protocol::StreamConfigUpdate& update)
+{
+    return pendingLayout.encodedWidth > 0 &&
+           pendingLayout.encodedHeight > 0 &&
+           pendingLayout.encodedWidth == update.encodedWidth &&
+           pendingLayout.encodedHeight == update.encodedHeight;
+}
+
+struct SessionConfigSnapshot
+{
+    oxrsys::streaming_abr::Mode abrMode = oxrsys::streaming_abr::Mode::Bitrate;
+    float resolutionScale = 0.75f;
+    float dynamicResolutionMinScale = 0.50f;
+    std::string foveatedEncodingPreset = "off";
+    bool clientUpscaling = false;
+    bool liveReconfigureAllowed = false;
+    uint64_t baselineEncodedPixels = 0;
+    StreamLayout initialLayout = {};
+    StreamLayoutState layoutState = {};
+};
+
+inline SessionConfigSnapshot BuildSessionSnapshot(
+    uint32_t renderWidth,
+    uint32_t renderHeight,
+    float configuredResolutionScale,
+    float configuredDynamicResolutionMinScale,
+    const std::string& configuredAbrMode,
+    const std::string& configuredFoveatedEncodingPreset,
+    bool configuredClientUpscaling,
+    bool foveatedEncodingSupported,
+    bool reliableControlTransport,
+    bool clientSupportsStreamReconfigure)
+{
+    SessionConfigSnapshot snapshot = {};
+    snapshot.initialLayout = CalculateStreamLayout(
+        renderWidth, renderHeight, configuredResolutionScale,
+        configuredFoveatedEncodingPreset, foveatedEncodingSupported);
+    snapshot.layoutState = MakeStreamLayoutState(snapshot.initialLayout, 0);
+    snapshot.abrMode = oxrsys::streaming_abr::ParseMode(configuredAbrMode);
+    snapshot.resolutionScale = snapshot.initialLayout.resolutionScale;
+    snapshot.dynamicResolutionMinScale = std::clamp(
+        configuredDynamicResolutionMinScale, 0.25f, snapshot.resolutionScale);
+    snapshot.foveatedEncodingPreset = configuredFoveatedEncodingPreset;
+    snapshot.clientUpscaling = configuredClientUpscaling;
+    snapshot.baselineEncodedPixels = snapshot.initialLayout.EncodedPixelCount();
+    snapshot.liveReconfigureAllowed =
+        oxrsys::streaming_reconfigure::AllowsLiveReconfigure(
+            reliableControlTransport, clientSupportsStreamReconfigure) &&
+        !snapshot.initialLayout.foveatedEncodingActive;
+    return snapshot;
+}
+
+} // namespace oxrsys::streaming_layout
 
 /**
  * Streaming server that broadcasts its presence and streams VR content
@@ -140,18 +385,17 @@ private:
         bool accepting = false;
     };
 
-    struct StreamLayoutState
+    using StreamLayout = oxrsys::streaming_layout::StreamLayout;
+    using StreamLayoutState = oxrsys::streaming_layout::StreamLayoutState;
+
+    struct ActiveSessionConfig
     {
-        uint32_t scaledWidth = 0;
-        uint32_t scaledHeight = 0;
-        uint32_t encodedWidth = 0;
-        uint32_t encodedHeight = 0;
-        uint32_t foveatedTargetEyeWidth = 0;
-        uint32_t foveatedTargetEyeHeight = 0;
-        float activeResolutionScale = 0.75f;
-        bool foveatedEncodingActive = false;
-        oxrsys::streaming_foveation::Snapshot foveation;
-        uint32_t streamConfigSequence = 0;
+        oxrsys::streaming_abr::Mode abrMode = oxrsys::streaming_abr::Mode::Bitrate;
+        float resolutionScale = 0.75f;
+        float dynamicResolutionMinScale = 0.50f;
+        std::string foveatedEncodingPreset = "off";
+        bool clientUpscaling = false;
+        uint64_t baselineEncodedPixels = 0;
     };
 
     struct PacketDispatchState
@@ -200,8 +444,13 @@ private:
     void UpdatePredictionHorizon();
     void TickPendingStreamConfigTimeout(int64_t nowNs);
     void MaybeRequestStreamReconfigure(float targetResolutionScale);
-    void ApplyPendingStreamConfigLocked(const oxr::protocol::StreamConfigUpdate& update);
+    void ApplyPendingStreamConfigLocked(const oxr::protocol::StreamConfigUpdate& update,
+                                        const StreamLayout& pendingLayout);
     void ResetPendingStreamConfigLocked();
+    StreamLayout ResetStreamLayoutFromConfig(const ConfigValues& config);
+    void ResetStreamLayoutIfBroadcasting();
+    void SetActiveSessionConfig(const ActiveSessionConfig& config);
+    ActiveSessionConfig GetActiveSessionConfig() const;
     StreamLayoutState GetStreamLayoutState() const;
     std::shared_ptr<CallbackAccess> GetCallbackAccess();
     std::shared_ptr<CallbackAccess> RenewCallbackAccess();
@@ -221,10 +470,12 @@ private:
     // Server config
     uint32_t renderWidth_ = 0;
     uint32_t renderHeight_ = 0;
+    bool foveatedEncodingSupported_ = false;
     mutable std::mutex streamLayoutMutex_;
     StreamLayoutState streamLayout_;
     uint32_t refreshRateHz_ = 90;
     std::atomic_bool clientFoveatedEncodingActive_{false};
+    std::atomic_bool tenBitEncodingRequested_{false};
     std::atomic_bool tenBitEncodingActive_{false};
     std::atomic_bool packedAlphaActive_{false};
     std::atomic_bool clientSupportsFoveatedEncoding_{false};
@@ -255,11 +506,13 @@ private:
     std::mutex abrStateMutex_;
     std::string abrModeName_ = "bitrate";
     std::string abrStateName_ = "stable";
-    std::string abrProfileName_ = "bitrate";
+    std::string abrProfileName_ = "bitrate_only";
+    mutable std::mutex activeSessionConfigMutex_;
+    ActiveSessionConfig activeSessionConfig_;
     std::atomic<uint32_t> pendingStreamConfigSequence_{0};
-    std::atomic<float> pendingResolutionScale_{0.0f};
     std::mutex streamConfigMutex_;
     oxr::protocol::StreamConfigUpdate pendingStreamConfigUpdate_ = {};
+    StreamLayout pendingStreamLayout_ = {};
     oxrsys::streaming_reconfigure::PendingState streamConfigPending_;
     std::atomic<float> clientDisplayedFrameAgeMs_{0.0f};
     std::atomic<uint32_t> clientReprojectedFramesDelta_{0};

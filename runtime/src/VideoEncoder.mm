@@ -505,6 +505,25 @@ bool HardwareEncoderAvailableInProcess(CMVideoCodecType codecType, uint32_t widt
     return ProbeHardwareSession(codecType, width, height);
 }
 
+bool QuerySessionUsesHardware(VTCompressionSessionRef session)
+{
+    if (session == nullptr)
+    {
+        return false;
+    }
+    CFBooleanRef hardwareRef = nullptr;
+    if (VTSessionCopyProperty(session,
+                              kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                              kCFAllocatorDefault, &hardwareRef) == noErr &&
+        hardwareRef != nullptr)
+    {
+        const bool usesHardware = CFBooleanGetValue(hardwareRef);
+        CFRelease(hardwareRef);
+        return usesHardware;
+    }
+    return false;
+}
+
 CFStringRef VideoToolboxProfileLevel(oxr::protocol::VideoCodec codec, bool tenBit)
 {
     switch (codec)
@@ -959,6 +978,9 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     inFlightFrameCount_.store(0);
     frameNumberCounter_.store(0);
     frameCount_ = 0;
+    inProcessSessionHardware_ = false;
+    inProcessTenBitActive_.store(false, std::memory_order_release);
+    helperTenBitActive_.store(false, std::memory_order_release);
 
     id<MTLDevice> device = (__bridge id<MTLDevice>)graphicsContext.metalDevice;
     if (device == nil)
@@ -1145,6 +1167,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     };
 
     VTCompressionSessionRef compressionSession = nullptr;
+    bool usedRelaxedHardwareFallback = false;
     OSStatus status = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         width,
@@ -1158,6 +1181,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         &compressionSession);
     if (status != noErr && hardwareInProcess)
     {
+        usedRelaxedHardwareFallback = true;
         // The query promised a hardware encoder and the create still refused it.
         // Retry without the requirement rather than failing the session: a slow
         // encoder beats no video. Loudly, because it should not happen.
@@ -1199,19 +1223,48 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
 
     const ConfigValues& config = initialConfig;
     const std::string& preset = config.encoderPreset;
-    const OSStatus profileStatus = VTSessionSetProperty(compressionSession,
-        kVTCompressionPropertyKey_ProfileLevel,
-        VideoToolboxProfileLevel(codec_, tenBit_ && codec_ == oxr::protocol::VideoCodec::H265));
-    if (tenBit_ && codec_ == oxr::protocol::VideoCodec::H265)
+    const bool requestedTenBit = tenBit_ && codec_ == oxr::protocol::VideoCodec::H265;
+    const bool inProcessHardwareAllowed =
+        !forceSoftware &&
+        hardwareInProcess &&
+        (!usedRelaxedHardwareFallback || QuerySessionUsesHardware(compressionSession));
+    bool inProcessTenBit = false;
+    if (requestedTenBit && !inProcessHardwareAllowed)
     {
-        if (profileStatus == noErr)
+        // In-process software HEVC Main10 is ~72% slower than 8-bit Main (33.6 ms vs 19.5 ms
+        // under Rosetta), so software fallback sessions always downgrade to 8-bit Main.
+        VTSessionSetProperty(compressionSession,
+            kVTCompressionPropertyKey_ProfileLevel,
+            VideoToolboxProfileLevel(codec_, false));
+        if (encodePath_.useHelper)
         {
-            spdlog::info("VideoEncoder: Using HEVC Main10 (10-bit) profile");
+            spdlog::info("VideoEncoder: in-process software fallback session downgraded from HEVC Main10 to 8-bit Main (helper will encode hardware Main10)");
         }
         else
         {
-            spdlog::warn("VideoEncoder: HEVC Main10 profile unavailable ({}); falling back to encoder default",
-                         profileStatus);
+            spdlog::warn("VideoEncoder: downgrading HEVC Main10 to 8-bit Main for in-process software session");
+        }
+    }
+    else
+    {
+        const OSStatus profileStatus = VTSessionSetProperty(compressionSession,
+            kVTCompressionPropertyKey_ProfileLevel,
+            VideoToolboxProfileLevel(codec_, requestedTenBit));
+        if (requestedTenBit)
+        {
+            if (profileStatus == noErr)
+            {
+                inProcessTenBit = true;
+                spdlog::info("VideoEncoder: Using HEVC Main10 (10-bit) profile");
+            }
+            else
+            {
+                VTSessionSetProperty(compressionSession,
+                    kVTCompressionPropertyKey_ProfileLevel,
+                    VideoToolboxProfileLevel(codec_, false));
+                spdlog::warn("VideoEncoder: HEVC Main10 profile unavailable ({}); falling back to 8-bit Main",
+                             profileStatus);
+            }
         }
     }
     if (preset == "speed")
@@ -1267,7 +1320,17 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         kVTCompressionPropertyKey_MaxFrameDelayCount, delayRef);
     CFRelease(delayRef);
 
-    VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+    OSStatus prepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+    if (prepareStatus != noErr && inProcessTenBit)
+    {
+        spdlog::warn("VideoEncoder: HEVC Main10 failed to prepare ({}); downgrading to 8-bit Main",
+                     prepareStatus);
+        VTSessionSetProperty(compressionSession,
+            kVTCompressionPropertyKey_ProfileLevel,
+            VideoToolboxProfileLevel(codec_, false));
+        inProcessTenBit = false;
+        VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+    }
     {
         std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
         videoToolbox_.session = compressionSession;
@@ -1277,17 +1340,17 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     // RequireHardware=NO meant a Rosetta host ran the software HEVC encoder with
     // nothing in the log to say so; a line here makes that impossible.
     {
-        bool sessionUsesHardware = false;
-        CFBooleanRef hardwareRef = nullptr;
-        if (VTSessionCopyProperty(compressionSession,
-                                  kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                                  kCFAllocatorDefault, &hardwareRef) == noErr &&
-            hardwareRef != nullptr)
-        {
-            sessionUsesHardware = CFBooleanGetValue(hardwareRef);
-            CFRelease(hardwareRef);
-        }
+        const bool sessionUsesHardware = QuerySessionUsesHardware(compressionSession);
         inProcessSessionHardware_ = sessionUsesHardware;
+        if (inProcessTenBit && !sessionUsesHardware)
+        {
+            spdlog::warn("VideoEncoder: HEVC Main10 session fell back to software; downgrading to 8-bit Main");
+            VTSessionSetProperty(compressionSession,
+                kVTCompressionPropertyKey_ProfileLevel,
+                VideoToolboxProfileLevel(codec_, false));
+            inProcessTenBit = false;
+        }
+        inProcessTenBitActive_.store(inProcessTenBit, std::memory_order_release);
         if (sessionUsesHardware)
         {
             spdlog::info("VideoEncoder: in-process {} session is hardware-accelerated",
@@ -1478,8 +1541,27 @@ bool VideoEncoder::TryStartHelper()
         std::lock_guard<std::mutex> lock(helperClientMutex_);
         helperClient_ = std::move(client);
     }
-    useHelper_.store(true);
+    helperTenBitActive_.store(tenBit_ && codec_ == oxr::protocol::VideoCodec::H265,
+                              std::memory_order_release);
+    useHelper_.store(true, std::memory_order_release);
     return true;
+}
+
+bool VideoEncoder::IsTenBitActive() const
+{
+    if (!initialized_.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    if (useHelper_.load(std::memory_order_acquire))
+    {
+        std::shared_ptr<EncoderHelperClient> client = AcquireHelperClient();
+        if (client != nullptr && client->IsAlive())
+        {
+            return helperTenBitActive_.load(std::memory_order_acquire);
+        }
+    }
+    return inProcessTenBitActive_.load(std::memory_order_acquire);
 }
 
 int VideoEncoder::EncoderHelperPid() const
@@ -1502,7 +1584,8 @@ std::shared_ptr<EncoderHelperClient> VideoEncoder::AcquireHelperClient() const
 
 void VideoEncoder::StopHelper()
 {
-    useHelper_.store(false);
+    useHelper_.store(false, std::memory_order_release);
+    helperTenBitActive_.store(false, std::memory_order_release);
     if (std::shared_ptr<EncoderHelperClient> client = AcquireHelperClient())
     {
         client->Stop();
@@ -1603,6 +1686,10 @@ void VideoEncoder::OnHelperDied()
 {
     // No completion will ever arrive for these. useHelper_ stays set, but the
     // client now reports not-alive, so EncodeInternal takes the in-process path.
+    // Force a keyframe so the client decoder picks up the fallback session's
+    // parameter sets (e.g. switching cleanly from helper Main10 to software Main).
+    helperTenBitActive_.store(false, std::memory_order_release);
+    forceKeyframe_.store(true);
     ReclaimHelperFrames("encoder helper died");
 }
 
@@ -1663,6 +1750,8 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
     const auto deadline = Clock::now() + timeout;
     shuttingDown_.store(true);
     initialized_.store(false, std::memory_order_release);
+    inProcessTenBitActive_.store(false, std::memory_order_release);
+    helperTenBitActive_.store(false, std::memory_order_release);
     // Close admission before starting the VT drain. Existing EncodeInternal
     // calls retain a lease until they either return or transfer it to their
     // Metal/VideoToolbox callback context.

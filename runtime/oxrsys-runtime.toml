@@ -20,17 +20,21 @@ refresh_rate_hz = 72
 
 # Resolution multiplier (0.25 to 1.0). Lower = faster encode, less bandwidth, more blur.
 # 0.5 = half resolution (recommended for WiFi), 1.0 = native resolution.
+# Acts as the target/ceiling encode scale when ABR "full" is active.
+# Note: server-side foveated_encoding_preset requires resolution_scale = 1.0.
 resolution_scale = 0.75
 
 # Target headset for the per-eye render resolution: "quest2", "quest3", "quest3_native", or "avp".
 # Sets the resolution the runtime renders at (quest2=1440x1584, quest3=1512x1680,
-# quest3_native=2064x2208, the Quest 3 panel resolution, avp=3024x3360 per eye). Pick the headset you are streaming to; use resolution_scale
-# above to trim how much of it is encoded and streamed.
+# quest3_native=2064x2208, the Quest 3 panel resolution, avp=3024x3360 per eye).
+# Pick the headset you are streaming to; use resolution_scale above to trim how much of it
+# is encoded and streamed.
 render_device = "quest3"
 
-# Lowest encode scale that ABR "full" may request when a reliable USB TCP
-# headset client supports live stream reconfiguration. The OpenXR app's own
-# swapchain/render resolution is unchanged.
+# Lowest encode scale (0.25 to resolution_scale) that ABR "full" may request when a
+# reliable USB ADB TCP headset client supports live stream reconfiguration and foveated
+# encoding is off. Values above resolution_scale are clamped to resolution_scale.
+# The OpenXR app's own swapchain/render resolution is unchanged.
 dynamic_resolution_min_scale = 0.50
 
 # Keyframe interval in seconds (1-10). Higher = less bandwidth spikes, slower recovery.
@@ -48,8 +52,8 @@ video_codec = "h265"
 # quality  = best visual quality, slightly higher latency
 encoder_preset = "balanced"
 
-# Encode HEVC Main10 for H.265 clients that advertise 10-bit decode support.
-# H.264 and clients without the capability continue to receive 8-bit video.
+# Encode HEVC Main10 (10-bit SDR) for H.265 clients that advertise 10-bit decode support.
+# H.264, clients without 10-bit support, and in-process software fallback sessions stay 8-bit.
 encoder_10bit = false
 
 # Scheduling of the app thread that waits in xrWaitFrame. "default" leaves it alone; "realtime"
@@ -118,8 +122,13 @@ client_sharpening = 0.0
 client_reprojection = "pose"
 
 # Adaptive bitrate mode: "off", "bitrate", or "full".
-# "full" may select live streaming resolution profiles on reliable USB TCP.
+# "bitrate" adapts video bitrate only. "full" also steps encode resolution down toward
+# dynamic_resolution_min_scale on reliable USB ADB TCP when foveated encoding is off.
 abr_mode = "bitrate"
+
+# Manual floor height calibration in meters (-1.0 to 1.0) for STAGE and LOCAL_FLOOR spaces.
+# 0.0 keeps the headset floor pose unchanged; positive raises player height, negative lowers it.
+stage_height_offset_m = 0.0
 
 # Enable headset passthrough as a runtime feature.
 passthrough_enabled = false

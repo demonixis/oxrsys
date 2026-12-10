@@ -112,8 +112,13 @@ public:
     // is safe to retry; true means every callback released its FrameSource.
     bool Shutdown(std::chrono::nanoseconds timeout = std::chrono::milliseconds(500));
     void SetFoveationSettings(const FoveationSettings& settings) { foveationSettings_ = settings; }
-    // Applies before Initialize(); only the H.265 VideoToolbox path supports Main10.
+    // Applies before Initialize(); only hardware H.265 VideoToolbox sessions use Main10.
+    // In-process software fallback sessions automatically downgrade to 8-bit Main.
     void SetTenBitEncoding(bool enabled) { tenBit_ = enabled; }
+    // Reports whether the active encode path (helper or in-process session) is currently
+    // encoding HEVC Main10. Transitions to false if a helper dies and falls back to an
+    // 8-bit software session.
+    bool IsTenBitActive() const;
     // Applies before Initialize(): appends oxr::protocol::PackedAlphaRows rows of eye alpha below the eyes.
     void SetPackedAlpha(bool enabled) { packedAlpha_ = enabled; }
     bool UsesPackedAlpha() const { return packedAlpha_; }
@@ -255,6 +260,8 @@ private:
     bool packedAlpha_ = false;
     bool forceSoftwareForTesting_ = false;
     bool inProcessSessionHardware_ = false;
+    std::atomic<bool> inProcessTenBitActive_{false};
+    std::atomic<bool> helperTenBitActive_{false};
 
     // Which process encodes, and why — decided once in Initialize() from an
     // actual VideoToolbox hardware-encoder query plus the encoder_helper
