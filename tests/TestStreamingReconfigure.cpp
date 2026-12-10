@@ -89,6 +89,63 @@ TEST_CASE("USB network clients are recognized by the link subnet", "[streaming][
     CHECK_FALSE(IsUsbNetworkClientAddress("not-an-ip"));
 }
 
+TEST_CASE("Wired USB Ethernet subnets and UDP transport classification distinguish wifi, usb_ncm, and avp_usb",
+          "[streaming][transport]")
+{
+    using namespace oxrsys::streaming_transport;
+
+    auto ipv4 = [](const char* text) {
+        uint32_t addr = 0;
+        REQUIRE(ParseIpv4HostOrder(text, addr));
+        return addr;
+    };
+
+    const std::vector<Ipv4Subnet> wiredUsbSubnets = {
+        {ipv4("169.254.0.0"), 0xFFFF0000u},   // Vision Pro Developer Strap link-local /16
+        {ipv4("192.168.55.1"), 0xFFFFFF00u},  // USB Ethernet adapter /24 (host bits set in network)
+        {ipv4("192.168.42.0"), 0xFFFFFF00u},  // Quest CDC-NCM /24
+        {ipv4("0.0.0.0"), 0x00000000u},       // Invalid zero mask must be ignored
+    };
+
+    CHECK(IsPeerInSubnets(ipv4("169.254.12.34"), wiredUsbSubnets));
+    CHECK(IsPeerInSubnets(ipv4("192.168.55.20"), wiredUsbSubnets));
+    CHECK_FALSE(IsPeerInSubnets(ipv4("192.168.1.42"), wiredUsbSubnets));
+    CHECK_FALSE(IsPeerInSubnets(ipv4("127.0.0.1"), wiredUsbSubnets));
+    CHECK_FALSE(IsPeerInSubnets(0, wiredUsbSubnets));
+    CHECK_FALSE(IsPeerInSubnets(ipv4("169.254.12.34"), {}));
+
+    // Quest CDC-NCM on 192.168.42.0/24 always classifies as usb_ncm.
+    CHECK(ClassifyUdpTransport(ipv4("192.168.42.2"), wiredUsbSubnets, false) == UdpTransport::UsbNcm);
+    CHECK(ClassifyUdpTransport(ipv4("192.168.42.2"), wiredUsbSubnets, true) == UdpTransport::UsbNcm);
+    CHECK(ClassifyUdpTransport(ipv4("192.168.42.2"), {}, false) == UdpTransport::UsbNcm);
+
+    // Vision Pro on a local wired USB Ethernet subnet outside 192.168.42.0/24 classifies as avp_usb.
+    CHECK(ClassifyUdpTransport(ipv4("169.254.12.34"), wiredUsbSubnets, true) == UdpTransport::AvpUsb);
+    CHECK(ClassifyUdpTransport(ipv4("192.168.55.20"), wiredUsbSubnets, true) == UdpTransport::AvpUsb);
+
+    // Vision Pro outside USB Ethernet subnets classifies as wifi.
+    CHECK(ClassifyUdpTransport(ipv4("192.168.1.42"), wiredUsbSubnets, true) == UdpTransport::Wifi);
+    CHECK(ClassifyUdpTransport(ipv4("169.254.12.34"), {}, true) == UdpTransport::Wifi);
+
+    // Non-Vision-Pro clients on another USB Ethernet subnet (e.g. a Mac dock NIC) stay wifi.
+    CHECK(ClassifyUdpTransport(ipv4("192.168.55.20"), wiredUsbSubnets, false) == UdpTransport::Wifi);
+    CHECK(ClassifyUdpTransport(ipv4("169.254.12.34"), wiredUsbSubnets, false) == UdpTransport::Wifi);
+
+    CHECK(std::string(UdpTransportName(UdpTransport::Wifi)) == "wifi");
+    CHECK(std::string(UdpTransportName(UdpTransport::UsbNcm)) == "usb_ncm");
+    CHECK(std::string(UdpTransportName(UdpTransport::AvpUsb)) == "avp_usb");
+    CHECK_FALSE(IsWiredUsbTransport(UdpTransport::Wifi));
+    CHECK(IsWiredUsbTransport(UdpTransport::UsbNcm));
+    CHECK(IsWiredUsbTransport(UdpTransport::AvpUsb));
+
+    CHECK(IsVisionProClientName("OXRSys visionOS"));
+    CHECK(IsVisionProClientName("Apple Vision Pro"));
+    CHECK_FALSE(IsVisionProClientName("Quest 3"));
+    CHECK_FALSE(IsVisionProClientName("Pico 4"));
+    CHECK_FALSE(IsVisionProClientName("OXRSys Simulator"));
+    CHECK_FALSE(IsVisionProClientName(""));
+}
+
 TEST_CASE("Stream foveation snapshot keeps the preset its encoded size was built for", "[streaming][foveation]")
 {
     using namespace oxr::protocol;

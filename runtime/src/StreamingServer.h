@@ -543,6 +543,7 @@ private:
     bool usbAdbEnabled_ = true;
     std::atomic_bool clientUsesUsbAdb_{false};
     std::atomic_bool clientUsesUsbNetwork_{false};
+    std::atomic_bool clientUsesAvpUsb_{false};
 
     // Client info
     std::string clientIp_;

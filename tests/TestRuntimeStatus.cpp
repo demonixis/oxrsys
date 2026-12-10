@@ -162,6 +162,13 @@ TEST_CASE("RuntimeStatus writes streaming stats only while streaming", "[runtime
     RuntimeStatus::SetStreamingStats(stats);
     CHECK(Contains(ReadFile(statusPath), "\"encoder_10bit_active\": false"));
 
+    RuntimeStatus::SetStreaming("avp_usb", "OXRSys visionOS");
+    const std::string avpUsbStatus = ReadFile(statusPath);
+    CHECK(Contains(avpUsbStatus, "\"state\": \"streaming\""));
+    CHECK(Contains(avpUsbStatus, "\"transport\": \"avp_usb\""));
+    CHECK(Contains(avpUsbStatus, "\"device_type\": \"vision_pro\""));
+    CHECK(Contains(avpUsbStatus, "\"client_name\": \"OXRSys visionOS\""));
+
     RuntimeStatus::SetIdle();
     const std::string idleStatus = ReadFile(statusPath);
 

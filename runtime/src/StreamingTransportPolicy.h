@@ -2,12 +2,47 @@
 
 #pragma once
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace oxrsys::streaming_transport
 {
+
+struct Ipv4Subnet
+{
+    uint32_t networkHostOrder = 0;
+    uint32_t maskHostOrder = 0;
+};
+
+enum class UdpTransport
+{
+    Wifi,
+    UsbNcm,
+    AvpUsb,
+};
+
+inline const char* UdpTransportName(UdpTransport transport)
+{
+    switch (transport)
+    {
+        case UdpTransport::UsbNcm:
+            return "usb_ncm";
+        case UdpTransport::AvpUsb:
+            return "avp_usb";
+        case UdpTransport::Wifi:
+        default:
+            return "wifi";
+    }
+}
+
+inline bool IsWiredUsbTransport(UdpTransport transport)
+{
+    return transport == UdpTransport::UsbNcm || transport == UdpTransport::AvpUsb;
+}
 
 inline bool UsbAdbTcpListenersReady(bool controlReady,
                                     bool videoReady,
@@ -21,16 +56,71 @@ inline bool UsbAdbTcpListenersReady(bool controlReady,
            (!spatialBackendAttached || spatialReady);
 }
 
-// OXRSys Home gives the USB network (CDC-NCM) link fixed addresses in 192.168.42.0/24: the Mac
-// is 192.168.42.1 and the Quest 192.168.42.2. Clients on it use the WiFi UDP path.
-inline bool IsUsbNetworkClientAddress(const std::string& ip)
+inline bool ParseIpv4HostOrder(const std::string& ip, uint32_t& addrHostOrder)
 {
     in_addr addr = {};
     if (inet_pton(AF_INET, ip.c_str(), &addr) != 1)
     {
         return false;
     }
-    return (ntohl(addr.s_addr) & 0xFFFFFF00u) == 0xC0A82A00u;
+    addrHostOrder = ntohl(addr.s_addr);
+    return true;
+}
+
+// OXRSys Home gives the USB network (CDC-NCM) link fixed addresses in 192.168.42.0/24: the Mac
+// is 192.168.42.1 and the Quest 192.168.42.2. Clients on it use the WiFi UDP path.
+inline bool IsUsbNetworkClientAddress(uint32_t peerAddrHostOrder)
+{
+    return (peerAddrHostOrder & 0xFFFFFF00u) == 0xC0A82A00u;
+}
+
+inline bool IsUsbNetworkClientAddress(const std::string& ip)
+{
+    uint32_t addrHostOrder = 0;
+    return ParseIpv4HostOrder(ip, addrHostOrder) && IsUsbNetworkClientAddress(addrHostOrder);
+}
+
+inline bool IsPeerInSubnets(uint32_t peerAddrHostOrder, const std::vector<Ipv4Subnet>& subnets)
+{
+    if (peerAddrHostOrder == 0)
+    {
+        return false;
+    }
+    for (const Ipv4Subnet& subnet : subnets)
+    {
+        if (subnet.maskHostOrder == 0)
+        {
+            continue;
+        }
+        if ((peerAddrHostOrder & subnet.maskHostOrder) ==
+            (subnet.networkHostOrder & subnet.maskHostOrder))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool IsVisionProClientName(std::string clientName)
+{
+    std::transform(clientName.begin(), clientName.end(), clientName.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return clientName.find("vision") != std::string::npos;
+}
+
+inline UdpTransport ClassifyUdpTransport(uint32_t peerAddrHostOrder,
+                                         const std::vector<Ipv4Subnet>& wiredUsbSubnets,
+                                         bool isVisionPro)
+{
+    if (IsUsbNetworkClientAddress(peerAddrHostOrder))
+    {
+        return UdpTransport::UsbNcm;
+    }
+    if (isVisionPro && IsPeerInSubnets(peerAddrHostOrder, wiredUsbSubnets))
+    {
+        return UdpTransport::AvpUsb;
+    }
+    return UdpTransport::Wifi;
 }
 
 } // namespace oxrsys::streaming_transport

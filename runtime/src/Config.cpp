@@ -331,6 +331,31 @@ static bool IsSupportedRefreshRate(uint32_t value)
     return value == 60 || value == 72 || value == 80 || value == 90 || value == 120;
 }
 
+static constexpr int kMinCustomRenderDimension = 512;
+static constexpr int kMaxCustomRenderDimension = 4096;
+
+static uint32_t NormalizeCustomRenderDimension(int value)
+{
+    const int clamped = std::clamp(value, kMinCustomRenderDimension, kMaxCustomRenderDimension);
+    return static_cast<uint32_t>(((clamped + 4) / 8) * 8);
+}
+
+static uint32_t NormalizeCustomRenderDimension(uint32_t value)
+{
+    const uint32_t clamped = std::clamp<uint32_t>(
+        value,
+        static_cast<uint32_t>(kMinCustomRenderDimension),
+        static_cast<uint32_t>(kMaxCustomRenderDimension));
+    return ((clamped + 4u) / 8u) * 8u;
+}
+
+static bool IsValidRenderDevice(const std::string& value)
+{
+    return value == "quest1" || value == "quest2" || value == "quest3" ||
+           value == "quest3s" || value == "quest_pro" || value == "pico4" ||
+           value == "avp" || value == "custom";
+}
+
 static std::string ParseString(std::string value)
 {
     value = Trim(value);
@@ -425,9 +450,25 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         else if (key == "render_device")
         {
             value = ParseString(value);
-            if (value == "quest2" || value == "quest3" || value == "quest3_native" || value == "avp")
+            if (IsValidRenderDevice(value))
             {
                 values.renderDevice = value;
+            }
+        }
+        else if (key == "custom_render_width")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.customRenderWidth = NormalizeCustomRenderDimension(val);
+            }
+        }
+        else if (key == "custom_render_height")
+        {
+            int val;
+            if (ParseInteger(value, val))
+            {
+                values.customRenderHeight = NormalizeCustomRenderDimension(val);
             }
         }
         else if (key == "stage_height_offset_m")
@@ -620,6 +661,12 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         values.appAlphaBlendPassthrough = legacyAppAlphaBlendPassthrough;
     }
 
+    if (!IsValidRenderDevice(values.renderDevice))
+    {
+        values.renderDevice = "quest3";
+    }
+    values.customRenderWidth = NormalizeCustomRenderDimension(values.customRenderWidth);
+    values.customRenderHeight = NormalizeCustomRenderDimension(values.customRenderHeight);
     values.resolutionScale = std::clamp(values.resolutionScale, 0.25f, 1.0f);
     values.dynamicResolutionMinScale =
         std::clamp(values.dynamicResolutionMinScale, 0.25f, values.resolutionScale);
@@ -713,8 +760,11 @@ bool Config::ReloadIfChangedLocked(bool force)
 
     if (!force)
     {
+        uint32_t baseEyeWidth = 0;
+        uint32_t baseEyeHeight = 0;
+        RenderBaseEyeResolution(newValues, baseEyeWidth, baseEyeHeight);
         spdlog::info(
-            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} dyn_min={:.2f} keyframe={}s codec={} preset={} transport={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
+            "OXRSys: Reloaded config from {} (runtime_enabled={} bitrate={}Mbps fov={} refresh={}Hz res_scale={:.2f} render_device={} base_eye={}x{} dyn_min={:.2f} keyframe={}s codec={} preset={} transport={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={} quest_logcat={})",
             configFilePath,
             newValues.runtimeEnabled,
             newValues.bitrateMbps,
@@ -722,6 +772,8 @@ bool Config::ReloadIfChangedLocked(bool force)
             newValues.refreshRateHz,
             newValues.resolutionScale,
             newValues.renderDevice,
+            baseEyeWidth,
+            baseEyeHeight,
             newValues.dynamicResolutionMinScale,
             newValues.keyframeIntervalSec,
             newValues.videoCodec,
@@ -770,30 +822,51 @@ struct EyeResolution
 
 // Per-eye base render resolution for each supported target headset. The render scale is applied
 // on top of this; the device choice sets the resolution, the scale sets how much of it we stream.
-EyeResolution DeviceBaseEyeResolution(const std::string& device)
+EyeResolution DeviceBaseEyeResolution(const ConfigValues& values)
 {
-    if (device == "quest2")
+    const std::string& device = values.renderDevice;
+    if (device == "quest1")
+    {
+        return {1440, 1600};
+    }
+    if (device == "quest2" || device == "quest3s")
     {
         return {1440, 1584};
     }
-    if (device == "quest3_native")
+    if (device == "quest_pro")
     {
-        return {2064, 2208};
+        return {1800, 1920};
+    }
+    if (device == "pico4")
+    {
+        return {1512, 1512};
     }
     if (device == "avp")
     {
         return {3024, 3360};
+    }
+    if (device == "custom")
+    {
+        return {
+            NormalizeCustomRenderDimension(values.customRenderWidth),
+            NormalizeCustomRenderDimension(values.customRenderHeight),
+        };
     }
     // "quest3" and any unknown value fall back to the default base.
     return {1512, 1680};
 }
 } // namespace
 
-void RenderBaseEyeResolution(uint32_t& width, uint32_t& height)
+void RenderBaseEyeResolution(const ConfigValues& values, uint32_t& width, uint32_t& height)
 {
-    const EyeResolution base = DeviceBaseEyeResolution(Config::Get().GetValues().renderDevice);
+    const EyeResolution base = DeviceBaseEyeResolution(values);
     width = base.width;
     height = base.height;
+}
+
+void RenderBaseEyeResolution(uint32_t& width, uint32_t& height)
+{
+    RenderBaseEyeResolution(Config::Get().GetValues(), width, height);
 }
 
 ConfigValues Config::GetValues()
@@ -840,10 +913,14 @@ void Config::SetupLogging()
     spdlog::set_default_logger(logger);
     spdlog::flush_every(std::chrono::seconds(1));
 
+    uint32_t baseEyeWidth = 0;
+    uint32_t baseEyeHeight = 0;
+    RenderBaseEyeResolution(values_, baseEyeWidth, baseEyeHeight);
     spdlog::info("OXRSys Runtime starting (config from {})", configFilePath);
     spdlog::info("  runtime_enabled={} file_logging={} quest_logcat={}",
                   values_.runtimeEnabled, values_.fileLogging, values_.questLogcat);
-    spdlog::info("  bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} transport={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
+    spdlog::info("  render_device={} base_eye={}x{} bitrate={}Mbps fov={}° refresh={}Hz res_scale={:.2f} dyn_min={:.2f} keyframe={}s preset={} transport={} ffe={} client_ffr={} upscaling={} sharpen={:.2f} reprojection={} abr={} passthrough={} app_alpha_blend={} occlusion={} spatial={}/{}/{}/{} audio={}",
+                  values_.renderDevice, baseEyeWidth, baseEyeHeight,
                   values_.bitrateMbps, values_.fovDegrees, values_.refreshRateHz,
                   values_.resolutionScale, values_.dynamicResolutionMinScale,
                   values_.keyframeIntervalSec,

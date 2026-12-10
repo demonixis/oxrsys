@@ -262,14 +262,166 @@ client_sharpening = 0.8suffix
     CHECK(values.clientSharpening == 0.25f);
 }
 
-TEST_CASE("Config parser accepts the Quest 3 native render preset", "[config]")
+TEST_CASE("Config parser supports all 8 render_device presets and resolves base eye resolutions", "[config]")
 {
-    std::istringstream input(R"TOML(
-[streaming]
-render_device = "quest3_native"
-)TOML");
+    struct PresetExpectation
+    {
+        const char* name;
+        uint32_t width;
+        uint32_t height;
+    };
 
-    CHECK(ParseConfigToml(input).renderDevice == "quest3_native");
+    const PresetExpectation expectations[] = {
+        {"quest1", 1440, 1600},
+        {"quest2", 1440, 1584},
+        {"quest3", 1512, 1680},
+        {"quest3s", 1440, 1584},
+        {"quest_pro", 1800, 1920},
+        {"pico4", 1512, 1512},
+        {"avp", 3024, 3360},
+        {"custom", 1512, 1680},
+    };
+
+    for (const PresetExpectation& expectation : expectations)
+    {
+        CAPTURE(expectation.name);
+        std::istringstream input(std::string("[streaming]\nrender_device = \"") +
+                                 expectation.name + "\"\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.renderDevice == expectation.name);
+
+        uint32_t width = 0;
+        uint32_t height = 0;
+        RenderBaseEyeResolution(values, width, height);
+        CHECK(width == expectation.width);
+        CHECK(height == expectation.height);
+    }
+
+    // Legacy quest3_native and unknown presets fall back safely to quest3.
+    for (const char* invalidName : {"quest3_native", "quest4", "unknown", ""})
+    {
+        CAPTURE(invalidName);
+        std::istringstream input(std::string("[streaming]\nrender_device = \"") +
+                                 invalidName + "\"\n");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.renderDevice == "quest3");
+
+        uint32_t width = 0;
+        uint32_t height = 0;
+        RenderBaseEyeResolution(values, width, height);
+        CHECK(width == 1512);
+        CHECK(height == 1680);
+    }
+
+    // An invalid default renderDevice is normalized to quest3.
+    ConfigValues invalidDefaults;
+    invalidDefaults.renderDevice = "quest3_native";
+    std::istringstream emptyInput("");
+    const ConfigValues normalized = ParseConfigToml(emptyInput, invalidDefaults);
+    CHECK(normalized.renderDevice == "quest3");
+}
+
+TEST_CASE("Config parser clamps and 8-px aligns custom render dimensions", "[config]")
+{
+    CHECK(ConfigValues{}.customRenderWidth == 1512);
+    CHECK(ConfigValues{}.customRenderHeight == 1680);
+
+    {
+        std::istringstream input(R"TOML(
+[streaming]
+render_device = "custom"
+custom_render_width = 2160 # exact multiple of 8
+custom_render_height = 2064
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.renderDevice == "custom");
+        CHECK(values.customRenderWidth == 2160);
+        CHECK(values.customRenderHeight == 2064);
+
+        uint32_t width = 0;
+        uint32_t height = 0;
+        RenderBaseEyeResolution(values, width, height);
+        CHECK(width == 2160);
+        CHECK(height == 2064);
+    }
+
+    {
+        // Nearest multiple of 8: 1003 -> 1000, 1004 -> 1008.
+        std::istringstream input(R"TOML(
+[streaming]
+render_device = "custom"
+custom_render_width = 1003
+custom_render_height = 1004
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.customRenderWidth == 1000);
+        CHECK(values.customRenderHeight == 1008);
+    }
+
+    {
+        // Upper rounding boundary stays within 4096; exact 1512/1800 remain unchanged.
+        std::istringstream input(R"TOML(
+[streaming]
+custom_render_width = 4095
+custom_render_height = 4091
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.customRenderWidth == 4096);
+        CHECK(values.customRenderHeight == 4088);
+    }
+
+    {
+        // Values below 512 or above 4096 clamp to [512, 4096].
+        std::istringstream low(R"TOML(
+[streaming]
+custom_render_width = 200
+custom_render_height = -100
+)TOML");
+        const ConfigValues lowValues = ParseConfigToml(low);
+        CHECK(lowValues.customRenderWidth == 512);
+        CHECK(lowValues.customRenderHeight == 512);
+
+        std::istringstream high(R"TOML(
+[streaming]
+custom_render_width = 8192
+custom_render_height = 4097
+)TOML");
+        const ConfigValues highValues = ParseConfigToml(high);
+        CHECK(highValues.customRenderWidth == 4096);
+        CHECK(highValues.customRenderHeight == 4096);
+    }
+
+    {
+        // Malformed custom dimensions preserve the last valid value.
+        std::istringstream malformed(R"TOML(
+[streaming]
+custom_render_width = 1800
+custom_render_width = 1800px
+custom_render_height = 1920
+custom_render_height = nope
+)TOML");
+        const ConfigValues values = ParseConfigToml(malformed);
+        CHECK(values.customRenderWidth == 1800);
+        CHECK(values.customRenderHeight == 1920);
+    }
+
+    {
+        // Non-custom presets ignore custom dimensions; direct custom resolution still normalizes.
+        ConfigValues values;
+        values.renderDevice = "pico4";
+        values.customRenderWidth = 300;
+        values.customRenderHeight = 5000;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        RenderBaseEyeResolution(values, width, height);
+        CHECK(width == 1512);
+        CHECK(height == 1512);
+
+        values.renderDevice = "custom";
+        RenderBaseEyeResolution(values, width, height);
+        CHECK(width == 512);
+        CHECK(height == 4096);
+    }
 }
 
 TEST_CASE("Config parser accepts the medium_plus foveated encoding preset", "[config]")

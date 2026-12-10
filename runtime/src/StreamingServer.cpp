@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -28,8 +29,11 @@
 #include <numeric>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 
@@ -417,6 +421,138 @@ struct EncodeTelemetry
     Clock::time_point lastLogTime = Clock::now();
 };
 
+bool HasUsbAncestor(io_registry_entry_t entry)
+{
+    io_registry_entry_t current = entry;
+    IOObjectRetain(current);
+    for (int depth = 0; depth < 64; ++depth)
+    {
+        if (IOObjectConformsTo(current, "IOUSBHostDevice") != 0 ||
+            IOObjectConformsTo(current, "IOUSBDevice") != 0)
+        {
+            IOObjectRelease(current);
+            return true;
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        const kern_return_t status =
+            IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
+        IOObjectRelease(current);
+        if (status != KERN_SUCCESS || parent == IO_OBJECT_NULL)
+        {
+            return false;
+        }
+        current = parent;
+    }
+    IOObjectRelease(current);
+    return false;
+}
+
+std::unordered_set<std::string> EnumerateWiredUsbEthernetInterfaceNames()
+{
+    std::unordered_set<std::string> names;
+    CFMutableDictionaryRef matching = IOServiceMatching("IOEthernetInterface");
+    if (matching == nullptr)
+    {
+        return names;
+    }
+
+    io_iterator_t iterator = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) != KERN_SUCCESS)
+    {
+        return names;
+    }
+
+    io_object_t service = IO_OBJECT_NULL;
+    while ((service = IOIteratorNext(iterator)) != IO_OBJECT_NULL)
+    {
+        // Exclude Wi-Fi interfaces (USB Wi-Fi dongles also conform to IOEthernetInterface).
+        if (IOObjectConformsTo(service, "IO80211Interface") == 0 && HasUsbAncestor(service))
+        {
+            CFTypeRef bsdNameRef = IORegistryEntryCreateCFProperty(
+                service, CFSTR("BSD Name"), kCFAllocatorDefault, 0);
+            if (bsdNameRef != nullptr)
+            {
+                if (CFGetTypeID(bsdNameRef) == CFStringGetTypeID())
+                {
+                    char buffer[IFNAMSIZ] = {};
+                    if (CFStringGetCString(static_cast<CFStringRef>(bsdNameRef),
+                                           buffer, sizeof(buffer), kCFStringEncodingUTF8) &&
+                        buffer[0] != '\0')
+                    {
+                        names.emplace(buffer);
+                    }
+                }
+                CFRelease(bsdNameRef);
+            }
+        }
+        IOObjectRelease(service);
+    }
+
+    IOObjectRelease(iterator);
+    return names;
+}
+
+std::vector<oxrsys::streaming_transport::Ipv4Subnet> EnumerateWiredUsbIpv4Subnets()
+{
+    std::vector<oxrsys::streaming_transport::Ipv4Subnet> subnets;
+    const std::unordered_set<std::string> usbInterfaces = EnumerateWiredUsbEthernetInterfaceNames();
+    if (usbInterfaces.empty())
+    {
+        return subnets;
+    }
+
+    struct ifaddrs* ifas = nullptr;
+    if (getifaddrs(&ifas) != 0 || ifas == nullptr)
+    {
+        return subnets;
+    }
+
+    for (struct ifaddrs* ifa = ifas; ifa != nullptr; ifa = ifa->ifa_next)
+    {
+        if (ifa->ifa_name == nullptr ||
+            ifa->ifa_addr == nullptr ||
+            ifa->ifa_netmask == nullptr ||
+            ifa->ifa_addr->sa_family != AF_INET)
+        {
+            continue;
+        }
+        if (ifa->ifa_netmask->sa_family != AF_INET && ifa->ifa_netmask->sa_family != AF_UNSPEC)
+        {
+            continue;
+        }
+        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0 ||
+            (ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING))
+        {
+            continue;
+        }
+        if (usbInterfaces.find(ifa->ifa_name) == usbInterfaces.end())
+        {
+            continue;
+        }
+
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr);
+        sockaddr_in netmask = {};
+        const size_t maskCopyLen = std::min<size_t>(ifa->ifa_netmask->sa_len, sizeof(netmask));
+        if (maskCopyLen <= offsetof(sockaddr_in, sin_addr))
+        {
+            continue;
+        }
+        memcpy(&netmask, ifa->ifa_netmask, maskCopyLen);
+
+        const uint32_t addrHostOrder = ntohl(addr->sin_addr.s_addr);
+        const uint32_t maskHostOrder = ntohl(netmask.sin_addr.s_addr);
+        if (addrHostOrder == 0 || maskHostOrder == 0)
+        {
+            continue;
+        }
+
+        subnets.push_back({addrHostOrder & maskHostOrder, maskHostOrder});
+    }
+
+    freeifaddrs(ifas);
+    return subnets;
+}
+
 } // namespace
 
 StreamingServer::StreamingServer()
@@ -514,6 +650,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     clientSupportsSpatialEntity_.store(false);
     appSubmittedAlphaBlendFrame_.store(false);
     clientUsesUsbNetwork_.store(false);
+    clientUsesAvpUsb_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     {
         std::lock_guard<std::mutex> lock(streamConfigMutex_);
@@ -688,6 +825,8 @@ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
         clientName_.clear();
         clientPort_ = 0;
         clientUsesUsbAdb_.store(false);
+        clientUsesUsbNetwork_.store(false);
+        clientUsesAvpUsb_.store(false);
     }
 
     oxrsys::runtime_socket::Close(broadcastSocket_);
@@ -1565,7 +1704,7 @@ void StreamingServer::EncodeThread()
                         stats.foveatedEncodingStatus = "inactive";
                     }
                     stats.clientFoveationPreset = config.clientFoveationPreset;
-                    stats.clientUpscaling = config.clientUpscaling;
+                    stats.clientUpscaling = sessionConfig.clientUpscaling;
                     stats.clientReprojectionMode =
                         ClientReprojectionModeName(server->clientReprojectionMode_.load());
                     stats.abrMode = abrModeName;
@@ -1728,13 +1867,26 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     std::string clientName(clientConnect.deviceName,
         BoundedStringLength(clientConnect.deviceName, sizeof(clientConnect.deviceName)));
 
+    const uint32_t peerAddrHostOrder = ntohl(clientAddr.sin_addr.s_addr);
+    const bool isVisionPro = oxrsys::streaming_transport::IsVisionProClientName(clientName);
+    const std::vector<oxrsys::streaming_transport::Ipv4Subnet> wiredUsbSubnets =
+        isVisionPro && !oxrsys::streaming_transport::IsUsbNetworkClientAddress(peerAddrHostOrder)
+            ? EnumerateWiredUsbIpv4Subnets()
+            : std::vector<oxrsys::streaming_transport::Ipv4Subnet>{};
+    const oxrsys::streaming_transport::UdpTransport udpTransport =
+        oxrsys::streaming_transport::ClassifyUdpTransport(
+            peerAddrHostOrder, wiredUsbSubnets, isVisionPro);
+
     {
         std::lock_guard<std::mutex> lock(clientMutex_);
         clientIp_ = ipStr;
         clientPort_ = ntohs(clientAddr.sin_port);
         clientName_ = clientName;
         clientUsesUsbAdb_.store(false);
-        clientUsesUsbNetwork_.store(oxrsys::streaming_transport::IsUsbNetworkClientAddress(ipStr));
+        clientUsesUsbNetwork_.store(
+            udpTransport == oxrsys::streaming_transport::UdpTransport::UsbNcm);
+        clientUsesAvpUsb_.store(
+            udpTransport == oxrsys::streaming_transport::UdpTransport::AvpUsb);
     }
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
@@ -1946,13 +2098,17 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                         encoder_->ForceKeyframe();
                         frameIndex_ = 0;
                         encoderReady = true;
-                        const bool usbNetworkClient =
-                            oxrsys::streaming_transport::IsUsbNetworkClientAddress(clientIp_);
+                        const char* transportName =
+                            oxrsys::streaming_transport::UdpTransportName(udpTransport);
+                        const char* transportLabel =
+                            udpTransport == oxrsys::streaming_transport::UdpTransport::UsbNcm ? "USB network" :
+                            udpTransport == oxrsys::streaming_transport::UdpTransport::AvpUsb ? "AVP USB Ethernet" :
+                            "WiFi";
                         spdlog::info("StreamingServer: Client connected via {}: {} ({}:{}) refresh={}Hz codec={} tenBit={} backend={}",
-                                      usbNetworkClient ? "USB network" : "WiFi",
-                                      clientName, clientIp_, clientPort_, negotiatedRefresh,
+                                      transportLabel,
+                                      clientName, ipStr, ntohs(clientAddr.sin_port), negotiatedRefresh,
                                       VideoCodecName(selectedCodec), activeTenBit, backendCapabilities.backendName);
-                        RuntimeStatus::SetStreaming(usbNetworkClient ? "usb_ncm" : "wifi", clientName);
+                        RuntimeStatus::SetStreaming(transportName, clientName);
                         break;
                     }
                     spdlog::warn("StreamingServer: {} failed to initialize {}; trying fallback codec if available",
@@ -1980,6 +2136,8 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
     {
         InvalidateCallbackAccess();
         RuntimeStatus::SetIdle();
+        clientUsesUsbNetwork_.store(false);
+        clientUsesAvpUsb_.store(false);
         state_.store(State::Broadcasting);
         if (wifiEnabled_ && running_.load())
         {
@@ -2040,6 +2198,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
         clientName_ = clientName;
         clientUsesUsbAdb_.store(true);
         clientUsesUsbNetwork_.store(false);
+        clientUsesAvpUsb_.store(false);
     }
     clientSupportsStreamReconfigure_.store(
         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
@@ -2379,6 +2538,7 @@ void StreamingServer::HandleClientDisconnect()
     clientSupportsSpatialEntity_.store(false);
     appSubmittedAlphaBlendFrame_.store(false);
     clientUsesUsbNetwork_.store(false);
+    clientUsesAvpUsb_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     SetActiveSessionConfig({});
     {
@@ -2493,7 +2653,8 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
         sample.appSubmittedFps = appSubmittedFps;
         sample.targetRefreshRateHz = targetRefreshRateHz_.load();
         sample.reportIntervalSeconds = reportIntervalSeconds;
-        sample.isUsbTransport = clientUsesUsbAdb_.load() || clientUsesUsbNetwork_.load();
+        sample.isUsbTransport =
+            clientUsesUsbAdb_.load() || clientUsesUsbNetwork_.load() || clientUsesAvpUsb_.load();
 
         oxrsys::streaming_abr::Decision decision = abrController_.Update(sample);
         {

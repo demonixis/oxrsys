@@ -19,7 +19,9 @@ struct ConfigValues
     uint32_t refreshRateHz = 72;    // Preferred headset refresh rate
     float resolutionScale = 0.75f;  // Encode resolution multiplier (0.25-1.0)
     float dynamicResolutionMinScale = 0.50f; // Lowest ABR full-mode encode scale (0.25-resolutionScale)
-    std::string renderDevice = "quest3"; // Per-eye render resolution target: "quest2", "quest3", "quest3_native", "avp"
+    std::string renderDevice = "quest3"; // Per-eye render resolution target: "quest1", "quest2", "quest3", "quest3s", "quest_pro", "pico4", "avp", "custom"
+    uint32_t customRenderWidth = 1512;   // Custom per-eye render width when render_device = "custom" (512-4096, 8-px aligned)
+    uint32_t customRenderHeight = 1680;  // Custom per-eye render height when render_device = "custom" (512-4096, 8-px aligned)
     uint32_t keyframeIntervalSec = 2; // Seconds between forced keyframes
     std::string videoCodec = "h265"; // "h265", "h264", "auto"
     std::string encoderPreset = "balanced"; // "quality", "balanced", "speed"
@@ -81,6 +83,7 @@ struct ConfigValues
 ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults = {});
 
 // Per-eye render resolution for the configured `render_device`, advertised to the app.
+void RenderBaseEyeResolution(const ConfigValues& values, uint32_t& width, uint32_t& height);
 void RenderBaseEyeResolution(uint32_t& width, uint32_t& height);
 
 /**

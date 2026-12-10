@@ -58,6 +58,8 @@ target_link_libraries(oxrsys_runtime PRIVATE
     glm::glm
     OXRSYS::VulkanHeaders
     ${CMAKE_DL_LIBS}
+    "-framework CoreFoundation"
+    "-framework IOKit"
     "-framework Metal"
     "-framework MetalPerformanceShaders"
     "-framework Foundation"
