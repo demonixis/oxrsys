@@ -294,19 +294,6 @@ nonisolated enum RenderDeviceSetting: String, CaseIterable, Identifiable, Codabl
         }
     }
 
-    var supportedEffectiveTransports: [EffectiveTransportKind] {
-        switch self {
-        case .avp:
-            return [.wifi, .avpUsb]
-        case .quest1, .pico4:
-            return [.wifi, .usbAdb]
-        case .quest2, .quest3, .quest3s, .questPro:
-            return [.wifi, .usbAdb, .usbNcm]
-        case .custom:
-            return [.wifi, .usbAdb, .usbNcm, .avpUsb]
-        }
-    }
-
     /// Matches runtime BuildStreamLayout() 16-pixel alignment per eye.
     func encodedEyeResolution(at scale: Double) -> (width: Int, height: Int) {
         let clamped = min(max(scale, 0.25), 1.0)
@@ -757,6 +744,7 @@ struct HomeRuntimeActivity: Equatable {
     var lastDisconnectReason: String?
     var lastError: String?
     var localNetworkError: String?
+    var peerToPeerLink: String?
 
     static let idle = HomeRuntimeActivity()
 
@@ -802,10 +790,23 @@ struct HomeRuntimeActivity: Equatable {
         return nil
     }
 
+    var peerToPeerInterfaceName: String? {
+        guard let peerToPeerLink, peerToPeerLink.hasPrefix("connected:") else {
+            return nil
+        }
+        let interfaceName = String(peerToPeerLink.dropFirst("connected:".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return interfaceName.isEmpty ? nil : interfaceName
+    }
+
+    var isPeerToPeerConnected: Bool {
+        peerToPeerInterfaceName != nil
+    }
+
     var stateDisplayName: String {
         switch (state, transport) {
         case (.streaming, .wifi):
-            return "Streaming (WiFi)"
+            return isPeerToPeerConnected ? "Streaming (WiFi · AWDL)" : "Streaming (WiFi)"
         case (.streaming, .usbAdb):
             return "Streaming (USB)"
         case (.streaming, .usbNcm):
@@ -883,7 +884,8 @@ struct HomeRuntimeActivity: Equatable {
             lastRefusedClient: nonEmptyStringValue(object["last_refused_client"]),
             lastDisconnectReason: nonEmptyStringValue(object["last_disconnect_reason"]),
             lastError: nonEmptyStringValue(object["last_error"]),
-            localNetworkError: nonEmptyStringValue(object["local_network_error"])
+            localNetworkError: nonEmptyStringValue(object["local_network_error"]),
+            peerToPeerLink: nonEmptyStringValue(object["peer_to_peer_link"])
         )
     }
 
@@ -1131,88 +1133,6 @@ nonisolated enum MacWifiBridge {
         return normalized.contains("wi-fi") ||
                normalized.contains("wifi") ||
                normalized.contains("airport")
-    }
-}
-
-struct MacNetworkInterfaceAddress: Identifiable, Equatable, Sendable {
-    let id: String
-    let interface: String
-    let address: String
-
-    init(interface: String, address: String) {
-        self.id = "\(interface)-\(address)"
-        self.interface = interface
-        self.address = address
-    }
-}
-
-enum HomeNetworkInterfaces {
-    /// Returns active IPv4 addresses on non-loopback, non-Wi-Fi local interfaces.
-    static func nonWifiIPv4Addresses(wifiInterfaceName: String?) -> [MacNetworkInterfaceAddress] {
-        var candidates: [MacNetworkInterfaceAddress] = []
-        var interfaceList: UnsafeMutablePointer<ifaddrs>?
-
-        guard getifaddrs(&interfaceList) == 0, let firstInterface = interfaceList else {
-            return []
-        }
-        defer {
-            freeifaddrs(interfaceList)
-        }
-
-        for pointer in sequence(first: firstInterface, next: { $0.pointee.ifa_next }) {
-            let interface = pointer.pointee
-            let flags = interface.ifa_flags
-            guard (flags & UInt32(IFF_UP | IFF_RUNNING)) == UInt32(IFF_UP | IFF_RUNNING),
-                  (flags & UInt32(IFF_LOOPBACK)) == 0,
-                  let socketAddress = interface.ifa_addr,
-                  socketAddress.pointee.sa_family == UInt8(AF_INET) else {
-                continue
-            }
-
-            let interfaceName = String(cString: interface.ifa_name)
-            var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            let result = getnameinfo(
-                socketAddress,
-                socklen_t(socketAddress.pointee.sa_len),
-                &hostname,
-                socklen_t(hostname.count),
-                nil,
-                0,
-                NI_NUMERICHOST
-            )
-            guard result == 0 else { continue }
-            let address = String(cString: hostname)
-            candidates.append(MacNetworkInterfaceAddress(interface: interfaceName, address: address))
-        }
-
-        return filterNonWifiIPv4Addresses(candidates, wifiInterfaceName: wifiInterfaceName)
-    }
-
-    /// Excludes loopback and the detected Wi-Fi interface instead of hardcoding en0.
-    static func filterNonWifiIPv4Addresses(
-        _ candidates: [MacNetworkInterfaceAddress],
-        wifiInterfaceName: String?
-    ) -> [MacNetworkInterfaceAddress] {
-        var seen = Set<String>()
-        var filtered: [MacNetworkInterfaceAddress] = []
-        for candidate in candidates {
-            // Exclude loopback and the detected Wi-Fi interface.
-            if candidate.interface.hasPrefix("lo") {
-                continue
-            }
-            if let wifiInterfaceName, !wifiInterfaceName.isEmpty, candidate.interface == wifiInterfaceName {
-                continue
-            }
-            if seen.insert(candidate.id).inserted {
-                filtered.append(candidate)
-            }
-        }
-        return filtered.sorted {
-            if $0.interface == $1.interface {
-                return $0.address < $1.address
-            }
-            return $0.interface < $1.interface
-        }
     }
 }
 
@@ -1752,18 +1672,24 @@ nonisolated struct AdbUsbBanner: Sendable {
 }
 
 nonisolated final class AdbUsbConnection {
-    nonisolated private static let usbInterfaceUserClientTypeID = AdbUsbConnection.uuid(
-        0x2d, 0x97, 0x86, 0xc6, 0x9e, 0xf3, 0x11, 0xd4,
-        0xad, 0x51, 0x00, 0x0a, 0x27, 0x05, 0x28, 0x61
-    )
-    nonisolated private static let cfPluginInterfaceID = AdbUsbConnection.uuid(
-        0xc2, 0x44, 0xe8, 0x58, 0x10, 0x9c, 0x11, 0xd4,
-        0x91, 0xd4, 0x00, 0x50, 0xe4, 0xc6, 0x42, 0x6f
-    )
-    nonisolated private static let usbInterfaceInterfaceID300 = AdbUsbConnection.uuid(
-        0xbc, 0xea, 0xad, 0xdc, 0x88, 0x4d, 0x4f, 0x27,
-        0x83, 0x40, 0x36, 0xd6, 0x9f, 0xab, 0x90, 0xf6
-    )
+    nonisolated private static var usbInterfaceUserClientTypeID: CFUUID {
+        AdbUsbConnection.uuid(
+            0x2d, 0x97, 0x86, 0xc6, 0x9e, 0xf3, 0x11, 0xd4,
+            0xad, 0x51, 0x00, 0x0a, 0x27, 0x05, 0x28, 0x61
+        )
+    }
+    nonisolated private static var cfPluginInterfaceID: CFUUID {
+        AdbUsbConnection.uuid(
+            0xc2, 0x44, 0xe8, 0x58, 0x10, 0x9c, 0x11, 0xd4,
+            0x91, 0xd4, 0x00, 0x50, 0xe4, 0xc6, 0x42, 0x6f
+        )
+    }
+    nonisolated private static var usbInterfaceInterfaceID300: CFUUID {
+        AdbUsbConnection.uuid(
+            0xbc, 0xea, 0xad, 0xdc, 0x88, 0x4d, 0x4f, 0x27,
+            0x83, 0x40, 0x36, 0xd6, 0x9f, 0xab, 0x90, 0xf6
+        )
+    }
 
     // kIOUSBTransactionTimeout, which ReadPipeTO returns when its timeout expires; the IOKit macro
     // is not imported into Swift.

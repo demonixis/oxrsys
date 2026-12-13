@@ -346,7 +346,7 @@ enum TerminalLaunchScriptBuilder {
         """
     }
 
-    static func shellQuoted(_ value: String) -> String {
+    nonisolated static func shellQuoted(_ value: String) -> String {
         "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 }

@@ -29,6 +29,7 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     var encoderHelper: EncoderHelperSetting = .auto
     var encoderHelperPath = ""
     var transport: StreamingTransportSetting = .wifi
+    var wifiPeerToPeer = false
     var foveatedEncodingPreset: FoveationPresetSetting = .off
     var clientFoveationPreset: ClientFoveationPresetSetting = .auto
     var clientUpscaling = false
@@ -118,6 +119,10 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     # "wifi" uses Wi-Fi only; "usb_adb" enables USB ADB reverse with Wi-Fi fallback;
     # "usb_ncm" enables USB Network (CDC-NCM) with USB ADB and Wi-Fi fallback.
     transport = "wifi"
+
+    # Advertise a direct Wi-Fi peer-to-peer (AWDL) Bonjour service (_oxrsys-p2p._udp)
+    # alongside Wi-Fi discovery when transport = "wifi".
+    wifi_peer_to_peer = false
 
     # Server-side foveated video encoding preset: "off", "light", "medium_plus", "medium", or "high".
     foveated_encoding_preset = "off"
@@ -272,6 +277,9 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
         if let value = stringValue("transport", in: text), let transport = StreamingTransportSetting(rawValue: value) {
             config.transport = transport
         }
+        if let value = boolValue("wifi_peer_to_peer", in: text) {
+            config.wifiPeerToPeer = value
+        }
         if let value = stringValue("foveated_encoding_preset", in: text), let preset = FoveationPresetSetting(rawValue: value) {
             config.foveatedEncodingPreset = preset
         }
@@ -362,6 +370,7 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
                 ("encoder_helper", "\"\(normalized.encoderHelper.rawValue)\""),
                 ("encoder_helper_path", "\"\(normalized.encoderHelperPath)\""),
                 ("transport", "\"\(normalized.transport.rawValue)\""),
+                ("wifi_peer_to_peer", boolString(normalized.wifiPeerToPeer)),
                 ("foveated_encoding_preset", "\"\(normalized.foveatedEncodingPreset.rawValue)\""),
                 ("client_foveation_preset", "\"\(normalized.clientFoveationPreset.rawValue)\""),
                 ("client_upscaling", boolString(normalized.clientUpscaling)),

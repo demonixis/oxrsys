@@ -677,17 +677,107 @@ final class HomeLauncherTests: XCTestCase {
     }
 
     func testAvpUsbSelectionPreservesPeerToPeerOptIn() throws {
+        try expect(
+            OXRSysServerConfig.defaultText.contains("wifi_peer_to_peer = false"),
+            "Expected default TOML template to include wifi_peer_to_peer = false"
+        )
+        let defaultParsed = OXRSysServerConfig.parse(from: OXRSysServerConfig.defaultText)
+        try expect(!defaultParsed.wifiPeerToPeer, "Expected wifi_peer_to_peer to default to false")
+
         let original = """
         [streaming]
         transport = "wifi"
         wifi_peer_to_peer = true
         """
         var config = OXRSysServerConfig.parse(from: original)
+        try expect(config.wifiPeerToPeer, "Expected wifi_peer_to_peer = true to parse")
         config.transport = HomePrimaryTransport.avpUsb.configTransport
 
         let updated = config.merged(into: original)
-        try expect(OXRSysServerConfig.parse(from: updated).transport == .wifi, "Expected AVP USB to use Wi-Fi transport")
+        let reparsed = OXRSysServerConfig.parse(from: updated)
+        try expect(reparsed.transport == .wifi, "Expected AVP USB to use Wi-Fi transport")
+        try expect(reparsed.wifiPeerToPeer, "Expected wifi_peer_to_peer = true to round-trip")
         try expect(updated.contains("wifi_peer_to_peer = true"), "Expected the peer-to-peer setting to survive the save")
+
+        config.wifiPeerToPeer = false
+        let disabled = config.merged(into: updated)
+        try expect(disabled.contains("wifi_peer_to_peer = false"), "Expected disabling wifi_peer_to_peer to serialize false")
+        try expect(!OXRSysServerConfig.parse(from: disabled).wifiPeerToPeer, "Expected disabled wifi_peer_to_peer to round-trip")
+
+        let generatedFromEmpty = OXRSysServerConfig().merged(into: "")
+        try expect(generatedFromEmpty.contains("wifi_peer_to_peer = false"), "Expected fresh merged config to include wifi_peer_to_peer = false")
+    }
+
+    func testRuntimePeerToPeerLinkParsingAndDisplayState() throws {
+        let awdlStreaming = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "vision_pro",
+          "client_name": "Vision Pro",
+          "peer_to_peer_link": "connected:awdl0"
+        }
+        """.utf8))
+        try expect(awdlStreaming?.peerToPeerLink == "connected:awdl0", "Expected peer_to_peer_link to parse")
+        try expect(awdlStreaming?.peerToPeerInterfaceName == "awdl0", "Expected connected AWDL interface name")
+        try expect(awdlStreaming?.isPeerToPeerConnected == true, "Expected connected peer-to-peer link to be active")
+        try expect(awdlStreaming?.stateDisplayName == "Streaming (WiFi · AWDL)", "Expected active AWDL link in WiFi state display")
+
+        let advertising = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "vision_pro",
+          "client_name": "Vision Pro",
+          "peer_to_peer_link": "advertising"
+        }
+        """.utf8))
+        try expect(advertising?.peerToPeerLink == "advertising", "Expected advertising state to parse")
+        try expect(advertising?.isPeerToPeerConnected == false, "Expected advertising not to count as connected")
+        try expect(advertising?.stateDisplayName == "Streaming (WiFi)", "Expected advertising not to alter WiFi display state")
+
+        let off = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "quest",
+          "client_name": "Quest 3",
+          "peer_to_peer_link": "off"
+        }
+        """.utf8))
+        try expect(off?.peerToPeerLink == "off", "Expected off state to parse")
+        try expect(off?.isPeerToPeerConnected == false, "Expected off not to count as connected")
+        try expect(off?.stateDisplayName == "Streaming (WiFi)", "Expected off not to alter WiFi display state")
+
+        let omitted = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "wifi",
+          "device_type": "quest",
+          "client_name": "Quest 3"
+        }
+        """.utf8))
+        try expect(omitted?.peerToPeerLink == nil, "Expected absent peer_to_peer_link to parse as nil")
+        try expect(omitted?.stateDisplayName == "Streaming (WiFi)", "Expected omitted peer_to_peer_link to keep WiFi display state")
+
+        let usbActivity = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "streaming",
+          "transport": "usb_adb",
+          "device_type": "quest",
+          "client_name": "Quest 3",
+          "peer_to_peer_link": "connected:awdl0"
+        }
+        """.utf8))
+        try expect(usbActivity?.stateDisplayName == "Streaming (USB)", "Expected non-WiFi transport display to stay unchanged")
+
+        let idleActivity = HomeRuntimeActivity.parse(Data("""
+        {
+          "state": "idle",
+          "peer_to_peer_link": "connected:awdl0"
+        }
+        """.utf8))
+        try expect(idleActivity?.stateDisplayName == "Idle", "Expected idle state display to stay Idle")
     }
 
     func testAvpUsbConnectionPhase() throws {
@@ -957,10 +1047,15 @@ final class HomeLauncherTests: XCTestCase {
         let delays = (0..<6).map { _ in backoff.recordFailure(at: start) }
         try expect(delays == [2, 4, 8, 16, 30, 30], "Expected doubling delays capped at 30 s, got \(delays)")
         try expect(!backoff.canAttempt(at: start.addingTimeInterval(29)), "Expected the capped delay to block retries")
+        try expect(backoff.remainingDelaySeconds(at: start) == 30, "Expected full 30 s remaining right after failure")
+        try expect(backoff.remainingDelaySeconds(at: start.addingTimeInterval(24.2)) == 6, "Expected fractional remaining seconds to round up")
+        try expect(backoff.remainingDelaySeconds(at: start.addingTimeInterval(29.8)) == 1, "Expected sub-second remaining delay to report 1 s")
         try expect(backoff.canAttempt(at: start.addingTimeInterval(30)), "Expected a retry once the delay elapsed")
+        try expect(backoff.remainingDelaySeconds(at: start.addingTimeInterval(30)) == nil, "Expected nil remaining seconds once ready")
 
         backoff.reset()
         try expect(backoff.canAttempt(at: start), "Expected reset to allow an immediate attempt")
+        try expect(backoff.remainingDelaySeconds(at: start) == nil, "Expected nil remaining seconds after reset")
         try expect(backoff.recordFailure(at: start) == 2, "Expected reset to restart from the initial delay")
     }
 
@@ -1486,15 +1581,29 @@ final class HomeLauncherTests: XCTestCase {
     }
 
     func testNonWifiInterfaceFilteringAndHeaderDevicePresentation() throws {
-        // On a Mac Studio where en0 is wired Ethernet and en1 is Wi-Fi, en0 must NOT be dropped.
-        let candidates = [
-            MacNetworkInterfaceAddress(interface: "lo0", address: "127.0.0.1"),
-            MacNetworkInterfaceAddress(interface: "en0", address: "192.168.1.50"),
-            MacNetworkInterfaceAddress(interface: "en1", address: "192.168.1.51"),
-            MacNetworkInterfaceAddress(interface: "en17", address: "169.254.34.12"),
+        // On a Mac Studio where en0 is wired Ethernet and en1 is Wi-Fi, en0 must be classified as Ethernet
+        // (not Wi-Fi) while loopback is excluded and en17 link-local is included only for AVP USB.
+        let entries = [
+            (interfaceName: "lo0", address: "127.0.0.1"),
+            (interfaceName: "en0", address: "192.168.1.50"),
+            (interfaceName: "en1", address: "192.168.1.51"),
+            (interfaceName: "en17", address: "169.254.34.12"),
         ]
-        let filtered = HomeNetworkInterfaces.filterNonWifiIPv4Addresses(candidates, wifiInterfaceName: "en1")
-        try expect(filtered.map(\.interface) == ["en0", "en17"], "Expected loopback and Wi-Fi (en1) excluded while preserving wired en0 and USB en17")
+        let avpAddresses = MacNetworkAddresses.addresses(from: entries, wifiInterface: "en1", includeLinkLocal: true)
+        try expect(
+            avpAddresses.map(\.interfaceName) == ["en17", "en0", "en1"],
+            "Expected loopback excluded, USB-Ethernet en17 first, wired en0 as Ethernet, and Wi-Fi en1 preserved"
+        )
+        try expect(
+            avpAddresses.first(where: { $0.interfaceName == "en0" })?.kind == .ethernet
+                && avpAddresses.first(where: { $0.interfaceName == "en1" })?.kind == .wifi,
+            "Expected en0 classified as Ethernet and en1 as Wi-Fi on a Mac Studio layout"
+        )
+        let standardAddresses = MacNetworkAddresses.addresses(from: entries, wifiInterface: "en1", includeLinkLocal: false)
+        try expect(
+            standardAddresses.map(\.interfaceName) == ["en1", "en0"],
+            "Expected standard Mac addresses to exclude loopback and link-local while keeping Wi-Fi en1 and wired en0"
+        )
 
         let visionProDevice = MacWifiBridge.visionProUsbDevice(from: """
         Hardware Port: Wi-Fi
@@ -4497,6 +4606,237 @@ final class HomeLauncherTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         try expect(model.customAdbPath == "/custom/user/adb",
                    "Expected stale async ADB detection not to overwrite user-entered custom ADB path")
+    }
+
+    func testAutoRetryCountdownPreservedAcrossRefreshTicks() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-retry-countdown-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var value: Date
+            init(_ initial: Date) { self.value = initial }
+            nonisolated var now: Date {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            nonisolated func advance(by seconds: TimeInterval) {
+                lock.lock()
+                value = value.addingTimeInterval(seconds)
+                lock.unlock()
+            }
+        }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var value = 0
+            nonisolated var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            nonisolated func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+        }
+
+        let adbURL = root.appendingPathComponent("fake-adb-countdown")
+        let reverseModeFile = root.appendingPathComponent("reverse-mode.txt")
+        let reverseListFile = root.appendingPathComponent("reverse-list.txt")
+        let reverseAttemptCountFile = root.appendingPathComponent("reverse-attempts.txt")
+        let deviceLineFile = root.appendingPathComponent("device-line.txt")
+        let quest3Line = "EUREKA-CD device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        let quest2Line = "Q2-CD device usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        try Data("\(quest3Line)\n".utf8).write(to: deviceLineFile)
+        try Data("fail\n".utf8).write(to: reverseModeFile)
+        try Data().write(to: reverseListFile)
+        try Data("0\n".utf8).write(to: reverseAttemptCountFile)
+
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              cat "\(deviceLineFile.path)"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              cat "\(reverseListFile.path)"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" != "--remove" ]; then
+              n=$(cat "\(reverseAttemptCountFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(reverseAttemptCountFile.path)"
+              mode=$(cat "\(reverseModeFile.path)")
+              if [ "$mode" = "fail" ]; then
+                echo "error: closed" >&2
+                exit 1
+              fi
+              cat <<'EOF' > "\(reverseListFile.path)"
+            UsbFfs tcp:9944 tcp:9944
+            UsbFfs tcp:9945 tcp:9945
+            UsbFfs tcp:9946 tcp:9946
+            UsbFfs tcp:9948 tcp:9948
+            EOF
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let clock = ClockBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let defaultUsbMode = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "USB network is not set up.",
+            isHeadsetInDefaultUsbMode: true
+        )
+        let failedNcm = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "Failed to switch Quest to NCM."
+        )
+        let readyNcm = QuestUsbNetworkStatus(
+            interfaceName: "en16",
+            isReady: true,
+            message: "USB network ready on en16."
+        )
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-CD",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.currentDate = { clock.now }
+        model.setCustomAdbPathText(adbURL.path)
+        model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
+        model.passiveUsbProbeOperation = { [] }
+
+        // 1) USB Network auto-retry countdown survives 5 s refresh ticks and counts down.
+        let ncmAttempts = Counter()
+        let ncmRefreshCalls = Counter()
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected Quest 3 attached on USB Network")
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+
+        model.usbNetworkStatusOperation = {
+            ncmRefreshCalls.increment()
+            return defaultUsbMode
+        }
+        model.usbNetworkSetupOperation = { _, _ in
+            ncmAttempts.increment()
+            return ncmAttempts.count == 1 ? (failedNcm, false) : (readyNcm, true)
+        }
+
+        // Replug triggers automatic USB Net restore -> first attempt fails with 10 s backoff.
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: customAdbStatus,
+            usbNetworkStatus: defaultUsbMode,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected first automatic USB Net restore attempt to fail with 10 s countdown") {
+            ncmAttempts.count == 1
+                && !model.isUsbNetworkSetupInProgress
+                && model.usbNetworkStatus.message == "Failed to switch Quest to NCM. Retrying automatically in 10 s."
+        }
+
+        // 5 s poll tick while cooling down: must NOT retry yet AND must show remaining 5 s countdown.
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected 5 s USB Network refresh to run and preserve 5 s countdown") {
+            ncmRefreshCalls.count == 1
+                && model.usbNetworkStatus.message == "Failed to switch Quest to NCM. Retrying automatically in 5 s."
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(ncmAttempts.count == 1, "Expected USB Network backoff not to retry before 10 s elapsed")
+
+        // Another 5 s (total 10 s elapsed): poll tick triggers retry, succeeds, and clears countdown.
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected USB Network retry after 10 s to succeed and clear countdown") {
+            ncmAttempts.count == 2
+                && !model.isUsbNetworkSetupInProgress
+                && model.usbNetworkStatus.isReady
+                && !model.usbNetworkStatus.message.contains("Retrying automatically")
+        }
+
+        // 2) USB ADB reverse auto-retry countdown survives 5 s refresh ticks and counts down.
+        try Data("\(quest2Line)\n".utf8).write(to: deviceLineFile)
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.selectHeadset(.quest2)
+        model.serverConfig.transport = .usbAdb
+        model.saveStructuredConfig()
+
+        // First failure (2 s backoff), second failure (4 s backoff), third failure (8 s backoff).
+        model.refreshTransportHealth(force: true)
+        try await waitUntil("Expected 1st USB reverse failure with 2 s countdown") {
+            !model.isUsbSetupInProgress && model.questUsbStatus.contains("Retrying automatically in 2 s.")
+        }
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected 2nd USB reverse failure with 4 s countdown") {
+            !model.isUsbSetupInProgress && model.questUsbStatus.contains("Retrying automatically in 4 s.")
+        }
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected 3rd USB reverse failure with 8 s countdown") {
+            !model.isUsbSetupInProgress && model.questUsbStatus.contains("Retrying automatically in 8 s.")
+        }
+        let attemptsAtThirdFailure = Int(
+            (try String(contentsOf: reverseAttemptCountFile, encoding: .utf8))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        ) ?? -1
+        try expect(attemptsAtThirdFailure == 3, "Expected 3 USB reverse setup attempts, got \(attemptsAtThirdFailure)")
+
+        // 5 s poll tick while 8 s backoff is cooling down (3 s remaining):
+        // must NOT start a 4th attempt AND must preserve failure message with 3 s countdown.
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected 5 s USB reverse refresh to preserve 3 s countdown") {
+            model.questUsbStatus.contains("Failed to configure USB reverse")
+                && model.questUsbStatus.contains("Retrying automatically in 3 s.")
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let attemptsWhileCoolingDown = Int(
+            (try String(contentsOf: reverseAttemptCountFile, encoding: .utf8))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        ) ?? -1
+        try expect(attemptsWhileCoolingDown == 3, "Expected USB reverse backoff not to retry during cooldown")
+
+        // Advance another 5 s (10 s since 3rd failure >= 8 s) and allow reverse to succeed.
+        try Data("ok\n".utf8).write(to: reverseModeFile)
+        clock.advance(by: 5)
+        model.refreshTransportHealth(force: false)
+        try await waitUntil("Expected USB reverse retry after cooldown to succeed and clear countdown") {
+            !model.isUsbSetupInProgress
+                && Set(QuestUsbBridge.reversePorts).isSubset(of: model.selectedQuestUsbReversePorts)
+                && !model.questUsbStatus.contains("Retrying automatically")
+        }
     }
 
     private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {

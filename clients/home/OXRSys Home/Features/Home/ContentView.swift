@@ -1037,8 +1037,7 @@ struct ContentView: View {
                     }
 
                     if model.serverConfig.abrMode == .full
-                        && headset.supportsDynamicResolution
-                        && model.mainTransportSelection == .usbAdb {
+                        && model.isUsbAdbApplicableForDynamicResolution {
                         if upperScale > 0.25 {
                             LabeledSlider(
                                 title: "Dynamic Resolution Floor",

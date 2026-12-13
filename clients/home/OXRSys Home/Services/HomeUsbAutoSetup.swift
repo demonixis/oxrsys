@@ -18,6 +18,15 @@ struct HomeRetryBackoff: Equatable {
         now >= nextAttemptDate
     }
 
+    /// Whole seconds remaining before the next attempt, or nil when ready now.
+    func remainingDelaySeconds(at now: Date) -> Int? {
+        let remaining = nextAttemptDate.timeIntervalSince(now)
+        guard remaining.isFinite, remaining > 0 else {
+            return nil
+        }
+        return max(1, Int(min(remaining, maxDelay).rounded(.up)))
+    }
+
     /// Records a failed attempt and returns the delay before the next one.
     @discardableResult
     mutating func recordFailure(at now: Date) -> TimeInterval {

@@ -58,7 +58,7 @@ struct UsbNetworkSetupExecutionResult: Sendable {
 }
 
 @MainActor
-final class HomeAppModel: ObservableObject, @unchecked Sendable {
+final class HomeAppModel: ObservableObject {
     @Published var selectedTab: HomeTab = .apps
     @Published var runtimeManifestPath: String
     @Published var activeHeadset: RenderDeviceSetting = .quest3
@@ -162,10 +162,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     var adbExecutableDetectOperation: @Sendable () -> String? = {
         QuestUsbBridge.resolveAdbExecutablePath()
     }
+    var currentDate: () -> Date = Date.init
     private var usbReverseAutoSerial: String?
     private var usbReverseBackoff = HomeRetryBackoff(initialDelay: 2, maxDelay: 30)
+    private var usbReverseAutoRetryMessage: String?
     private var usbNetworkAutoSerial: String?
     private var usbNetworkBackoff = HomeRetryBackoff(initialDelay: 10, maxDelay: 120)
+    private var usbNetworkAutoRetryMessage: String?
     private var isUsbNetworkAutoRestoreSuppressed = false
     private var pollTask: Task<Void, Never>?
     private var runtimeStatsStreamIdentity: RuntimeStatsStreamIdentity?
@@ -714,11 +717,27 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         isUsbNetworkSetupInProgress = false
     }
 
+    private func resetUsbReverseBackoff() {
+        usbReverseBackoff.reset()
+        usbReverseAutoRetryMessage = nil
+    }
+
+    private func resetUsbNetworkBackoff() {
+        usbNetworkBackoff.reset()
+        usbNetworkAutoRetryMessage = nil
+    }
+
     private func resetAutoRestoreBackoffState() {
         usbReverseAutoSerial = nil
         usbNetworkAutoSerial = nil
-        usbReverseBackoff.reset()
-        usbNetworkBackoff.reset()
+        resetUsbReverseBackoff()
+        resetUsbNetworkBackoff()
+    }
+
+    private static func statusWithAutoRetryCountdown(_ baseMessage: String, remainingSeconds: Int) -> String {
+        let trimmed = baseMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = "Retrying automatically in \(remainingSeconds) s."
+        return trimmed.isEmpty ? suffix : "\(trimmed) \(suffix)"
     }
 
     private func clearDetachedUsbState() {
@@ -854,9 +873,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 if transportChanged && serverConfig.transport == .usbNcm {
                     ncmFallbackUsbIdentity = nil
                     isUsbNetworkAutoRestoreSuppressed = false
-                    usbNetworkBackoff.reset()
+                    resetUsbNetworkBackoff()
                 } else if transportChanged && serverConfig.transport == .usbAdb {
-                    usbReverseBackoff.reset()
+                    resetUsbReverseBackoff()
                 }
                 profileStore.setOverride(
                     HeadsetProfileSettings.extract(from: serverConfig),
@@ -1117,7 +1136,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         force: Bool = false,
         adoptConnectedDeviceAsManualOverride: Bool = false
     ) {
-        let now = Date()
+        let now = currentDate()
         guard force || now.timeIntervalSince(lastTransportHealthRefreshDate) >= 5 else {
             return
         }
@@ -1392,9 +1411,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if isReattachToPersistedTransport {
                 if usbNetworkAutoSerial != activeSerial {
                     usbNetworkAutoSerial = activeSerial
-                    usbNetworkBackoff.reset()
+                    resetUsbNetworkBackoff()
                 }
-                guard usbNetworkBackoff.canAttempt(at: Date()) else {
+                if let remaining = usbNetworkBackoff.remainingDelaySeconds(at: currentDate()) {
+                    usbNetworkStatus.message = Self.statusWithAutoRetryCountdown(
+                        usbNetworkAutoRetryMessage ?? usbNetworkStatus.message,
+                        remainingSeconds: remaining
+                    )
                     return
                 }
                 autoConfiguredUsbSignature = signature
@@ -1422,9 +1445,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if isReattachToPersistedTransport {
                 if usbReverseAutoSerial != activeSerial {
                     usbReverseAutoSerial = activeSerial
-                    usbReverseBackoff.reset()
+                    resetUsbReverseBackoff()
                 }
-                guard usbReverseBackoff.canAttempt(at: Date()) else {
+                if let remaining = usbReverseBackoff.remainingDelaySeconds(at: currentDate()) {
+                    questUsbStatus = Self.statusWithAutoRetryCountdown(
+                        usbReverseAutoRetryMessage ?? questUsbStatus,
+                        remainingSeconds: remaining
+                    )
                     return
                 }
                 autoConfiguredUsbSignature = signature
@@ -1452,14 +1479,14 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func configureQuestUsbReverse() {
         autoConfiguredUsbSignature = nil
-        usbReverseBackoff.reset()
+        resetUsbReverseBackoff()
         startUsbTransportSetup(requireSelectedDevice: true, suppressFailureAlert: false)
     }
 
     func configureQuestUsbNetwork() {
         ncmFallbackUsbIdentity = nil
         isUsbNetworkAutoRestoreSuppressed = false
-        usbNetworkBackoff.reset()
+        resetUsbNetworkBackoff()
         startUsbNetworkSetup(allowFallbackToUsbAdb: true, suppressFailureAlert: false)
     }
 
@@ -1469,7 +1496,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         case .usbNetwork:
             configureQuestUsbNetwork()
         case .usbAdb:
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
             startUsbTransportSetup(requireSelectedDevice: false, suppressFailureAlert: false)
         case .wifi, .avpUsb:
             break
@@ -1547,10 +1574,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         if resolvedSelection == .usbNetwork {
             ncmFallbackUsbIdentity = nil
             isUsbNetworkAutoRestoreSuppressed = false
-            usbNetworkBackoff.reset()
+            resetUsbNetworkBackoff()
         }
         if resolvedSelection == .usbAdb {
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
         }
 
         avpUsbLink.setSelected(resolvedSelection == .avpUsb)
@@ -1906,7 +1933,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         if selectedQuestUsbSerial != nil,
            !reverseReadFailed,
            Set(QuestUsbBridge.reversePorts).isSubset(of: selectedQuestUsbReversePorts) {
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
             return
         }
         guard !isUsbSetupInProgress,
@@ -1925,9 +1952,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
         if usbReverseAutoSerial != selectedQuestUsbSerial {
             usbReverseAutoSerial = selectedQuestUsbSerial
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
         }
-        guard usbReverseBackoff.canAttempt(at: Date()) else {
+        if let remaining = usbReverseBackoff.remainingDelaySeconds(at: currentDate()) {
+            questUsbStatus = Self.statusWithAutoRetryCountdown(
+                usbReverseAutoRetryMessage ?? questUsbStatus,
+                remainingSeconds: remaining
+            )
             return
         }
         startUsbTransportSetup(requireSelectedDevice: true, suppressFailureAlert: true, isAutomatic: true)
@@ -1963,7 +1994,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     private func restoreUsbNetworkIfNeeded() {
         if usbNetworkStatus.isReady {
-            usbNetworkBackoff.reset()
+            resetUsbNetworkBackoff()
             return
         }
         guard !isUsbNetworkAutoRestoreSuppressed,
@@ -1981,9 +2012,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
         if usbNetworkAutoSerial != selectedQuestUsbSerial {
             usbNetworkAutoSerial = selectedQuestUsbSerial
-            usbNetworkBackoff.reset()
+            resetUsbNetworkBackoff()
         }
-        guard usbNetworkBackoff.canAttempt(at: Date()) else {
+        if let remaining = usbNetworkBackoff.remainingDelaySeconds(at: currentDate()) {
+            usbNetworkStatus.message = Self.statusWithAutoRetryCountdown(
+                usbNetworkAutoRetryMessage ?? usbNetworkStatus.message,
+                remainingSeconds: remaining
+            )
             return
         }
         startUsbNetworkSetup(allowFallbackToUsbAdb: false, suppressFailureAlert: true, isAutomatic: true)
@@ -2131,7 +2166,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             let succeeded = executionResult.succeeded
             self.usbNetworkStatus = status
             if succeeded {
-                self.usbNetworkBackoff.reset()
+                self.resetUsbNetworkBackoff()
                 let resolvedIdentity = self.currentAttachedUsbIdentity()
                     ?? Self.normalizedUsbSerial(executionResult.resolvedSerial).map {
                         AttachedUsbIdentity(headset: nil, serial: $0)
@@ -2157,8 +2192,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                     || executionResult.resolvedSerial != nil else {
                     return
                 }
-                let delay = self.usbNetworkBackoff.recordFailure(at: Date())
-                self.usbNetworkStatus.message += " Retrying automatically in \(Int(delay)) s."
+                self.usbNetworkAutoSerial = self.selectedQuestUsbSerial ?? executionResult.resolvedSerial
+                self.usbNetworkAutoRetryMessage = status.message
+                let delay = self.usbNetworkBackoff.recordFailure(at: self.currentDate())
+                self.usbNetworkStatus.message = Self.statusWithAutoRetryCountdown(
+                    status.message,
+                    remainingSeconds: Int(delay)
+                )
                 return
             }
 
@@ -2403,7 +2443,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
         switch result.outcome {
         case .configured:
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
             reconcileActiveProfileForCurrentTransport(persist: false)
             statusMessage = statusOverrideMessage ?? "USB ADB ready (Wi-Fi fallback & auto-reconnect active)."
         case .needsDeviceSelection:
@@ -2446,7 +2486,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 passiveUsbDevices: passiveUsbDescriptors,
                 avpUsbDetected: isAvpUsbInterfaceDetected
             )
-            usbReverseBackoff.reset()
+            resetUsbReverseBackoff()
             reconcileActiveProfileForCurrentTransport(persist: false)
             statusMessage = "Restored Quest USB reverse."
 
@@ -2477,14 +2517,18 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 questUsbStatus = result.statusMessage
                 statusMessage = ""
             } else {
-                let delay = usbReverseBackoff.recordFailure(at: Date())
-                questUsbStatus = "\(result.statusMessage) Retrying automatically in \(Int(delay)) s."
+                usbReverseAutoSerial = result.selectedSerial ?? selectedQuestUsbSerial
+                usbReverseAutoRetryMessage = result.statusMessage
+                let delay = usbReverseBackoff.recordFailure(at: currentDate())
+                questUsbStatus = Self.statusWithAutoRetryCountdown(result.statusMessage, remainingSeconds: Int(delay))
                 statusMessage = ""
             }
 
         case .failed:
-            let delay = usbReverseBackoff.recordFailure(at: Date())
-            questUsbStatus = "\(result.statusMessage) Retrying automatically in \(Int(delay)) s."
+            usbReverseAutoSerial = result.selectedSerial ?? selectedQuestUsbSerial
+            usbReverseAutoRetryMessage = result.statusMessage
+            let delay = usbReverseBackoff.recordFailure(at: currentDate())
+            questUsbStatus = Self.statusWithAutoRetryCountdown(result.statusMessage, remainingSeconds: Int(delay))
             statusMessage = ""
         }
     }
@@ -2517,16 +2561,6 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             statusMessage = "Selected custom ADB executable."
             refreshTransportHealth(force: true)
         }
-    }
-
-    func clearCustomAdbPath() {
-        customAdbPath = ""
-        defaults.removeObject(forKey: customAdbPathKey)
-        adbMode = .internalAutomatic
-        defaults.set(HomeAdbMode.internalAutomatic.rawValue, forKey: adbModeKey)
-        resetUsbStateForAdbSourceChange()
-        statusMessage = "Using internal ADB setup."
-        refreshTransportHealth(force: true)
     }
 
     func resetToDisk() {
