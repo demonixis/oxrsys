@@ -1008,7 +1008,7 @@ enum HomeAdbMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-struct MacWifiStatus: Equatable {
+nonisolated struct MacWifiStatus: Equatable, Sendable {
     var interfaceName: String?
     var isPoweredOn: Bool?
     var message: String
@@ -1020,7 +1020,7 @@ struct MacWifiStatus: Equatable {
     )
 }
 
-enum MacWifiBridge {
+nonisolated enum MacWifiBridge {
     static func status() -> MacWifiStatus {
         networkProbe().wifi
     }

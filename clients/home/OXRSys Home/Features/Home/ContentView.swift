@@ -8,7 +8,6 @@ struct ContentView: View {
     @ObservedObject var preferences: HomePreferences
     @Environment(\.openWindow) private var openWindow
     @State private var isErrorAlertPresented = false
-    @State private var networkAddresses: [MacNetworkInterfaceAddress] = []
     @State private var isAdvancedStreamingExpanded = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
@@ -41,12 +40,6 @@ struct ContentView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
-            if model.mainTransportSelection == .avpUsb {
-                avpUsbHostAddressesSection
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 8)
-            }
-
             TabView(selection: $model.selectedTab) {
                 appsTab
                     .tag(HomeTab.apps)
@@ -76,17 +69,15 @@ struct ContentView: View {
         }
         .frame(minWidth: 980, minHeight: 700)
         .task {
-            refreshNetworkAddresses()
             model.presentRuntimeSetupGuidanceIfNeeded()
         }
         .onAppear {
-            refreshNetworkAddresses()
             syncCustomDimensionFields()
             isErrorAlertPresented = model.errorMessage != nil
         }
         .onChange(of: model.mainTransportSelection) { _, selection in
-            if selection == .avpUsb {
-                refreshNetworkAddresses()
+            if selection == .avpUsb && model.avpUsbHostAddresses.isEmpty {
+                model.refreshMacNetworkAddresses()
             }
         }
         .onChange(of: model.serverConfig.customRenderWidth) { _, _ in
@@ -94,9 +85,6 @@ struct ContentView: View {
         }
         .onChange(of: model.serverConfig.customRenderHeight) { _, _ in
             syncCustomDimensionFields()
-        }
-        .onChange(of: model.wifiStatus.interfaceName) { _, _ in
-            refreshNetworkAddresses()
         }
         .onChange(of: model.errorMessage) { _, errorMessage in
             isErrorAlertPresented = errorMessage != nil
@@ -219,64 +207,6 @@ struct ContentView: View {
         )
     }
 
-    private var avpUsbHostAddressesSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("Mac USB-Ethernet Address for Vision Pro", systemImage: "cable.connector")
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-
-                Spacer()
-
-                Button {
-                    refreshNetworkAddresses()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Refresh network addresses")
-            }
-
-            if networkAddresses.isEmpty {
-                Text("No non-Wi-Fi IPv4 addresses found. Connect the Vision Pro Developer Strap or USB-Ethernet adapter, then refresh.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                HStack(spacing: 12) {
-                    ForEach(networkAddresses) { item in
-                        HStack(spacing: 4) {
-                            Text(item.address)
-                                .font(.system(.caption, design: .monospaced))
-                                .textSelection(.enabled)
-                            Text("(\(item.interface))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.secondary.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    Spacer(minLength: 0)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.secondary.opacity(0.18))
-        )
-    }
-
-    private func refreshNetworkAddresses() {
-        networkAddresses = HomeNetworkInterfaces.nonWifiIPv4Addresses(
-            wifiInterfaceName: model.wifiStatus.interfaceName
-        )
-    }
-
     private func transportPillColor(readiness: HomeTransportReadiness) -> Color {
         switch readiness.tone {
         case .ready:
@@ -302,26 +232,57 @@ struct ContentView: View {
     }
 
     private var macAddressesRow: some View {
-        HStack(spacing: 10) {
-            Text("This Mac:")
+        let isAvpUsb = model.mainTransportSelection == .avpUsb
+        let addresses = model.displayedMacNetworkAddresses
+        return HStack(spacing: 8) {
+            Text(isAvpUsb ? "This Mac (USB / LAN):" : "This Mac:")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            if model.macNetworkAddresses.isEmpty {
-                Text("No network address. Connect to Wi-Fi or Ethernet.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    if addresses.isEmpty {
+                        Text(isAvpUsb
+                             ? "No network or USB-Ethernet IPv4 found. Connect the Vision Pro Developer Strap or network."
+                             : "No network address. Connect to Wi-Fi or Ethernet.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(addresses) { address in
+                            Button {
+                                model.copyMacNetworkAddress(address)
+                            } label: {
+                                Label(
+                                    "\(address.address) (\(address.displayLabel(forAvpUsb: isAvpUsb)))",
+                                    systemImage: "doc.on.doc"
+                                )
+                                .font(.caption)
+                                .monospacedDigit()
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy \(address.address) (\(address.interfaceName)) to type into a headset's manual connect field.")
+                        }
+                        if isAvpUsb && !model.hasAvpUsbEthernetAddress {
+                            Text("No USB-Ethernet IPv4 yet.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
-            ForEach(model.macNetworkAddresses) { address in
+
+            if isAvpUsb {
                 Button {
-                    model.copyMacNetworkAddress(address)
+                    model.refreshMacNetworkAddresses()
                 } label: {
-                    Label("\(address.address) (\(address.kind.displayName))", systemImage: "doc.on.doc")
+                    Image(systemName: "arrow.clockwise")
                         .font(.caption)
                 }
-                .buttonStyle(.borderless)
-                .help("Copy \(address.address) (\(address.interfaceName)) to type into a headset's manual connect field.")
+                .buttonStyle(.plain)
+                .help("Refresh Mac network and USB-Ethernet addresses.")
+                .accessibilityLabel("Refresh network addresses")
             }
-            Spacer(minLength: 0)
         }
     }
 
@@ -748,7 +709,7 @@ struct ContentView: View {
                         model.restoreQuestUsbMode()
                     }
                     .help("Switch the headset from its USB network mode back to its default USB mode.")
-                    .disabled(model.isUsbNetworkSetupInProgress)
+                    .disabled(!model.canRestoreQuestUsbMode)
                     Spacer()
                 }
             }

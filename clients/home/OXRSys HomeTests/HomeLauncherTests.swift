@@ -2168,6 +2168,7 @@ final class HomeLauncherTests: XCTestCase {
             startBackgroundTasks: false
         )
         model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
 
         // 1) Quest 3 (eureka) AND Quest 3S (panther) both auto-select .usbNetwork and auto-trigger USB Net setup.
         for (label, expectedHeadset, serial, details) in [
@@ -3369,6 +3370,7 @@ final class HomeLauncherTests: XCTestCase {
         let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
         model.setCustomAdbPathText(adbURL.path)
         model.passiveUsbProbeOperation = { [] }
+        model.networkProbeOperation = { (wifiOn, false) }
         model.wifiStatus = wifiOn
 
         // 1) Unplug-vs-network-refresh race: transport refresh sees cable unplug and clears usbNetworkStatus
@@ -3788,6 +3790,713 @@ final class HomeLauncherTests: XCTestCase {
         try expect(model.activeHeadset == .custom, "Expected Custom headset preserved")
         try expect(model.mainTransportSelection == .avpUsb && model.avpUsbLink.isSelected,
                    "Expected immediate refresh not to override user's explicit AVP USB selection on Custom")
+    }
+
+    func testStartupUsbNcmOrderingAndRefreshVsSetupInvalidation() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-startup-ncm-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb-startup-ncm")
+        let refreshEntered = root.appendingPathComponent("refresh-entered")
+        let refreshGate = root.appendingPathComponent("refresh-gate")
+        let refreshFinished = root.appendingPathComponent("refresh-finished")
+        let devicesCountFile = root.appendingPathComponent("devices-count")
+        try Data("0\n".utf8).write(to: devicesCountFile)
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              n=$(cat "\(devicesCountFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(devicesCountFile.path)"
+              echo "List of devices attached"
+              echo "EUREKA-STARTUP device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              touch "\(refreshEntered.path)"
+              tries=0
+              while [ -f "\(refreshGate.path)" ] && [ "$tries" -lt 250 ]; do
+                sleep 0.02
+                tries=$((tries + 1))
+              done
+              touch "\(refreshFinished.path)"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let persistedToml = """
+        [streaming]
+        render_device = "quest3"
+        transport = "usb_ncm"
+        """
+        try persistedToml.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-STARTUP",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+
+        final class CountingSetupGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var count = 0
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+
+            nonisolated var calls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return count
+            }
+
+            nonisolated func run(_ result: UsbNetworkSetupExecutionResult) -> UsbNetworkSetupExecutionResult {
+                lock.lock()
+                count += 1
+                lock.unlock()
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+                return result
+            }
+        }
+
+        // 1) Startup with persisted usb_ncm must launch exactly one USB Network setup and must NOT
+        // allow a concurrent refresh or refreshQuestUsbDevices() call to clobber or double-start it.
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.setCustomAdbPathText(adbURL.path)
+        model.passiveUsbProbeOperation = { [] }
+        model.networkProbeOperation = { (wifiOn, false) }
+        let quest3Serial = quest3.serial
+        let startupGate = CountingSetupGate()
+        defer { startupGate.release.signal() }
+        model.usbNetworkSetupDeviceOperation = { _, _ in
+            startupGate.run(
+                UsbNetworkSetupExecutionResult(
+                    status: readyNcm,
+                    succeeded: true,
+                    devices: [quest3],
+                    resolvedSerial: quest3Serial
+                )
+            )
+        }
+
+        model.performStartupLoad()
+        try expect(model.isUsbNetworkSetupInProgress, "Expected startup load to start USB Network setup")
+        try await waitForSemaphore(startupGate.entered, message: "Expected startup USB Network setup to enter")
+
+        // Clicking Refresh Devices while USB Network setup is in flight must be ignored.
+        model.refreshQuestUsbDevices()
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.isUsbNetworkSetupInProgress, "Expected refreshQuestUsbDevices not to invalidate in-flight USB Network setup")
+        try expect(startupGate.calls == 1, "Expected exactly one USB Network setup during startup, got \(startupGate.calls)")
+        let deviceListCalls = Int((try String(contentsOf: devicesCountFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        try expect(deviceListCalls == 0, "Expected no competing ADB refresh to launch during startup USB Network setup")
+
+        startupGate.release.signal()
+        try await waitUntil("Expected startup USB Network setup to complete") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+        try expect(startupGate.calls == 1, "Expected zero duplicate USB Network setup invocations on startup")
+        try expect(model.selectedQuestUsbSerial == quest3.serial && model.detectedUsbHeadset?.headset == .quest3,
+                   "Expected startup USB Network setup to populate device serial and detected headset")
+
+        // 2) Calling configureQuestUsbNetwork() while an ADB refresh is already in flight must invalidate
+        // that refresh so its completion cannot kill the in-flight USB Network setup or double-start it.
+        model.questUsbDevices = []
+        model.selectedQuestUsbSerial = nil
+        model.usbNetworkStatus = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Not set up.")
+        try Data().write(to: refreshGate)
+        defer { try? FileManager.default.removeItem(at: refreshGate) }
+
+        model.refreshQuestUsbDevices()
+        try await waitUntil("Expected in-flight ADB refresh to enter reverse --list") {
+            FileManager.default.fileExists(atPath: refreshEntered.path)
+        }
+
+        let configureGate = CountingSetupGate()
+        defer { configureGate.release.signal() }
+        model.usbNetworkSetupDeviceOperation = { _, _ in
+            configureGate.run(
+                UsbNetworkSetupExecutionResult(
+                    status: readyNcm,
+                    succeeded: true,
+                    devices: [quest3],
+                    resolvedSerial: quest3Serial
+                )
+            )
+        }
+
+        model.configureQuestUsbNetwork()
+        try expect(model.isUsbNetworkSetupInProgress, "Expected configureQuestUsbNetwork to start setup")
+        try await waitForSemaphore(configureGate.entered, message: "Expected configureQuestUsbNetwork setup to enter")
+
+        try? FileManager.default.removeItem(at: refreshGate)
+        try await waitUntil("Expected stale ADB refresh to exit") {
+            FileManager.default.fileExists(atPath: refreshFinished.path)
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        try expect(model.isUsbNetworkSetupInProgress, "Expected stale ADB refresh completion not to kill in-flight configureQuestUsbNetwork")
+        try expect(configureGate.calls == 1, "Expected stale ADB refresh not to double-start USB Network setup")
+
+        configureGate.release.signal()
+        try await waitUntil("Expected configureQuestUsbNetwork setup to finish") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+        try expect(configureGate.calls == 1, "Expected single USB Network setup execution")
+    }
+
+    func testRestoreQuestUsbModeSuppressionFailureUnplugResetAndReplugBackoff() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-restore-suppress-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb-restore-suppress")
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              echo "EUREKA-SUPPRESS device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        let defaultUsbMode = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "USB network is not set up.",
+            isHeadsetInDefaultUsbMode: true
+        )
+        let failedNcm = QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: "Temporary NCM failure.")
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-SUPPRESS",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var value = 0
+            nonisolated var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            nonisolated func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+        }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.setCustomAdbPathText(adbURL.path)
+        model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
+        model.passiveUsbProbeOperation = { [] }
+
+        // Restore USB Mode button must be disabled when no usable Quest is attached.
+        try expect(!model.canRestoreQuestUsbMode, "Expected canRestoreQuestUsbMode false with no Quest attached")
+
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: customAdbStatus,
+            usbNetworkStatus: readyNcm,
+            autoConfigureUsb: false
+        )
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected Quest 3 attached on USB Net")
+        try expect(model.canRestoreQuestUsbMode, "Expected canRestoreQuestUsbMode true when usable Quest is attached")
+
+        // 1) A FAILED restoreQuestUsbMode() must NOT leave auto-restore suppressed.
+        let setupAfterFailedRestore = Counter()
+        model.usbNetworkStatusOperation = { defaultUsbMode }
+        model.usbNetworkRestoreOperation = { _, _ in "Simulated restore failure" }
+        model.usbNetworkSetupOperation = { _, _ in
+            setupAfterFailedRestore.increment()
+            return (readyNcm, true)
+        }
+        model.restoreQuestUsbMode()
+        try await waitUntil("Expected failed restore to surface error and still allow auto-restore") {
+            model.errorMessage?.contains("Simulated restore failure") == true
+                && setupAfterFailedRestore.count == 1
+                && !model.isUsbNetworkSetupInProgress
+                && model.usbNetworkStatus.isReady
+        }
+        model.errorMessage = nil
+
+        // 2) A SUCCESSFUL restoreQuestUsbMode() suppresses auto-restore while the same headset stays plugged in.
+        let setupWhileSuppressed = Counter()
+        model.usbNetworkStatusOperation = { defaultUsbMode }
+        model.usbNetworkRestoreOperation = { _, _ in nil }
+        model.usbNetworkSetupOperation = { _, _ in
+            setupWhileSuppressed.increment()
+            return (readyNcm, true)
+        }
+        model.restoreQuestUsbMode()
+        try await waitUntil("Expected successful restore to finish and observe default USB mode") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isHeadsetInDefaultUsbMode
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        try expect(setupWhileSuppressed.count == 0,
+                   "Expected successful restoreQuestUsbMode to suppress automatic USB Net restore while headset stays attached")
+
+        // 3) Unplugging and replugging clears suppression so USB Net restores automatically again.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: customAdbStatus,
+            usbNetworkStatus: defaultUsbMode,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected unplug + replug to clear suppression and auto-restore USB Net") {
+            setupWhileSuppressed.count == 1 && !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+
+        // 4) A transient replug failure when usb_ncm was ALREADY persisted must NOT flip persisted usb_ncm -> usb_adb.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        try expect(model.serverConfig.transport == .usbNcm, "Expected usb_ncm preserved across unplug")
+        let failedReplugCounter = Counter()
+        model.usbNetworkSetupOperation = { _, _ in
+            failedReplugCounter.increment()
+            return (failedNcm, false)
+        }
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            adbStatus: customAdbStatus,
+            usbNetworkStatus: defaultUsbMode,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected replug NCM attempt to run and finish") {
+            failedReplugCounter.count == 1 && !model.isUsbNetworkSetupInProgress
+        }
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected transient replug failure on already-persisted usb_ncm NOT to flip to usb_adb")
+        try expect(model.usbNetworkStatus.message.contains("Retrying automatically"),
+                   "Expected automatic retry backoff message, got: \(model.usbNetworkStatus.message)")
+        try expect(!model.isUsbSetupInProgress, "Expected no fallback USB ADB setup started")
+    }
+
+    func testPersistedUsbAdbOnQuest3AndPreRefreshQuest2UsbNetSurvivePoll() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-persist-override-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb-quest3-adb")
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              echo "EUREKA-ADB device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              echo "UsbFfs tcp:9944 tcp:9944"
+              echo "UsbFfs tcp:9945 tcp:9945"
+              echo "UsbFfs tcp:9946 tcp:9946"
+              echo "UsbFfs tcp:9948 tcp:9948"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let persistedToml = """
+        [streaming]
+        render_device = "quest3"
+        transport = "usb_adb"
+        """
+        try persistedToml.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let readyNcm = QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready on en16.")
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-ADB",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        let quest2 = QuestUsbDevice(
+            serial: "HOLLYWOOD-NCM",
+            state: "device",
+            details: "usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        )
+        let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
+
+        // 1) Startup persisted usb_adb on Quest 3 must survive subsequent 5 s polls (not yanked to usb_ncm).
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.setCustomAdbPathText(adbURL.path)
+        model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
+        model.passiveUsbProbeOperation = { [] }
+
+        try expect(model.activeHeadset == .quest3 && model.serverConfig.transport == .usbAdb,
+                   "Expected persisted Quest 3 + usb_adb loaded from disk")
+        model.configureUsbOnStartupIfNeeded()
+        try await waitUntil("Expected startup USB ADB setup to finish") {
+            !model.isUsbSetupInProgress && Set(QuestUsbBridge.reversePorts).isSubset(of: model.selectedQuestUsbReversePorts)
+        }
+
+        // Subsequent poll sees the same Quest 3 -> persisted usb_adb must remain intact.
+        model.applyDetectedUsbState(
+            adbDevices: [quest3],
+            reversePorts: Set(QuestUsbBridge.reversePorts),
+            adbStatus: customAdbStatus,
+            autoConfigureUsb: true
+        )
+        try expect(model.mainTransportSelection == .usbAdb && model.serverConfig.transport == .usbAdb,
+                   "Expected persisted usb_adb on Quest 3 to survive subsequent polls")
+
+        // Unplug + replug clears the startup override and allows Quest 3's default USB Net routing again.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected unplug + replug to clear startup override and resume Quest 3 auto-routing")
+
+        // 2) Pre-refresh explicit USB Net selection on Quest 2 (whose preferred USB transport is usb_adb)
+        // must adopt the discovered Quest 2 serial as manual override so the next 5 s poll keeps USB Net.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.selectHeadset(.quest2)
+        let quest2Serial = quest2.serial
+        model.usbNetworkSetupDeviceOperation = { _, _ in
+            UsbNetworkSetupExecutionResult(
+                status: readyNcm,
+                succeeded: true,
+                devices: [quest2],
+                resolvedSerial: quest2Serial
+            )
+        }
+        try expect(model.questUsbDevices.isEmpty && model.selectedQuestUsbSerial == nil,
+                   "Expected empty USB device list before pre-refresh click")
+
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitUntil("Expected pre-refresh USB Net setup on Quest 2 to succeed") {
+            !model.isUsbNetworkSetupInProgress && model.usbNetworkStatus.isReady
+        }
+        try expect(model.selectedQuestUsbSerial == quest2.serial && model.detectedUsbHeadset?.headset == .quest2,
+                   "Expected USB Net setup to populate discovered Quest 2 serial")
+
+        // Next 5 s poll discovers Quest 2 -> must respect manual USB Net override instead of yanking to USB ADB.
+        model.applyDetectedUsbState(
+            adbDevices: [quest2],
+            adbStatus: customAdbStatus,
+            usbNetworkStatus: readyNcm,
+            autoConfigureUsb: false
+        )
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected pre-refresh Quest 2 USB Net selection to survive subsequent polls")
+    }
+
+    func testMismatchedHeadsetAndReverseReadFailedGuardsAndAutoReverseUnplug() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-guards-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let adbURL = root.appendingPathComponent("fake-adb-guards")
+        let devicesFile = root.appendingPathComponent("guard-devices.txt")
+        let reverseModeFile = root.appendingPathComponent("reverse-mode.txt")
+        let reverseConfigCountFile = root.appendingPathComponent("reverse-config-count.txt")
+        let quest2Line = "Q2-GUARD device usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        try Data("\(quest2Line)\n".utf8).write(to: devicesFile)
+        try Data("empty\n".utf8).write(to: reverseModeFile)
+        try Data("0\n".utf8).write(to: reverseConfigCountFile)
+
+        try makeExecutableScript(
+            at: adbURL,
+            contents: """
+            #!/bin/sh
+            if [ "$1" = "version" ]; then
+              echo "Android Debug Bridge version 1.0.41"
+              exit 0
+            fi
+            if [ "$1" = "devices" ]; then
+              echo "List of devices attached"
+              cat "\(devicesFile.path)"
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" = "--list" ]; then
+              mode=$(cat "\(reverseModeFile.path)")
+              if [ "$mode" = "fail" ]; then
+                echo "error: closed" >&2
+                exit 1
+              fi
+              exit 0
+            fi
+            if [ "$3" = "reverse" ] && [ "$4" != "--remove" ]; then
+              n=$(cat "\(reverseConfigCountFile.path)")
+              n=$((n + 1))
+              echo "$n" > "\(reverseConfigCountFile.path)"
+              exit 0
+            fi
+            exit 0
+            """
+        )
+
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let defaultUsbMode = QuestUsbNetworkStatus(
+            interfaceName: nil,
+            isReady: false,
+            message: "USB network is not set up.",
+            isHeadsetInDefaultUsbMode: true
+        )
+        let quest2 = QuestUsbDevice(
+            serial: "Q2-GUARD",
+            state: "device",
+            details: "usb:1-1 product:hollywood model:Quest_2 device:hollywood transport_id:2"
+        )
+        let quest3 = QuestUsbDevice(
+            serial: "Q3-GUARD",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+        let customAdbStatus = HomeAdbStatus.available(at: adbURL.path, isCustom: true)
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.setCustomAdbPathText(adbURL.path)
+        model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
+        model.passiveUsbProbeOperation = { [] }
+
+        // 1) Mismatched-headset guard in restoreUsbReverseIfNeeded:
+        // Quest 2 attached, user selects Pico 4 (also allows usb_adb) -> must NOT auto-configure reverse on Quest 2.
+        model.applyDetectedUsbState(adbDevices: [quest2], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.selectHeadset(.pico4)
+        model.serverConfig.transport = .usbAdb
+        model.selectedQuestUsbReversePorts = []
+        model.refreshTransportHealth(force: true)
+        try await waitUntil("Expected refresh to settle for mismatched Pico 4 vs Quest 2") {
+            model.questUsbStatus.contains("Ready to configure")
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let configCountAfterMismatch = Int((try String(contentsOf: reverseConfigCountFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+        try expect(configCountAfterMismatch == 0 && !model.isUsbSetupInProgress,
+                   "Expected mismatched active headset (Pico 4) not to auto-restore USB ADB reverse on Quest 2")
+
+        // 2) Mismatched-headset guard in restoreUsbNetworkIfNeeded:
+        // Quest 3 attached in default USB mode, user selects Quest 2 (also allows usb_ncm) -> must NOT switch Quest 3 to NCM.
+        final class NcmCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private nonisolated(unsafe) var value = 0
+            nonisolated var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            nonisolated func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+        }
+        let mismatchedNcmCounter = NcmCounter()
+        let quest3Line = "Q3-GUARD device usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        try Data("\(quest3Line)\n".utf8).write(to: devicesFile)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: customAdbStatus, usbNetworkStatus: defaultUsbMode, autoConfigureUsb: false)
+        model.selectHeadset(.quest2)
+        model.serverConfig.transport = .usbNcm
+        model.usbNetworkStatusOperation = { defaultUsbMode }
+        model.usbNetworkSetupOperation = { _, _ in
+            mismatchedNcmCounter.increment()
+            return (defaultUsbMode, false)
+        }
+        model.refreshTransportHealth(force: true)
+        try await waitUntil("Expected network refresh to observe default USB mode") {
+            model.usbNetworkStatus.isHeadsetInDefaultUsbMode
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        try expect(mismatchedNcmCounter.count == 0 && !model.isUsbNetworkSetupInProgress,
+                   "Expected mismatched active headset (Quest 2) not to auto-restore USB Network on Quest 3")
+
+        // 3) reverseReadFailed guard: when `adb reverse --list` fails with empty previousPorts,
+        // neither triggerAutoUsbSetupIfNeeded nor restoreUsbReverseIfNeeded may fire reverse setup.
+        try Data("\(quest2Line)\n".utf8).write(to: devicesFile)
+        try Data("fail\n".utf8).write(to: reverseModeFile)
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: customAdbStatus, autoConfigureUsb: false)
+        model.selectHeadset(.quest2)
+        model.serverConfig.transport = .usbAdb
+        model.selectedQuestUsbReversePorts = []
+        model.refreshTransportHealth(force: true)
+        try await waitUntil("Expected reverse read error to be reported") {
+            model.questUsbStatus.contains("Failed to read USB reverse mappings")
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        let configCountAfterReadFailure = Int((try String(contentsOf: reverseConfigCountFile, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+        try expect(configCountAfterReadFailure == 0 && !model.isUsbSetupInProgress,
+                   "Expected reverseReadFailed to prevent both triggerAutoUsbSetupIfNeeded and restoreUsbReverseIfNeeded from running setup")
+
+        // 4) Mid-flight unplug during automatic USB reverse restore clears stale device/detected state without backoff retry text.
+        try Data("empty\n".utf8).write(to: reverseModeFile)
+        // Make `devices` return empty when setup runs so collectUsbTransportSetup returns .needsDeviceSelection with devices = [].
+        try Data().write(to: devicesFile)
+        model.applyDetectedUsbState(
+            adbDevices: [quest2],
+            reversePorts: [],
+            adbStatus: customAdbStatus,
+            autoConfigureUsb: true
+        )
+        try await waitUntil("Expected automatic reverse restore on unplugged device to finish") {
+            !model.isUsbSetupInProgress && model.questUsbDevices.isEmpty
+        }
+        try expect(model.selectedQuestUsbSerial == nil && model.detectedUsbHeadset == nil,
+                   "Expected mid-flight unplug during automatic reverse restore to clear serial and detected headset")
+        try expect(!model.questUsbStatus.contains("Retrying automatically"),
+                   "Expected mid-flight unplug not to schedule backoff retry message, got: \(model.questUsbStatus)")
+    }
+
+    func testExternalTomlTransportAdoptionAsyncAdbDetectAndAvpLinkLocalAddresses() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-toml-async-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let wifiOn = MacWifiStatus(interfaceName: "en0", isPoweredOn: true, message: "WiFi is on on en0.")
+        let quest3 = QuestUsbDevice(
+            serial: "EUREKA-TOML",
+            state: "device",
+            details: "usb:1-1 product:eureka model:Quest_3 device:eureka transport_id:4"
+        )
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        model.wifiStatus = wifiOn
+        model.networkProbeOperation = { (wifiOn, false) }
+        model.passiveUsbProbeOperation = { [] }
+
+        // 1) External TOML edit changing transport while Quest 3 is attached must survive subsequent 5 s polls.
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeServer, autoConfigureUsb: false)
+        try expect(model.activeHeadset == .quest3 && model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected Quest 3 attached on USB Net")
+
+        let externalWifiToml = """
+        [streaming]
+        render_device = "quest3"
+        transport = "wifi"
+        """
+        try externalWifiToml.write(to: configURL, atomically: true, encoding: .utf8)
+        model.resetToDisk()
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected external TOML transport = wifi adopted")
+
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeServer, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .wifi && model.serverConfig.transport == .wifi,
+                   "Expected subsequent poll NOT to revert external TOML transport edit back to usb_ncm")
+
+        // Unplug + replug clears the manual override and restores normal auto-routing.
+        model.applyDetectedUsbState(adbDevices: [], adbStatus: .missing, autoConfigureUsb: false)
+        model.applyDetectedUsbState(adbDevices: [quest3], adbStatus: .nativeServer, autoConfigureUsb: false)
+        try expect(model.mainTransportSelection == .usbNetwork && model.serverConfig.transport == .usbNcm,
+                   "Expected unplug + replug after external TOML override to resume auto-routing")
+
+        // 2) MacNetworkAddresses deduplicates and exposes non-Wi-Fi en* link-local IPv4 first for AVP USB.
+        let avpAddresses = MacNetworkAddresses.addresses(
+            from: [
+                (interfaceName: "en0", address: "192.168.1.20"),
+                (interfaceName: "en0", address: "169.254.1.2"),
+                (interfaceName: "awdl0", address: "169.254.99.1"),
+                (interfaceName: "en5", address: "10.0.0.20"),
+                (interfaceName: "en17", address: "169.254.34.12"),
+                (interfaceName: "en17", address: "169.254.34.12"),
+            ],
+            wifiInterface: "en0",
+            includeLinkLocal: true
+        )
+        try expect(avpAddresses.map(\.address) == ["169.254.34.12", "10.0.0.20", "192.168.1.20"],
+                   "Expected AVP USB list to prioritize non-Wi-Fi en* link-local, drop awdl0/Wi-Fi link-local, and deduplicate; got \(avpAddresses.map(\.address))")
+        try expect(avpAddresses.first?.displayLabel(forAvpUsb: true) == "USB-Ethernet · en17",
+                   "Expected clear USB-Ethernet interface label for Vision Pro link-local address")
+
+        // 3) Async ADB executable detection rejects stale results after mode switch or manual edit.
+        let detectEntered = DispatchSemaphore(value: 0)
+        let detectRelease = DispatchSemaphore(value: 0)
+        let detectCompleted = DispatchSemaphore(value: 0)
+        defer { detectRelease.signal() }
+        model.adbExecutableDetectOperation = {
+            detectEntered.signal()
+            _ = detectRelease.wait(timeout: .now() + 5)
+            defer { detectCompleted.signal() }
+            return "/opt/homebrew/bin/adb"
+        }
+
+        model.prefillCustomAdbPathFromDetectedExecutable()
+        try await waitForSemaphore(detectEntered, message: "Expected async ADB executable detection to enter")
+        model.setCustomAdbPathText("/custom/user/adb")
+        detectRelease.signal()
+        try await waitForSemaphore(detectCompleted, message: "Expected stale async ADB detection to exit")
+        try await Task.sleep(for: .milliseconds(100))
+        try expect(model.customAdbPath == "/custom/user/adb",
+                   "Expected stale async ADB detection not to overwrite user-entered custom ADB path")
     }
 
     private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {

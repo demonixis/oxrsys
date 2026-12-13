@@ -4,8 +4,8 @@ import Darwin
 import Foundation
 
 /// An IPv4 address of this Mac that a headset can type into its manual-connect field.
-struct MacNetworkAddress: Equatable, Identifiable {
-    enum Kind: Int, Comparable {
+nonisolated struct MacNetworkAddress: Equatable, Identifiable, Sendable {
+    nonisolated enum Kind: Int, Comparable, Sendable {
         case wifi
         case ethernet
         case usbNetwork
@@ -37,11 +37,26 @@ struct MacNetworkAddress: Equatable, Identifiable {
     var kind: Kind
 
     var id: String { "\(interfaceName)|\(address)" }
+
+    var isLinkLocal: Bool {
+        address.hasPrefix("169.254.")
+    }
+
+    func displayLabel(forAvpUsb: Bool) -> String {
+        if isLinkLocal {
+            return "USB-Ethernet · \(interfaceName)"
+        }
+        if forAvpUsb && kind == .ethernet {
+            return "Ethernet · \(interfaceName)"
+        }
+        return kind.displayName
+    }
 }
 
-enum MacNetworkAddresses {
-    /// Reachable addresses: up and running, IPv4, not loopback, not link-local.
-    static func current(wifiInterface: String?) -> [MacNetworkAddress] {
+nonisolated enum MacNetworkAddresses {
+    /// Reachable addresses: up and running, IPv4, not loopback; optionally includes non-Wi-Fi `en*`
+    /// link-local addresses (`169.254.*`) used by Vision Pro Developer Strap USB Ethernet.
+    static func current(wifiInterface: String?, includeLinkLocal: Bool = false) -> [MacNetworkAddress] {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0 else {
             return []
@@ -67,23 +82,61 @@ enum MacNetworkAddresses {
             }
             entries.append((String(cString: entry.pointee.ifa_name), String(cString: host)))
         }
-        return addresses(from: entries, wifiInterface: wifiInterface)
+        return addresses(from: entries, wifiInterface: wifiInterface, includeLinkLocal: includeLinkLocal)
     }
 
     static func addresses(
         from entries: [(interfaceName: String, address: String)],
-        wifiInterface: String?
+        wifiInterface: String?,
+        includeLinkLocal: Bool = false
     ) -> [MacNetworkAddress] {
-        entries
-            .filter { !$0.address.hasPrefix("127.") && !$0.address.hasPrefix("169.254.") }
-            .map {
-                MacNetworkAddress(
-                    interfaceName: $0.interfaceName,
-                    address: $0.address,
-                    kind: kind(interfaceName: $0.interfaceName, address: $0.address, wifiInterface: wifiInterface)
-                )
+        var seen = Set<String>()
+        let resolved: [MacNetworkAddress] = entries.compactMap { entry in
+            guard !entry.address.hasPrefix("127.") else {
+                return nil
             }
-            .sorted { ($0.kind, $0.interfaceName, $0.address) < ($1.kind, $1.interfaceName, $1.address) }
+            if entry.address.hasPrefix("169.254.") {
+                guard includeLinkLocal,
+                      entry.interfaceName.hasPrefix("en"),
+                      entry.interfaceName != wifiInterface else {
+                    return nil
+                }
+            }
+            let address = MacNetworkAddress(
+                interfaceName: entry.interfaceName,
+                address: entry.address,
+                kind: kind(interfaceName: entry.interfaceName, address: entry.address, wifiInterface: wifiInterface)
+            )
+            guard seen.insert(address.id).inserted else {
+                return nil
+            }
+            return address
+        }
+
+        if includeLinkLocal {
+            return resolved.sorted { lhs, rhs in
+                (avpSortRank(lhs), lhs.interfaceName, lhs.address) < (avpSortRank(rhs), rhs.interfaceName, rhs.address)
+            }
+        }
+        return resolved.sorted { ($0.kind, $0.interfaceName, $0.address) < ($1.kind, $1.interfaceName, $1.address) }
+    }
+
+    private static func avpSortRank(_ address: MacNetworkAddress) -> Int {
+        if address.isLinkLocal {
+            return 0
+        }
+        switch address.kind {
+        case .ethernet:
+            return 1
+        case .wifi:
+            return 2
+        case .usbNetwork:
+            return 3
+        case .vpn:
+            return 4
+        case .other:
+            return 5
+        }
     }
 
     static func kind(interfaceName: String, address: String, wifiInterface: String?) -> MacNetworkAddress.Kind {

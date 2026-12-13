@@ -43,6 +43,20 @@ private struct UsbTransportRefreshResult: Sendable {
     var reverseReadErrorMessage: String?
 }
 
+private struct NetworkProbeResult: Sendable {
+    var wifi: MacWifiStatus
+    var avpUsbDetected: Bool
+    var addresses: [MacNetworkAddress]
+    var avpHostAddresses: [MacNetworkAddress]
+}
+
+struct UsbNetworkSetupExecutionResult: Sendable {
+    var status: QuestUsbNetworkStatus
+    var succeeded: Bool
+    var devices: [QuestUsbDevice] = []
+    var resolvedSerial: String? = nil
+}
+
 @MainActor
 final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var selectedTab: HomeTab = .apps
@@ -64,6 +78,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     @Published var selectedQuestUsbReversePorts: Set<Int> = []
     @Published var wifiStatus = MacWifiStatus.unknown
     @Published private(set) var macNetworkAddresses: [MacNetworkAddress] = []
+    @Published private(set) var avpUsbHostAddresses: [MacNetworkAddress] = []
     @Published var adbStatus = HomeAdbStatus.unknown
     @Published var adbMode: HomeAdbMode = .internalAutomatic
     @Published var customAdbPath: String = ""
@@ -129,9 +144,24 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     private var latestUsbSetupRequestID = 0
     private var isUsbRefreshInProgress = false
     private var latestUsbNetworkRequestID = 0
-    var usbNetworkSetupOperation: @Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> (QuestUsbNetworkStatus, Bool) = HomeAppModel.runUsbNetworkSetup
+    private var latestNetworkProbeRequestID = 0
+    private var isNetworkProbeInProgress = false
+    private var latestAdbDetectRequestID = 0
+    var usbNetworkSetupOperation: (@Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> (QuestUsbNetworkStatus, Bool))?
+    var usbNetworkSetupDeviceOperation: (@Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> UsbNetworkSetupExecutionResult)?
+    var usbNetworkRestoreOperation: @Sendable (_ requestedSerial: String?, _ customAdbPath: String?) -> String? = HomeAppModel.runUsbNetworkRestore
     var usbNetworkStatusOperation: @Sendable () -> QuestUsbNetworkStatus = { QuestUsbNetworkLink.status() }
     var passiveUsbProbeOperation: @Sendable () -> [PassiveUsbDeviceDescriptor] = HeadsetDetector.connectedPassiveUsbDescriptors
+    var networkProbeOperation: @Sendable () -> (wifi: MacWifiStatus, avpUsbDetected: Bool) = MacWifiBridge.networkProbe
+    var macNetworkAddressesOperation: @Sendable (_ wifiInterface: String?) -> [MacNetworkAddress] = {
+        MacNetworkAddresses.current(wifiInterface: $0)
+    }
+    var avpHostAddressesOperation: @Sendable (_ wifiInterface: String?) -> [MacNetworkAddress] = {
+        MacNetworkAddresses.current(wifiInterface: $0, includeLinkLocal: true)
+    }
+    var adbExecutableDetectOperation: @Sendable () -> String? = {
+        QuestUsbBridge.resolveAdbExecutablePath()
+    }
     private var usbReverseAutoSerial: String?
     private var usbReverseBackoff = HomeRetryBackoff(initialDelay: 2, maxDelay: 30)
     private var usbNetworkAutoSerial: String?
@@ -164,11 +194,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             adbMode = .custom
         }
         if startBackgroundTasks {
-            loadAll()
-            if mainTransportSelection == .avpUsb {
-                testAvpUsbConnection()
-            }
-            configureUsbOnStartupIfNeeded()
+            performStartupLoad()
             startPolling()
         } else {
             loadConfigFromDisk()
@@ -259,6 +285,26 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     var runtimeGuidance: HomeRuntimeGuidance? {
         runtimeActivity.guidance(hasLaunchedApp: activeLaunchedAppID != nil)
+    }
+
+    var displayedMacNetworkAddresses: [MacNetworkAddress] {
+        mainTransportSelection == .avpUsb ? avpUsbHostAddresses : macNetworkAddresses
+    }
+
+    var hasAvpUsbEthernetAddress: Bool {
+        avpUsbHostAddresses.contains { $0.isLinkLocal || $0.kind == .ethernet }
+    }
+
+    var canRestoreQuestUsbMode: Bool {
+        !isUsbNetworkSetupInProgress && !isUsbSetupInProgress && activeUsableQuestSerial() != nil
+    }
+
+    private var isDetectedUsbHeadsetMismatched: Bool {
+        guard let detected = detectedUsbHeadset,
+              activeHeadset != .custom else {
+            return false
+        }
+        return detected.headset != activeHeadset
     }
 
     var mainTransportSelection: HomePrimaryTransport {
@@ -618,12 +664,33 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         refreshTransportHealth(force: true)
     }
 
-    private func configureUsbOnStartupIfNeeded() {
+    func performStartupLoad() {
+        loadConfigFromDisk()
+        refreshRuntimeStatus()
+        refreshRuntimeActivity()
+        reloadLauncherApps()
+        configureUsbOnStartupIfNeeded()
+        refreshTransportHealth(force: true)
+        if mainTransportSelection == .avpUsb {
+            testAvpUsbConnection()
+        }
+    }
+
+    func configureUsbOnStartupIfNeeded() {
         switch serverConfig.transport {
         case .usbAdb:
-            startUsbTransportSetup(requireSelectedDevice: false, suppressFailureAlert: true)
+            startUsbTransportSetup(
+                requireSelectedDevice: false,
+                suppressFailureAlert: true,
+                adoptDiscoveredDeviceAsManualOverride: true
+            )
         case .usbNcm:
-            startUsbNetworkSetup(allowFallbackToUsbAdb: true, suppressFailureAlert: true)
+            startUsbNetworkSetup(
+                allowFallbackToUsbAdb: false,
+                suppressFailureAlert: true,
+                adoptDiscoveredDeviceAsManualOverride: true,
+                isAutomatic: true
+            )
         case .wifi:
             break
         }
@@ -647,11 +714,29 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         isUsbNetworkSetupInProgress = false
     }
 
+    private func resetAutoRestoreBackoffState() {
+        usbReverseAutoSerial = nil
+        usbNetworkAutoSerial = nil
+        usbReverseBackoff.reset()
+        usbNetworkBackoff.reset()
+    }
+
+    private func clearDetachedUsbState() {
+        acknowledgedUsbIdentity = nil
+        manualTransportOverrideUsbIdentity = nil
+        ncmFallbackUsbIdentity = nil
+        autoConfiguredUsbSignature = nil
+        isUsbNetworkAutoRestoreSuppressed = false
+        resetAutoRestoreBackoffState()
+    }
+
     private func invalidatePendingTransportWorkForContextChange() {
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
         avpUsbLink.cancelPendingTest()
         autoConfiguredUsbSignature = nil
+        isUsbNetworkAutoRestoreSuppressed = false
+        resetAutoRestoreBackoffState()
     }
 
     private static func normalizedUsbSerial(_ serial: String?) -> String? {
@@ -709,15 +794,16 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     private func resetUsbStateForAdbSourceChange() {
+        latestAdbDetectRequestID += 1
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
         autoConfiguredUsbSignature = nil
         ncmFallbackUsbIdentity = nil
+        isUsbNetworkAutoRestoreSuppressed = false
         questUsbDevices = []
         selectedQuestUsbSerial = nil
         selectedQuestUsbReversePorts = []
-        usbReverseBackoff.reset()
-        usbNetworkBackoff.reset()
+        resetAutoRestoreBackoffState()
         adbStatus = adbMode == .custom && effectiveCustomAdbPath == nil ? .emptyCustomPath : .unknown
         questUsbStatus = adbStatus.message
     }
@@ -741,7 +827,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
             if adoptExternalTomlIntoProfiles {
                 let targetHeadset = diskConfig.renderDevice
-                if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
+                let transportChanged = diskConfig.transport != previousTransport
+                let headsetChanged = targetHeadset != previousHeadset
+                if headsetChanged || transportChanged {
                     invalidatePendingTransportWorkForContextChange()
                 }
                 activeHeadset = targetHeadset
@@ -751,6 +839,25 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                     height: diskConfig.customRenderHeight
                 )
                 resetTransportToWifiIfUnsupported(for: activeHeadset)
+                if let currentIdentity = currentAttachedUsbIdentity() {
+                    if headsetChanged || transportChanged {
+                        if !refreshTrackedUsbIdentity(&acknowledgedUsbIdentity, matching: currentIdentity) {
+                            acknowledgedUsbIdentity = currentIdentity
+                        }
+                    }
+                    if transportChanged {
+                        if !refreshTrackedUsbIdentity(&manualTransportOverrideUsbIdentity, matching: currentIdentity) {
+                            manualTransportOverrideUsbIdentity = currentIdentity
+                        }
+                    }
+                }
+                if transportChanged && serverConfig.transport == .usbNcm {
+                    ncmFallbackUsbIdentity = nil
+                    isUsbNetworkAutoRestoreSuppressed = false
+                    usbNetworkBackoff.reset()
+                } else if transportChanged && serverConfig.transport == .usbAdb {
+                    usbReverseBackoff.reset()
+                }
                 profileStore.setOverride(
                     HeadsetProfileSettings.extract(from: serverConfig),
                     for: activeHeadset,
@@ -880,6 +987,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         if headset != activeHeadset {
             invalidatePendingTransportWorkForContextChange()
         }
+        isUsbNetworkAutoRestoreSuppressed = false
+        resetAutoRestoreBackoffState()
         activeHeadset = headset
         profileStore.activeHeadset = headset
         serverConfig.renderDevice = headset
@@ -954,6 +1063,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         invalidateUsbNetworkRequests()
         autoConfiguredUsbSignature = nil
         ncmFallbackUsbIdentity = nil
+        isUsbNetworkAutoRestoreSuppressed = false
+        resetAutoRestoreBackoffState()
         if let currentIdentity = currentAttachedUsbIdentity() {
             acknowledgedUsbIdentity = currentIdentity
             manualTransportOverrideUsbIdentity = currentIdentity
@@ -998,6 +1109,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
+    func refreshMacNetworkAddresses() {
+        startNetworkProbe(force: true, adoptConnectedDeviceAsManualOverride: false)
+    }
+
     func refreshTransportHealth(
         force: Bool = false,
         adoptConnectedDeviceAsManualOverride: Bool = false
@@ -1007,20 +1122,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             return
         }
         lastTransportHealthRefreshDate = now
-        let networkProbe = MacWifiBridge.networkProbe()
-        let previousAvpUsbDetected = isAvpUsbInterfaceDetected
-        wifiStatus = networkProbe.wifi
-        isAvpUsbInterfaceDetected = networkProbe.avpUsbDetected
-        let addresses = MacNetworkAddresses.current(wifiInterface: wifiStatus.interfaceName)
-        if addresses != macNetworkAddresses {
-            macNetworkAddresses = addresses
-        }
-        if previousAvpUsbDetected != isAvpUsbInterfaceDetected {
-            reconcileUsbDetection(
-                autoConfigureUsb: !adoptConnectedDeviceAsManualOverride,
-                adoptConnectedDeviceAsManualOverride: adoptConnectedDeviceAsManualOverride
-            )
-        }
+        startNetworkProbe(
+            force: force || adoptConnectedDeviceAsManualOverride,
+            adoptConnectedDeviceAsManualOverride: adoptConnectedDeviceAsManualOverride
+        )
         if !isUsbSetupInProgress && !isUsbNetworkSetupInProgress {
             startUsbTransportRefresh(
                 showCheckingStatus: force,
@@ -1036,6 +1141,52 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         // the Test button and when a runtime session ends.
         if mainTransportSelection == .avpUsb && avpUsbLink.status.isReachable && !avpUsbLink.isTesting {
             avpUsbLink.test(silently: true)
+        }
+    }
+
+    private func startNetworkProbe(
+        force: Bool,
+        adoptConnectedDeviceAsManualOverride: Bool
+    ) {
+        if isNetworkProbeInProgress && !force {
+            return
+        }
+        latestNetworkProbeRequestID += 1
+        let requestID = latestNetworkProbeRequestID
+        isNetworkProbeInProgress = true
+        let probeOperation = networkProbeOperation
+        let addressesOperation = macNetworkAddressesOperation
+        let avpAddressesOperation = avpHostAddressesOperation
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> NetworkProbeResult in
+                let probe = probeOperation()
+                let addresses = addressesOperation(probe.wifi.interfaceName)
+                let avpHostAddresses = avpAddressesOperation(probe.wifi.interfaceName)
+                return NetworkProbeResult(
+                    wifi: probe.wifi,
+                    avpUsbDetected: probe.avpUsbDetected,
+                    addresses: addresses,
+                    avpHostAddresses: avpHostAddresses
+                )
+            }.value
+
+            guard let self, requestID == self.latestNetworkProbeRequestID else { return }
+            self.isNetworkProbeInProgress = false
+            let previousAvpUsbDetected = self.isAvpUsbInterfaceDetected
+            self.wifiStatus = result.wifi
+            self.isAvpUsbInterfaceDetected = result.avpUsbDetected
+            if result.addresses != self.macNetworkAddresses {
+                self.macNetworkAddresses = result.addresses
+            }
+            if result.avpHostAddresses != self.avpUsbHostAddresses {
+                self.avpUsbHostAddresses = result.avpHostAddresses
+            }
+            if previousAvpUsbDetected != self.isAvpUsbInterfaceDetected {
+                self.reconcileUsbDetection(
+                    autoConfigureUsb: !adoptConnectedDeviceAsManualOverride,
+                    adoptConnectedDeviceAsManualOverride: adoptConnectedDeviceAsManualOverride
+                )
+            }
         }
     }
 
@@ -1083,7 +1234,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
     func reconcileUsbDetection(
         autoConfigureUsb: Bool,
-        adoptConnectedDeviceAsManualOverride: Bool = false
+        adoptConnectedDeviceAsManualOverride: Bool = false,
+        reverseReadFailed: Bool = false
     ) {
         let detected = HeadsetDetector.detect(
             adbDevices: questUsbDevices,
@@ -1095,10 +1247,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
         let activeUsableSerial = activeUsableQuestSerial()
         guard let currentUsbIdentity = currentAttachedUsbIdentity(detected: detected) else {
-            acknowledgedUsbIdentity = nil
-            manualTransportOverrideUsbIdentity = nil
-            ncmFallbackUsbIdentity = nil
-            autoConfiguredUsbSignature = nil
+            clearDetachedUsbState()
             reconcileActiveProfileForCurrentTransport(persist: false)
             return
         }
@@ -1113,6 +1262,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 ncmFallbackUsbIdentity = nil
             }
             autoConfiguredUsbSignature = nil
+            isUsbNetworkAutoRestoreSuppressed = false
         }
 
         if adoptConnectedDeviceAsManualOverride {
@@ -1183,7 +1333,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if autoSelectedTransport == .avpUsb || (!isAlreadyAcknowledged && mainTransportSelection == .avpUsb) {
                 testAvpUsbConnection()
             }
-            triggerAutoUsbSetupIfNeeded()
+            triggerAutoUsbSetupIfNeeded(
+                reverseReadFailed: reverseReadFailed,
+                isReattachToPersistedTransport: autoSelectedTransport == nil
+            )
         }
     }
 
@@ -1214,15 +1367,14 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         return adjustedPreferred
     }
 
-    private func triggerAutoUsbSetupIfNeeded() {
+    private func triggerAutoUsbSetupIfNeeded(
+        reverseReadFailed: Bool = false,
+        isReattachToPersistedTransport: Bool = false
+    ) {
         guard !isUsbSetupInProgress,
               !isUsbNetworkSetupInProgress,
+              !isDetectedUsbHeadsetMismatched,
               let activeSerial = activeUsableQuestSerial() else {
-            return
-        }
-        if let detected = detectedUsbHeadset,
-           activeHeadset != .custom,
-           detected.headset != activeHeadset {
             return
         }
 
@@ -1237,12 +1389,29 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             guard autoConfiguredUsbSignature != signature else {
                 return
             }
-            autoConfiguredUsbSignature = signature
-            startUsbNetworkSetup(allowFallbackToUsbAdb: true, suppressFailureAlert: true)
+            if isReattachToPersistedTransport {
+                if usbNetworkAutoSerial != activeSerial {
+                    usbNetworkAutoSerial = activeSerial
+                    usbNetworkBackoff.reset()
+                }
+                guard usbNetworkBackoff.canAttempt(at: Date()) else {
+                    return
+                }
+                autoConfiguredUsbSignature = signature
+                startUsbNetworkSetup(
+                    allowFallbackToUsbAdb: false,
+                    suppressFailureAlert: true,
+                    isAutomatic: true
+                )
+            } else {
+                autoConfiguredUsbSignature = signature
+                startUsbNetworkSetup(allowFallbackToUsbAdb: true, suppressFailureAlert: true)
+            }
 
         case .usbAdb:
             let expectedPorts = Set(QuestUsbBridge.reversePorts)
-            guard !expectedPorts.isSubset(of: selectedQuestUsbReversePorts),
+            guard !reverseReadFailed,
+                  !expectedPorts.isSubset(of: selectedQuestUsbReversePorts),
                   adbStatus.supportsReverse else {
                 return
             }
@@ -1250,11 +1419,27 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             guard autoConfiguredUsbSignature != signature else {
                 return
             }
-            autoConfiguredUsbSignature = signature
-            startUsbTransportSetup(
-                requireSelectedDevice: false,
-                suppressFailureAlert: true
-            )
+            if isReattachToPersistedTransport {
+                if usbReverseAutoSerial != activeSerial {
+                    usbReverseAutoSerial = activeSerial
+                    usbReverseBackoff.reset()
+                }
+                guard usbReverseBackoff.canAttempt(at: Date()) else {
+                    return
+                }
+                autoConfiguredUsbSignature = signature
+                startUsbTransportSetup(
+                    requireSelectedDevice: false,
+                    suppressFailureAlert: true,
+                    isAutomatic: true
+                )
+            } else {
+                autoConfiguredUsbSignature = signature
+                startUsbTransportSetup(
+                    requireSelectedDevice: false,
+                    suppressFailureAlert: true
+                )
+            }
 
         case .wifi, .avpUsb:
             break
@@ -1266,6 +1451,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func configureQuestUsbReverse() {
+        autoConfiguredUsbSignature = nil
+        usbReverseBackoff.reset()
         startUsbTransportSetup(requireSelectedDevice: true, suppressFailureAlert: false)
     }
 
@@ -1290,27 +1477,22 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     }
 
     func restoreQuestUsbMode() {
-        guard !isUsbNetworkSetupInProgress else {
+        guard !isUsbNetworkSetupInProgress, !isUsbSetupInProgress else {
             return
         }
+        isUsbRefreshInProgress = false
         let requestID = nextUsbRequestIdentifier()
+        latestUsbRefreshRequestID = requestID
         latestUsbNetworkRequestID = requestID
         isUsbNetworkSetupInProgress = true
-        // Leave the headset in its default USB mode until the user sets up USB Net again.
-        isUsbNetworkAutoRestoreSuppressed = true
         statusMessage = "Restoring the headset's default USB mode."
 
         let customPath = effectiveCustomAdbPath
         let requestedSerial = selectedQuestUsbSerial
+        let restoreOperation = usbNetworkRestoreOperation
         Task { [weak self] in
             let errorText = await Task.detached(priority: .userInitiated) { () -> String? in
-                do {
-                    let serial = try Self.usableQuestSerial(requested: requestedSerial, customAdbPath: customPath)
-                    try QuestUsbNetworkLink.restoreDefaultUsbMode(serial: serial, customAdbPath: customPath)
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
+                restoreOperation(requestedSerial, customPath)
             }.value
 
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
@@ -1318,9 +1500,29 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             if let errorText {
                 self.errorMessage = "Failed to restore the default USB mode: \(errorText)"
             } else {
+                // Leave the headset in its default USB mode until unplug/replug,
+                // headset/serial change, or explicit USB Net setup.
+                if let currentIdentity = self.currentAttachedUsbIdentity(),
+                   !self.refreshTrackedUsbIdentity(&self.acknowledgedUsbIdentity, matching: currentIdentity) {
+                    self.acknowledgedUsbIdentity = currentIdentity
+                }
+                self.isUsbNetworkAutoRestoreSuppressed = true
                 self.statusMessage = "Restored the headset's default USB mode."
             }
             self.refreshTransportHealth(force: true)
+        }
+    }
+
+    nonisolated private static func runUsbNetworkRestore(
+        requestedSerial: String?,
+        customAdbPath: String?
+    ) -> String? {
+        do {
+            let serial = try Self.usableQuestSerial(requested: requestedSerial, customAdbPath: customAdbPath)
+            try QuestUsbNetworkLink.restoreDefaultUsbMode(serial: serial, customAdbPath: customAdbPath)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -1400,13 +1602,17 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
 
         adbMode = mode
         defaults.set(mode.rawValue, forKey: adbModeKey)
-        if mode == .custom,
-           customAdbPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           let detectedPath = QuestUsbBridge.resolveAdbExecutablePath() {
-            customAdbPath = detectedPath
-            defaults.set(detectedPath, forKey: customAdbPathKey)
-        }
         resetUsbStateForAdbSourceChange()
+        if mode == .custom,
+           customAdbPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusMessage = "Detecting ADB executable..."
+            detectCustomAdbExecutable(
+                onlyIfEmpty: true,
+                foundStatusMessage: "Using custom ADB executable.",
+                notFoundStatusMessage: "Using custom ADB executable."
+            )
+            return
+        }
         statusMessage = mode == .custom ? "Using custom ADB executable." : "Using internal ADB setup."
         refreshTransportHealth(force: true)
     }
@@ -1421,6 +1627,8 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         invalidateUsbRequests()
         invalidateUsbNetworkRequests()
         autoConfiguredUsbSignature = nil
+        isUsbNetworkAutoRestoreSuppressed = false
+        resetAutoRestoreBackoffState()
         selectedQuestUsbSerial = selected
         selectedQuestUsbReversePorts = []
         questUsbStatus = selected == nil ? "No Quest device selected." : "Checking USB reverse mappings..."
@@ -1450,15 +1658,46 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
     func prefillCustomAdbPathFromDetectedExecutable() {
         adbMode = .custom
         defaults.set(HomeAdbMode.custom.rawValue, forKey: adbModeKey)
-        if let detectedPath = QuestUsbBridge.resolveAdbExecutablePath() {
-            customAdbPath = detectedPath
-            defaults.set(detectedPath, forKey: customAdbPathKey)
-            statusMessage = "Detected ADB executable."
-        } else {
-            statusMessage = "No external ADB executable was detected."
-        }
         resetUsbStateForAdbSourceChange()
-        refreshTransportHealth(force: true)
+        statusMessage = "Detecting ADB executable..."
+        detectCustomAdbExecutable(
+            onlyIfEmpty: false,
+            foundStatusMessage: "Detected ADB executable.",
+            notFoundStatusMessage: "No external ADB executable was detected."
+        )
+    }
+
+    private func detectCustomAdbExecutable(
+        onlyIfEmpty: Bool,
+        foundStatusMessage: String,
+        notFoundStatusMessage: String
+    ) {
+        latestAdbDetectRequestID += 1
+        let requestID = latestAdbDetectRequestID
+        let detectOperation = adbExecutableDetectOperation
+        Task { [weak self] in
+            let detectedPath = await Task.detached(priority: .userInitiated) { () -> String? in
+                detectOperation()
+            }.value
+
+            guard let self,
+                  requestID == self.latestAdbDetectRequestID,
+                  self.adbMode == .custom else {
+                return
+            }
+            if onlyIfEmpty, !self.customAdbPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return
+            }
+            if let detectedPath {
+                self.customAdbPath = detectedPath
+                self.defaults.set(detectedPath, forKey: self.customAdbPathKey)
+                self.resetUsbStateForAdbSourceChange()
+                self.statusMessage = foundStatusMessage
+            } else {
+                self.statusMessage = notFoundStatusMessage
+            }
+            self.refreshTransportHealth(force: true)
+        }
     }
 
     private func startUsbTransportRefresh(
@@ -1466,7 +1705,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         force: Bool = false,
         adoptConnectedDeviceAsManualOverride: Bool = false
     ) {
-        if isUsbSetupInProgress {
+        if isUsbSetupInProgress || isUsbNetworkSetupInProgress {
             return
         }
         if isUsbRefreshInProgress && !force {
@@ -1654,11 +1893,13 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             selectedQuestUsbReversePorts = result.reversePorts
             questUsbStatus = result.statusMessage
         }
+        let reverseReadFailed = result.reverseReadErrorMessage != nil
         reconcileUsbDetection(
             autoConfigureUsb: true,
-            adoptConnectedDeviceAsManualOverride: adoptConnectedDeviceAsManualOverride
+            adoptConnectedDeviceAsManualOverride: adoptConnectedDeviceAsManualOverride,
+            reverseReadFailed: reverseReadFailed
         )
-        restoreUsbReverseIfNeeded(reverseReadFailed: result.reverseReadErrorMessage != nil)
+        restoreUsbReverseIfNeeded(reverseReadFailed: reverseReadFailed)
     }
 
     private func restoreUsbReverseIfNeeded(reverseReadFailed: Bool) {
@@ -1670,6 +1911,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         }
         guard !isUsbSetupInProgress,
               !isUsbNetworkSetupInProgress,
+              !isDetectedUsbHeadsetMismatched,
               adbStatus.supportsReverse,
               HomeUsbAutoSetup.shouldRestoreReverse(
                 persistedTransport: serverConfig.transport,
@@ -1727,6 +1969,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         guard !isUsbNetworkAutoRestoreSuppressed,
               !isUsbNetworkSetupInProgress,
               !isUsbSetupInProgress,
+              !isDetectedUsbHeadsetMismatched,
               HomeUsbAutoSetup.shouldRestoreUsbNetwork(
                 persistedTransport: serverConfig.transport,
                 selectedTransport: mainTransportSelection,
@@ -1746,17 +1989,38 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         startUsbNetworkSetup(allowFallbackToUsbAdb: false, suppressFailureAlert: true, isAutomatic: true)
     }
 
-    nonisolated private static func runUsbNetworkSetup(
+    nonisolated private static func runUsbNetworkSetupWithDevice(
         requestedSerial: String?,
         customAdbPath: String?
-    ) -> (QuestUsbNetworkStatus, Bool) {
+    ) -> UsbNetworkSetupExecutionResult {
+        var discoveredDevices: [QuestUsbDevice] = []
+        var resolvedSerial = requestedSerial
         do {
-            let serial = try Self.usableQuestSerial(requested: requestedSerial, customAdbPath: customAdbPath)
-            return (try QuestUsbNetworkLink.setUp(serial: serial, customAdbPath: customAdbPath), true)
+            let devices = try QuestUsbBridge.devices(customAdbPath: customAdbPath)
+            discoveredDevices = devices
+            let usableDevices = devices.filter(\.isUsable)
+            let serial: String
+            if let requestedSerial, usableDevices.contains(where: { $0.serial == requestedSerial }) {
+                serial = requestedSerial
+            } else if usableDevices.count == 1, let singleSerial = usableDevices.first?.serial {
+                serial = singleSerial
+            } else {
+                throw QuestUsbNetworkError.noHeadset
+            }
+            resolvedSerial = serial
+            let status = try QuestUsbNetworkLink.setUp(serial: serial, customAdbPath: customAdbPath)
+            return UsbNetworkSetupExecutionResult(
+                status: status,
+                succeeded: true,
+                devices: devices,
+                resolvedSerial: serial
+            )
         } catch {
-            return (
-                QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: error.localizedDescription),
-                false
+            return UsbNetworkSetupExecutionResult(
+                status: QuestUsbNetworkStatus(interfaceName: nil, isReady: false, message: error.localizedDescription),
+                succeeded: false,
+                devices: discoveredDevices,
+                resolvedSerial: resolvedSerial
             )
         }
     }
@@ -1806,7 +2070,9 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         guard !isUsbNetworkSetupInProgress else {
             return
         }
+        isUsbRefreshInProgress = false
         let requestID = nextUsbRequestIdentifier()
+        latestUsbRefreshRequestID = requestID
         latestUsbNetworkRequestID = requestID
         isUsbNetworkSetupInProgress = true
         statusMessage = isAutomatic ? "Restoring the USB network after the headset reconnected." : "Setting up the USB network."
@@ -1816,10 +2082,26 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         let requestedSerial = selectedQuestUsbSerial
         let expectedHeadset = activeHeadset
         let expectedSelection = mainTransportSelection
-        let setupOperation = usbNetworkSetupOperation
+        let deviceSetupOperation = usbNetworkSetupDeviceOperation
+        let legacySetupOperation = usbNetworkSetupOperation
         Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> (QuestUsbNetworkStatus, Bool) in
-                setupOperation(requestedSerial, customPath)
+            let executionResult = await Task.detached(priority: .userInitiated) { () -> UsbNetworkSetupExecutionResult in
+                if let deviceSetupOperation {
+                    return deviceSetupOperation(requestedSerial, customPath)
+                }
+                if let legacySetupOperation {
+                    let (status, succeeded) = legacySetupOperation(requestedSerial, customPath)
+                    return UsbNetworkSetupExecutionResult(
+                        status: status,
+                        succeeded: succeeded,
+                        devices: [],
+                        resolvedSerial: requestedSerial
+                    )
+                }
+                return Self.runUsbNetworkSetupWithDevice(
+                    requestedSerial: requestedSerial,
+                    customAdbPath: customPath
+                )
             }.value
 
             guard let self, requestID == self.latestUsbNetworkRequestID else { return }
@@ -1829,12 +2111,36 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                   self.mainTransportSelection == expectedSelection,
                   self.selectedQuestUsbSerial == requestedSerial else { return }
 
-            let (status, succeeded) = result
+            if !executionResult.devices.isEmpty {
+                self.questUsbDevices = executionResult.devices
+            }
+            if let resolvedSerial = executionResult.resolvedSerial,
+               self.selectedQuestUsbSerial == nil {
+                self.selectedQuestUsbSerial = resolvedSerial
+            }
+            if !executionResult.devices.isEmpty || executionResult.resolvedSerial != nil {
+                self.detectedUsbHeadset = HeadsetDetector.detect(
+                    adbDevices: self.questUsbDevices,
+                    selectedSerial: self.selectedQuestUsbSerial,
+                    passiveUsbDevices: self.passiveUsbDescriptors,
+                    avpUsbDetected: self.isAvpUsbInterfaceDetected
+                )
+            }
+
+            let status = executionResult.status
+            let succeeded = executionResult.succeeded
             self.usbNetworkStatus = status
             if succeeded {
                 self.usbNetworkBackoff.reset()
+                let resolvedIdentity = self.currentAttachedUsbIdentity()
+                    ?? Self.normalizedUsbSerial(executionResult.resolvedSerial).map {
+                        AttachedUsbIdentity(headset: nil, serial: $0)
+                    }
                 if adoptDiscoveredDeviceAsManualOverride,
-                   let currentIdentity = self.currentAttachedUsbIdentity() {
+                   let currentIdentity = resolvedIdentity {
+                    if !self.refreshTrackedUsbIdentity(&self.acknowledgedUsbIdentity, matching: currentIdentity) {
+                        self.acknowledgedUsbIdentity = currentIdentity
+                    }
                     if !self.refreshTrackedUsbIdentity(&self.manualTransportOverrideUsbIdentity, matching: currentIdentity) {
                         self.manualTransportOverrideUsbIdentity = currentIdentity
                     }
@@ -1847,6 +2153,10 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
             }
 
             if isAutomatic {
+                guard self.questUsbDevices.contains(where: \.isUsable)
+                    || executionResult.resolvedSerial != nil else {
+                    return
+                }
                 let delay = self.usbNetworkBackoff.recordFailure(at: Date())
                 self.usbNetworkStatus.message += " Retrying automatically in \(Int(delay)) s."
                 return
@@ -2088,10 +2398,7 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
                 }
             }
         } else {
-            acknowledgedUsbIdentity = nil
-            manualTransportOverrideUsbIdentity = nil
-            ncmFallbackUsbIdentity = nil
-            autoConfiguredUsbSignature = nil
+            clearDetachedUsbState()
         }
 
         switch result.outcome {
@@ -2126,19 +2433,60 @@ final class HomeAppModel: ObservableObject, @unchecked Sendable {
         isUsbSetupInProgress = false
         adbStatus = result.adbStatus
         passiveUsbDescriptors = result.passiveUsbDescriptors
-        guard case .configured = result.outcome else {
+
+        switch result.outcome {
+        case .configured:
+            questUsbDevices = result.devices
+            selectedQuestUsbSerial = result.selectedSerial
+            selectedQuestUsbReversePorts = result.reversePorts
+            questUsbStatus = result.statusMessage
+            detectedUsbHeadset = HeadsetDetector.detect(
+                adbDevices: questUsbDevices,
+                selectedSerial: selectedQuestUsbSerial,
+                passiveUsbDevices: passiveUsbDescriptors,
+                avpUsbDetected: isAvpUsbInterfaceDetected
+            )
+            usbReverseBackoff.reset()
+            reconcileActiveProfileForCurrentTransport(persist: false)
+            statusMessage = "Restored Quest USB reverse."
+
+        case .needsDeviceSelection:
+            questUsbDevices = result.devices
+            selectedQuestUsbSerial = result.selectedSerial
+            selectedQuestUsbReversePorts = []
+            if result.devices.isEmpty && result.passiveUsbDescriptors.isEmpty
+                && (usbNetworkStatus.isReady || usbNetworkStatus.interfaceName != nil) {
+                invalidateUsbNetworkRequests()
+                usbNetworkStatus = QuestUsbNetworkStatus(
+                    interfaceName: nil,
+                    isReady: false,
+                    message: "No Quest is connected over USB."
+                )
+            }
+            let detected = HeadsetDetector.detect(
+                adbDevices: questUsbDevices,
+                selectedSerial: selectedQuestUsbSerial,
+                passiveUsbDevices: passiveUsbDescriptors,
+                avpUsbDetected: isAvpUsbInterfaceDetected
+            )
+            detectedUsbHeadset = detected
+            if result.devices.isEmpty {
+                if currentAttachedUsbIdentity(detected: detected) == nil {
+                    clearDetachedUsbState()
+                }
+                questUsbStatus = result.statusMessage
+                statusMessage = ""
+            } else {
+                let delay = usbReverseBackoff.recordFailure(at: Date())
+                questUsbStatus = "\(result.statusMessage) Retrying automatically in \(Int(delay)) s."
+                statusMessage = ""
+            }
+
+        case .failed:
             let delay = usbReverseBackoff.recordFailure(at: Date())
             questUsbStatus = "\(result.statusMessage) Retrying automatically in \(Int(delay)) s."
             statusMessage = ""
-            return
         }
-        questUsbDevices = result.devices
-        selectedQuestUsbSerial = result.selectedSerial
-        selectedQuestUsbReversePorts = result.reversePorts
-        questUsbStatus = result.statusMessage
-        usbReverseBackoff.reset()
-        reconcileActiveProfileForCurrentTransport(persist: false)
-        statusMessage = "Restored Quest USB reverse."
     }
 
     func copyMacNetworkAddress(_ address: MacNetworkAddress) {
