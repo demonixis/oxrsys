@@ -23,17 +23,34 @@ QuestFrameReassembler::QuestFrameReassembler(DeliverFn deliver, NackFn nack)
 {
 }
 
-QuestFrameReassembler::Slot* QuestFrameReassembler::FindSlot(uint32_t frameIndex,
-                                                              uint32_t totalPackets)
+QuestFrameReassembler::Slot* QuestFrameReassembler::FindIncompleteSlot(uint32_t frameIndex,
+                                                                        uint32_t totalPackets)
 {
     for (Slot& slot : slots_)
     {
-        if (slot.active && slot.frameIndex == frameIndex && slot.totalPackets == totalPackets)
+        if (slot.active && !slot.complete &&
+            slot.frameIndex == frameIndex && slot.totalPackets == totalPackets)
         {
             return &slot;
         }
     }
     return nullptr;
+}
+
+const QuestFrameReassembler::Slot* QuestFrameReassembler::FindCompletedSlot(
+    uint32_t frameIndex, uint32_t totalPackets) const
+{
+    const Slot* newest = nullptr;
+    for (const Slot& slot : slots_)
+    {
+        if (slot.active && slot.complete &&
+            slot.frameIndex == frameIndex && slot.totalPackets == totalPackets &&
+            (newest == nullptr || slot.sequence > newest->sequence))
+        {
+            newest = &slot;
+        }
+    }
+    return newest;
 }
 
 const QuestFrameReassembler::RetiredGroup* QuestFrameReassembler::FindRetired(
@@ -95,9 +112,22 @@ QuestFrameReassembler::Slot* QuestFrameReassembler::OpenSlot(
     }
     if (slot == nullptr)
     {
+        Flush(nowNs);
+        for (Slot& candidate : slots_)
+        {
+            if (!candidate.active)
+            {
+                slot = &candidate;
+                break;
+            }
+        }
+    }
+    if (slot == nullptr)
+    {
         // Every slot is busy: the oldest frame has fallen too far behind to wait for.
         slot = OldestSlot();
         Abandon(*slot);
+        Flush(nowNs);
     }
 
     slot->active = true;
@@ -108,7 +138,7 @@ QuestFrameReassembler::Slot* QuestFrameReassembler::OpenSlot(
     slot->receivedPackets = 0;
     slot->highestPacketIndex = 0;
     slot->timestampNs = header.presentationTimeNs;
-    slot->flags = header.flags;
+    slot->flags = static_cast<uint8_t>(header.flags & ~protocol::VIDEO_FLAG_FEC);
     slot->codec = header.codec;
     slot->firstPacketNs = nowNs;
     slot->lastProgressNs = nowNs;
@@ -168,13 +198,9 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
     payloadSize = std::min(payloadSize, protocol::MAX_PACKET_PAYLOAD);
     const bool fecPacket = (header.flags & protocol::VIDEO_FLAG_FEC) != 0;
 
-    Slot* slot = FindSlot(header.frameIndex, header.totalPackets);
+    Slot* slot = FindIncompleteSlot(header.frameIndex, header.totalPackets);
     if (slot == nullptr)
     {
-        if (fecPacket)
-        {
-            return;
-        }
         if (hasNewestFrame_)
         {
             const int32_t age = static_cast<int32_t>(newestFrameIndex_ - header.frameIndex);
@@ -187,17 +213,36 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
             if (age >= LateFrameWindow)
             {
                 // A restarted stream numbers from 0 again; a very late resend does not.
-                if (header.frameIndex >= static_cast<uint32_t>(LateFrameWindow))
+                if (fecPacket || header.frameIndex >= static_cast<uint32_t>(LateFrameWindow))
                 {
                     return;
                 }
                 DropAll();
             }
         }
-        // A finished group's retransmits follow only its NACKs, and the frame's next NAL unit
-        // with the same key starts at its first packet. Anything else is a late duplicate.
+        // A finished group's parity follows its data, and retransmits follow only its NACKs.
+        // The frame's next NAL unit with the same key starts at its first packet (for example
+        // VPS, SPS, and PPS queued behind an incomplete earlier frame).
+        const Slot* completed = FindCompletedSlot(header.frameIndex, header.totalPackets);
+        if (completed != nullptr &&
+            (fecPacket || completed->nackRounds > 0 || header.packetIndex != 0))
+        {
+            return;
+        }
         const RetiredGroup* retired = FindRetired(header.frameIndex, header.totalPackets);
-        if (retired != nullptr && (retired->mayReceiveRetransmits || header.packetIndex != 0))
+        if (retired != nullptr &&
+            (fecPacket || retired->mayReceiveRetransmits || header.packetIndex != 0))
+        {
+            return;
+        }
+        if (fecPacket)
+        {
+            if (header.packetIndex >= fec::GroupCount(header.totalPackets))
+            {
+                return;
+            }
+        }
+        else if (header.packetIndex >= header.totalPackets)
         {
             return;
         }
@@ -211,8 +256,15 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
         const uint32_t group = header.packetIndex;
         if (group < slot->fecGroupCount && !slot->fecReceived[group])
         {
-            memcpy(slot->fecData.data() + group * protocol::MAX_PACKET_PAYLOAD, payload,
-                   payloadSize);
+            uint8_t* dst = slot->fecData.data() + group * protocol::MAX_PACKET_PAYLOAD;
+            if (payloadSize > 0)
+            {
+                memcpy(dst, payload, payloadSize);
+            }
+            if (payloadSize < protocol::MAX_PACKET_PAYLOAD)
+            {
+                memset(dst + payloadSize, 0, protocol::MAX_PACKET_PAYLOAD - payloadSize);
+            }
             slot->fecGroupLastPacketSizes[group] = header.fecGroupLastPacketPayloadSize;
             slot->fecReceived[group] = 1;
             if (!slot->complete && TryFecRecovery(*slot))
@@ -231,6 +283,7 @@ void QuestFrameReassembler::OnPacket(const protocol::VideoPacketHeader& header,
         return;
     }
 
+    slot->flags |= static_cast<uint8_t>(header.flags & ~protocol::VIDEO_FLAG_FEC);
     memcpy(slot->data.data() + packetIndex * protocol::MAX_PACKET_PAYLOAD, payload, payloadSize);
     slot->packetReceived[packetIndex] = 1;
     slot->packetSizes[packetIndex] = static_cast<uint16_t>(payloadSize);

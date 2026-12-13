@@ -109,6 +109,7 @@ private:
     OnConnectionLostCallback connectionLostCallback_;
 
     // NACK support
+    mutable std::mutex controlSocketMutex_;
     int controlSocket_ = -1;
     std::string serverIp_;
 

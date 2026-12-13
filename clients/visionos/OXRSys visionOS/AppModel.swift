@@ -1225,7 +1225,7 @@ final class AppModel {
             lastDecodeProgressNs = now
             return
         }
-        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000, !linkAlive {
+        if lastDecodeProgressNs != 0, now - lastDecodeProgressNs > 5_000_000_000 {
             handleConnectionLost(reason: "Video stopped decoding")
         }
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import Foundation
+import os
 import XCTest
 @testable import OXRSysStreaming
 
@@ -114,5 +115,36 @@ final class ControlChannelTests: XCTestCase {
         XCTAssertEqual(replies.ownerName, "Quest 3")
         XCTAssertNotEqual(replies.lastStreamIdleNs, 0)
         channel.disconnect()
+    }
+
+    func testStaleSocketDoesNotDeliverHapticsOrDisconnectAfterDisconnect() throws {
+        let server = try FakeServer()
+        let channel = ControlChannel()
+        let counts = OSAllocatedUnfairLock(initialState: (disconnects: 0, haptics: 0))
+        channel.connect(serverIP: "127.0.0.1", port: server.port, onServerDisconnect: {
+            counts.withLock { $0.disconnects += 1 }
+        }, onHaptics: { _ in
+            counts.withLock { $0.haptics += 1 }
+        })
+        channel.sendClientConnect(DiscoveryClient.makeClientConnect(deviceName: "Test"))
+        let connect = try XCTUnwrap(server.receive())
+
+        // Immediately disconnect while the receive thread is still blocked in recvfrom, then send
+        // haptics and ServerDisconnect to the old socket's bound port.
+        channel.disconnect()
+
+        var haptics = HapticsCommand()
+        haptics.hand = 0
+        haptics.amplitude = 0.8
+        haptics.durationMs = 30
+        haptics.frequency = 160
+        server.send(withUnsafeBytes(of: haptics) { Array($0) }, to: connect.sender)
+        server.send([MessageType.serverDisconnect.rawValue], to: connect.sender)
+
+        // Wait past the 200 ms receive timeout so the old receive thread has processed and exited.
+        Thread.sleep(forTimeInterval: 0.3)
+        let observed = counts.withLock { $0 }
+        XCTAssertEqual(observed.haptics, 0)
+        XCTAssertEqual(observed.disconnects, 0)
     }
 }

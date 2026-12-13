@@ -12,7 +12,7 @@ import OXRSysStreaming
 /// disconnects, and whenever VisionTrackingManager starts a new head-tracking session: poses from
 /// a session started before the current immersive space opened are relative to an older origin,
 /// which put the controllers meters away from the head after a stream reconnect.
-final class AccessoryControllerTracking: @unchecked Sendable {
+nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
     static let shared = AccessoryControllerTracking()
 
     struct HandController {
@@ -27,10 +27,10 @@ final class AccessoryControllerTracking: @unchecked Sendable {
     // [0] = left, [1] = right.
     private var anchors: [AccessoryAnchor?] = [nil, nil]
     private var controllers: [GCController?] = [nil, nil]
-    private var updates: Task<Void, Never>?
+    @MainActor private var updates: Task<Void, Never>?
     // One haptics engine per hand, made on its first pulse and dropped when the system stops it.
     private var engines: [CHHapticEngine?] = [nil, nil]
-    private var started = false
+    @MainActor private var started = false
 
     private init() {}
 
@@ -40,7 +40,9 @@ final class AccessoryControllerTracking: @unchecked Sendable {
         started = true
         for name in [Notification.Name.GCControllerDidConnect, .GCControllerDidDisconnect] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.trackConnectedControllers()
+                Task { @MainActor [weak self] in
+                    self?.trackConnectedControllers()
+                }
             }
         }
         trackConnectedControllers()
@@ -60,31 +62,65 @@ final class AccessoryControllerTracking: @unchecked Sendable {
     func vibrate(_ command: HapticsCommand) {
         let hand = Int(command.hand)
         guard hand < 2, command.amplitude > 0 else { return }
-        lock.withLock {
-            if engines[hand] == nil, let engine = controllers[hand]?.haptics?.createEngine(withLocality: .default) {
-                engine.stoppedHandler = { [weak self] _ in self?.forgetEngine(hand) }
-                engine.resetHandler = { [weak self] in self?.forgetEngine(hand) }
-                guard (try? engine.start()) != nil else { return }
-                engines[hand] = engine
-            }
-            guard let engine = engines[hand] else { return }
-            let sharpness = max(0, min(1, (command.frequency - 50) / 250))
-            let seconds = command.durationMs > 0 ? TimeInterval(command.durationMs) / 1000 : 0.02
-            let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
-                CHHapticEventParameter(parameterID: .hapticIntensity, value: min(1, command.amplitude)),
-                CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
-            ], relativeTime: 0, duration: seconds)
-            guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
-                  let player = try? engine.makePlayer(with: pattern),
-                  (try? player.start(atTime: CHHapticTimeImmediate)) != nil else {
-                engines[hand] = nil
+
+        let (existingEngine, controller) = lock.withLock {
+            (engines[hand], controllers[hand])
+        }
+
+        let engine: CHHapticEngine
+        if let existingEngine {
+            engine = existingEngine
+        } else {
+            guard let created = controller?.haptics?.createEngine(withLocality: .default) else {
                 return
             }
+            created.stoppedHandler = { [weak self, weak created] _ in
+                guard let created else { return }
+                self?.forgetEngine(created, forHand: hand)
+            }
+            created.resetHandler = { [weak self, weak created] in
+                guard let created else { return }
+                self?.forgetEngine(created, forHand: hand)
+            }
+            guard (try? created.start()) != nil else { return }
+            let installed = lock.withLock { () -> CHHapticEngine? in
+                guard controllers[hand] === controller else { return nil }
+                if let current = engines[hand] {
+                    return current
+                }
+                engines[hand] = created
+                return created
+            }
+            guard let installed else {
+                created.stop(completionHandler: nil)
+                return
+            }
+            if installed !== created {
+                created.stop(completionHandler: nil)
+            }
+            engine = installed
+        }
+
+        let sharpness = max(0, min(1, (command.frequency - 50) / 250))
+        let seconds = command.durationMs > 0 ? TimeInterval(command.durationMs) / 1000 : 0.02
+        let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: min(1, command.amplitude)),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+        ], relativeTime: 0, duration: seconds)
+        guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
+              let player = try? engine.makePlayer(with: pattern),
+              (try? player.start(atTime: CHHapticTimeImmediate)) != nil else {
+            forgetEngine(engine, forHand: hand)
+            return
         }
     }
 
-    private func forgetEngine(_ hand: Int) {
-        lock.withLock { engines[hand] = nil }
+    private func forgetEngine(_ engine: CHHapticEngine, forHand hand: Int) {
+        lock.withLock {
+            if engines[hand] === engine {
+                engines[hand] = nil
+            }
+        }
     }
 
     /// The provider, the newest anchor and the GameController for one hand, or nil when no
@@ -98,17 +134,19 @@ final class AccessoryControllerTracking: @unchecked Sendable {
     }
 
     /// Runs accessory tracking again with the spatial controllers connected now.
+    @MainActor
     private func trackConnectedControllers() {
         updates?.cancel()
         let spatial = GCController.controllers().filter {
             $0.productCategory == GCProductCategorySpatialController
         }
-        updates = Task { [weak self] in
+        updates = Task { @MainActor [weak self] in
             guard let self else { return }
             let statuses = await session.requestAuthorization(for: AccessoryTrackingProvider.requiredAuthorizations)
             for (type, status) in statuses {
                 print("[ControllerTracking] Authorization \(type): \(status)")
             }
+            guard !Task.isCancelled else { return }
 
             var accessories: [Accessory] = []
             var controllers: [GCController?] = [nil, nil]
@@ -125,12 +163,15 @@ final class AccessoryControllerTracking: @unchecked Sendable {
             guard !Task.isCancelled else { return }
 
             let provider = AccessoryTrackingProvider(accessories: accessories)
-            lock.withLock {
+            let oldEngines = lock.withLock { () -> [CHHapticEngine?] in
                 self.provider = accessories.isEmpty ? nil : provider
                 self.controllers = controllers
                 self.anchors = [nil, nil]
+                let previous = self.engines
                 self.engines = [nil, nil]
+                return previous
             }
+            Self.stopEngines(oldEngines)
             print("[ControllerTracking] Tracking \(accessories.count) controllers: \(accessories.map(\.name))")
             guard !accessories.isEmpty else {
                 session.stop()
@@ -142,12 +183,23 @@ final class AccessoryControllerTracking: @unchecked Sendable {
                 print("[ControllerTracking] Could not start accessory tracking: \(error)")
                 return
             }
+            guard !Task.isCancelled else { return }
             for await update in provider.anchorUpdates {
+                guard !Task.isCancelled else { break }
                 guard let hand = Self.hand(of: update.anchor.accessory) else { continue }
-                lock.withLock {
+                let stillActive = lock.withLock { () -> Bool in
+                    guard self.provider === provider else { return false }
                     self.anchors[hand] = update.event == .removed ? nil : update.anchor
+                    return true
                 }
+                if !stillActive { break }
             }
+        }
+    }
+
+    private static func stopEngines(_ engines: [CHHapticEngine?]) {
+        for engine in engines {
+            engine?.stop(completionHandler: nil)
         }
     }
 

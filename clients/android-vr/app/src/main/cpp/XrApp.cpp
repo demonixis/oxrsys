@@ -2246,7 +2246,7 @@ void XrApp::StartNetworking()
     lastUsbAdbRetryTime_ = {};
     usbAdbRetryAttempts_ = 0;
     connectionState_.store(ConnectionState::Disconnected);
-    shellStatusText_ = "Preparing network";
+    SetShellStatusText("Preparing network");
     needsReconnect_.store(false);
 
     if (TryStartUsbAdbTransport())
@@ -2258,7 +2258,7 @@ void XrApp::StartNetworking()
 
     LOGI("USB ADB transport unavailable, starting WiFi discovery mode");
     connectionState_.store(ConnectionState::Discovering);
-    shellStatusText_ = "Waiting for server";
+    SetShellStatusText("Waiting for server");
 
     networkReceiver_->StartDiscovery(
         [this](const protocol::ServerAnnounce& server, const char* serverIp) {
@@ -2317,13 +2317,13 @@ void XrApp::ResetConnection(const char* reason)
     DiscardUsbAdbProbe();
     StopControlReceiver();
     StopStreamConfigWorker();
-    CloseControlSocket();
-    CloseSpatialSocket();
     if (networkReceiver_)
     {
         networkReceiver_->Stop();
         networkReceiver_.reset();
     }
+    CloseControlSocket();
+    CloseSpatialSocket();
     if (trackingSender_)
     {
         trackingSender_->Disconnect();
@@ -2338,7 +2338,7 @@ void XrApp::ResetConnection(const char* reason)
 
     transportMode_ = TransportMode::WifiUdp;
     connectionState_.store(ConnectionState::Disconnected);
-    shellStatusText_ = reason != nullptr ? reason : "Disconnected";
+    SetShellStatusText(reason != nullptr ? reason : "Disconnected");
     needsReconnect_.store(false);
     serverIp_[0] = '\0';
     serverVideoPort_ = 0;
@@ -2348,8 +2348,8 @@ void XrApp::ResetConnection(const char* reason)
     lastUsbAdbRetryTime_ = {};
     usbAdbRetryAttempts_ = 0;
 
-    videoWidth_ = 0;
-    videoHeight_ = 0;
+    videoWidth_.store(0);
+    videoHeight_.store(0);
     blitWidth_ = 0;
     blitHeight_ = 0;
     blitOffsetX_ = 0;
@@ -2420,7 +2420,7 @@ void XrApp::ResetConnection(const char* reason)
     streamConfigWorkerSequence_.store(0);
     streamConfigSequence_ = 0;
     latencySamples_ = {};
-    nalUnitsReceived_ = 0;
+    nalUnitsReceived_.store(0);
     pendingDecoderSubmitFailures_.store(0);
     decoderAwaitingKeyframe_.store(false);
     decodedFrameCount_ = 0;
@@ -2435,7 +2435,7 @@ void XrApp::OnConnectionLost(const char* reason)
     }
 
     LOGI("Connection lost: %s", reason != nullptr ? reason : "unspecified");
-    shellStatusText_ = reason != nullptr ? reason : "Connection lost";
+    SetShellStatusText(reason != nullptr ? reason : "Connection lost");
     lastConnectionLossReason_.store(reason);
     connectionState_.store(ConnectionState::Disconnected);
     needsReconnect_.store(true);
@@ -2722,11 +2722,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     {
         return;
     }
-    shellStatusText_ = transportMode == TransportMode::UsbAdbTcp
+    SetShellStatusText(transportMode == TransportMode::UsbAdbTcp
         ? "Connecting USB"
         : transportMode == TransportMode::UsbNetworkUdp
         ? "Connecting USB network"
-        : "Connecting WiFi";
+        : "Connecting WiFi");
 
     transportMode_ = transportMode;
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
@@ -2740,8 +2740,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     serverTrackingPort_ = server.trackingPort;
     serverSpatialPort_ = server.spatialPort != 0 ? static_cast<uint16_t>(server.spatialPort)
                                                   : protocol::SPATIAL_PORT;
-    videoWidth_ = server.renderWidth;
-    videoHeight_ = server.renderHeight;
+    videoWidth_.store(server.renderWidth);
+    videoHeight_.store(server.renderHeight);
     strncpy(serverIp_, serverIp, sizeof(serverIp_) - 1);
     serverIp_[sizeof(serverIp_) - 1] = '\0';
     strncpy(serverName_, server.serverName, sizeof(serverName_) - 1);
@@ -2882,7 +2882,21 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     decoderEncodedWidth_ = decoderWidth;
     decoderEncodedHeight_ = decoderHeight;
     LOGI("Video decoder will initialize from first NAL codec: %ux%u (encoded), render %ux%u",
-         decoderWidth, decoderHeight, videoWidth_, videoHeight_);
+         decoderWidth, decoderHeight, videoWidth_.load(), videoHeight_.load());
+
+    // Open the UDP control socket and share it with NetworkReceiver before starting the video
+    // receive thread so NACK sending sees an initialized control socket from the first packet.
+    if (!usbAdb)
+    {
+        if (!OpenControlSocket(serverIp))
+        {
+            LOGE("Failed to open control socket");
+        }
+        else if (networkReceiver_)
+        {
+            networkReceiver_->SetControlSocket(controlSocket_, serverIp);
+        }
+    }
 
     // Start receiving video packets (bind socket BEFORE telling server we're ready)
     bool receivingStarted = false;
@@ -2910,6 +2924,15 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     if (!receivingStarted)
     {
         LOGE("Failed to start %s video receiver", usbAdb ? "USB ADB TCP" : "WiFi UDP");
+        if (networkReceiver_)
+        {
+            networkReceiver_->SetControlSocket(-1, nullptr);
+        }
+        if (!usbAdb && controlSocket_ >= 0)
+        {
+            close(controlSocket_);
+            controlSocket_ = -1;
+        }
         transportMode_ = TransportMode::WifiUdp;
         connectionState_.store(ConnectionState::Disconnected);
         if (usbAdb && controlTcpSocket_ >= 0)
@@ -2937,15 +2960,6 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         }
     }
 
-    if (!usbAdb && !OpenControlSocket(serverIp))
-    {
-        LOGE("Failed to open control socket");
-    }
-    else if (!usbAdb && networkReceiver_)
-    {
-        // Share control socket with NetworkReceiver for NACK sending
-        networkReceiver_->SetControlSocket(controlSocket_, serverIp);
-    }
     if (usbAdb && controlTcpSocket_ >= 0)
     {
         timeval timeout = {0, 0};
@@ -2959,7 +2973,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     SendClientConnect(serverIp);
     StartControlReceiver();
     connectionState_.store(ConnectionState::Connected);
-    shellStatusText_ = "Waiting for video";
+    SetShellStatusText("Waiting for video");
     if (networkReceiver_)
     {
         networkReceiver_->StopDiscovery();
@@ -3058,13 +3072,15 @@ void XrApp::StopControlReceiver()
     }
 
     controlReceiveRunning_.store(false);
+    // Shut down only the read half so recv() wakes up while CloseControlSocket() can still send
+    // the disconnect message cleanly after the receive thread joins.
     if (controlTcpSocket_ >= 0)
     {
-        shutdown(controlTcpSocket_, SHUT_RDWR);
+        shutdown(controlTcpSocket_, SHUT_RD);
     }
     if (controlSocket_ >= 0)
     {
-        shutdown(controlSocket_, SHUT_RDWR);
+        shutdown(controlSocket_, SHUT_RD);
     }
     if (controlReceiveThread_.joinable())
     {
@@ -3318,9 +3334,12 @@ void XrApp::StreamConfigWorkerMain()
             else if (videoDecoder_)
             {
                 const protocol::VideoCodec codec = activeVideoCodec_.load();
-                const uint32_t maxWidth = std::max(update.encodedWidth, videoWidth_);
+                const uint32_t renderWidth = std::max(update.renderWidth, videoWidth_.load());
+                const uint32_t renderHeight = std::max(update.renderHeight, videoHeight_.load());
+                const uint32_t maxWidth = std::max(update.encodedWidth, renderWidth);
                 const uint32_t maxHeight =
-                    std::max(update.encodedHeight, videoHeight_ + protocol::PackedAlphaRows(videoHeight_));
+                    std::max(update.encodedHeight,
+                             renderHeight + protocol::PackedAlphaRows(renderHeight));
                 videoDecoder_->Shutdown();
                 accepted = videoDecoder_->Initialize(update.encodedWidth, update.encodedHeight,
                                                      maxWidth, maxHeight, codec);
@@ -3412,7 +3431,7 @@ void XrApp::ApplyCompletedStreamConfigUpdate()
         lastReportedAcquireTimeNs_ = 0;
         skippedDecodedFrames_ = 0;
         decodedFrameCount_ = 0;
-        nalUnitsReceived_ = 0;
+        nalUnitsReceived_.store(0);
         pendingDecoderSubmitFailures_.store(0);
     }
     streamConfigSequence_.store(update.sequence);
@@ -3432,8 +3451,8 @@ void XrApp::ApplyCompletedStreamConfigUpdate()
 
 void XrApp::ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& update)
 {
-    videoWidth_ = update.renderWidth;
-    videoHeight_ = update.renderHeight;
+    videoWidth_.store(update.renderWidth);
+    videoHeight_.store(update.renderHeight);
     decodedTexelWidth_ = 1.0f / static_cast<float>(std::max(update.encodedWidth, 1u));
     decodedTexelHeight_ = 1.0f / static_cast<float>(std::max(update.encodedHeight, 1u));
     serverFoveatedEncodingEnabled_ =
@@ -3765,11 +3784,11 @@ void XrApp::UpdateReprojectionWarp(bool reusingFrame)
 void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
                               int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec)
 {
-    nalUnitsReceived_++;
+    const uint64_t nalCount = nalUnitsReceived_.fetch_add(1) + 1;
     const auto videoCodec = static_cast<protocol::VideoCodec>(codec);
     if (videoCodec != protocol::VideoCodec::H265 && videoCodec != protocol::VideoCodec::H264)
     {
-        if (nalUnitsReceived_ <= 10)
+        if (nalCount <= 10)
         {
             LOGW("Dropping NAL unit with unsupported codec=%u (%s)",
                  codec, VideoCodecName(videoCodec));
@@ -3777,7 +3796,7 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         return;
     }
 
-    if (nalUnitsReceived_ <= 10 || nalUnitsReceived_ % 300 == 0)
+    if (nalCount <= 10 || nalCount % 300 == 0)
     {
         const char* nalType = "unknown";
         if (size > 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
@@ -3808,19 +3827,21 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
                 }
             }
         }
-        LOGI("NAL unit #%u: size=%zu codec=%s type=%s ts=%lld",
-             nalUnitsReceived_, size,
+        LOGI("NAL unit #%llu: size=%zu codec=%s type=%s ts=%lld",
+             static_cast<unsigned long long>(nalCount), size,
              VideoCodecName(videoCodec), nalType, (long long)timestampNs);
     }
 
     std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
     if (videoDecoder_ && (!videoDecoder_->IsInitialized() || videoDecoder_->GetCodec() != videoCodec))
     {
-        const uint32_t decoderWidth = decoderEncodedWidth_ > 0 ? decoderEncodedWidth_ : videoWidth_;
-        const uint32_t decoderHeight = decoderEncodedHeight_ > 0 ? decoderEncodedHeight_ : videoHeight_;
-        const uint32_t decoderMaxWidth = std::max(decoderWidth, videoWidth_);
+        const uint32_t currentVideoWidth = videoWidth_.load();
+        const uint32_t currentVideoHeight = videoHeight_.load();
+        const uint32_t decoderWidth = decoderEncodedWidth_ > 0 ? decoderEncodedWidth_ : currentVideoWidth;
+        const uint32_t decoderHeight = decoderEncodedHeight_ > 0 ? decoderEncodedHeight_ : currentVideoHeight;
+        const uint32_t decoderMaxWidth = std::max(decoderWidth, currentVideoWidth);
         const uint32_t decoderMaxHeight =
-            std::max(decoderHeight, videoHeight_ + protocol::PackedAlphaRows(videoHeight_));
+            std::max(decoderHeight, currentVideoHeight + protocol::PackedAlphaRows(currentVideoHeight));
         if (videoDecoder_->IsInitialized())
         {
             LOGW("Video codec changed from %u to %u; recreating decoder",
@@ -3854,13 +3875,14 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         if (!submitted)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
-            if (nalUnitsReceived_ <= 10)
+            if (nalCount <= 10)
             {
-                LOGW("Failed to submit NAL unit #%u to decoder", nalUnitsReceived_);
+                LOGW("Failed to submit NAL unit #%llu to decoder",
+                     static_cast<unsigned long long>(nalCount));
             }
         }
     }
-    else if (nalUnitsReceived_ <= 5)
+    else if (nalCount <= 5)
     {
         LOGW("NAL unit received but decoder is unavailable");
     }
@@ -3888,7 +3910,7 @@ void XrApp::RunFrame()
     }
     if (shellPendingNetworkReset_.exchange(false))
     {
-        shellStatusText_ = "Resetting client";
+        SetShellStatusText("Resetting client");
         ResetConnection("local shell reset");
         StartNetworking();
     }
@@ -3941,7 +3963,7 @@ void XrApp::RunFrame()
             quest_link::TextForServerWait(replies, health, serverName_);
         if (!waitText.status.empty())
         {
-            shellStatusText_ = waitText.status;
+            SetShellStatusText(waitText.status);
             shellHint_ = waitText.hint;
         }
         switch (health)
@@ -4983,16 +5005,16 @@ void XrApp::UpdateShellInteractions()
         switch (button)
         {
         case quest_shell::ButtonId::Reset:
-            shellStatusText_ = "Reset requested";
+            SetShellStatusText("Reset requested");
             shellPendingNetworkReset_.store(true);
             break;
         case quest_shell::ButtonId::TogglePassthrough:
             if (CanUseShellPassthrough())
             {
                 shellPassthroughMode_ = !shellPassthroughMode_;
-                shellStatusText_ = shellPassthroughMode_
+                SetShellStatusText(shellPassthroughMode_
                     ? "Passthrough shell"
-                    : "3D shell";
+                    : "3D shell");
             }
             break;
         case quest_shell::ButtonId::None:
@@ -5110,11 +5132,20 @@ bool XrApp::SetShellPassthroughActive(bool active)
     return false;
 }
 
-const char* XrApp::ShellStatusText() const
+void XrApp::SetShellStatusText(std::string text)
 {
-    if (!shellStatusText_.empty())
+    std::lock_guard<std::mutex> lock(shellStatusMutex_);
+    shellStatusText_ = std::move(text);
+}
+
+std::string XrApp::ShellStatusText() const
+{
     {
-        return shellStatusText_.c_str();
+        std::lock_guard<std::mutex> lock(shellStatusMutex_);
+        if (!shellStatusText_.empty())
+        {
+            return shellStatusText_;
+        }
     }
 
     switch (connectionState_.load())

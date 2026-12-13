@@ -572,13 +572,21 @@ bool NetworkReceiver::TakeRenderPoseForPresentationTimeUs(int64_t presentationTi
 
 void NetworkReceiver::SetControlSocket(int socket, const char* serverIp)
 {
+    std::lock_guard<std::mutex> lock(controlSocketMutex_);
     controlSocket_ = socket;
     serverIp_ = serverIp ? serverIp : "";
 }
 
 void NetworkReceiver::SendNack(const protocol::NackRequest& nack)
 {
-    if (controlSocket_ < 0 || serverIp_.empty())
+    int controlSocket = -1;
+    std::string serverIp;
+    {
+        std::lock_guard<std::mutex> lock(controlSocketMutex_);
+        controlSocket = controlSocket_;
+        serverIp = serverIp_;
+    }
+    if (controlSocket < 0 || serverIp.empty())
     {
         return;
     }
@@ -586,8 +594,11 @@ void NetworkReceiver::SendNack(const protocol::NackRequest& nack)
     sockaddr_in destAddr = {};
     destAddr.sin_family = AF_INET;
     destAddr.sin_port = htons(protocol::CONTROL_PORT);
-    inet_pton(AF_INET, serverIp_.c_str(), &destAddr.sin_addr);
-    sendto(controlSocket_, &nack, sizeof(nack), MSG_DONTWAIT,
+    if (inet_pton(AF_INET, serverIp.c_str(), &destAddr.sin_addr) != 1)
+    {
+        return;
+    }
+    sendto(controlSocket, &nack, sizeof(nack), MSG_DONTWAIT,
            (sockaddr*)&destAddr, sizeof(destAddr));
 }
 
@@ -616,6 +627,11 @@ void NetworkReceiver::Stop()
         receiveThread_.join();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(controlSocketMutex_);
+        controlSocket_ = -1;
+        serverIp_.clear();
+    }
     {
         std::lock_guard<std::mutex> lock(renderPoseMutex_);
         latestRenderPose_ = {};

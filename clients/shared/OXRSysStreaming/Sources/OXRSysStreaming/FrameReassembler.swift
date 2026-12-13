@@ -192,11 +192,16 @@ public final class FrameReassembler {
 
         let isFec = header.flags & VideoFlags.fec != 0
         let slot: Slot
-        if let existing = slots.first(where: { $0.key == key }) {
+        if let existing = slots.first(where: { $0.key == key && !$0.isComplete }) {
             slot = existing
         } else {
             // A finished group's parity follows its data, and retransmits follow only its NACKs.
-            // The frame's next NAL unit with the same key starts at its first packet.
+            // The frame's next NAL unit with the same key starts at its first packet (for example
+            // VPS, SPS, and PPS queued behind an incomplete earlier frame).
+            if let finished = slots.last(where: { $0.key == key && $0.isComplete }),
+               isFec || finished.nacksSent > 0 || header.packetIndex != 0 {
+                return
+            }
             if let retired = retiredGroups.last(where: { $0.key == key }),
                isFec || retired.mayReceiveRetransmits || header.packetIndex != 0 {
                 return
@@ -210,8 +215,13 @@ public final class FrameReassembler {
             guard group < slot.fecGroupCount, !slot.fecReceived[group] else { return }
             let length = min(payload.count, OXRProtocol.maxPacketPayload)
             slot.fecData.withUnsafeMutableBytes { fec in
-                fec.baseAddress!.advanced(by: group * OXRProtocol.maxPacketPayload)
-                    .copyMemory(from: payload.baseAddress!, byteCount: length)
+                let dst = fec.baseAddress!.advanced(by: group * OXRProtocol.maxPacketPayload)
+                if length > 0, let src = payload.baseAddress {
+                    dst.copyMemory(from: src, byteCount: length)
+                }
+                if length < OXRProtocol.maxPacketPayload {
+                    memset(dst.advanced(by: length), 0, OXRProtocol.maxPacketPayload - length)
+                }
             }
             slot.fecLastSizes[group] = header.fecGroupLastPacketPayloadSize
             slot.fecReceived[group] = true

@@ -138,11 +138,25 @@ public final class ControlChannel: @unchecked Sendable {
             guard received >= 1, sender.sin_addr.s_addr == serverAddress else { continue }
             let nowNs = VideoReceiver.monotonicNs()
             let message = Array(buffer.prefix(received))
-            let isReply = state.withLock { state in
-                state.socket == fd && message.withUnsafeBytes { state.replies.apply($0, nowNs: nowNs) }
+            enum Received {
+                case stale
+                case reply
+                case message
             }
-            if isReply {
+            let classification = state.withLock { state -> Received in
+                guard state.socket == fd else { return .stale }
+                if message.withUnsafeBytes({ state.replies.apply($0, nowNs: nowNs) }) {
+                    return .reply
+                }
+                return .message
+            }
+            switch classification {
+            case .stale:
+                return
+            case .reply:
                 continue
+            case .message:
+                break
             }
             if let haptics = message.withUnsafeBytes({ HapticsCommand.decode($0) }) {
                 onHaptics?(haptics)

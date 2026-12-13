@@ -117,6 +117,55 @@ final class FrameReassemblerTests: XCTestCase {
         XCTAssertEqual(harness.losses, 0)
     }
 
+    func testKeyframeParameterSetsBehindIncompleteEarlierFrameAreAllDelivered() {
+        let harness = Harness()
+        let incomplete = Group(frameIndex: 6, packets: 3, seed: 9)
+        let nals = [
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 24, keyframe: true, seed: 1),
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 60, keyframe: true, seed: 2),
+            Group(frameIndex: 7, packets: 1, lastPacketSize: 8, keyframe: true, seed: 3),
+            Group(frameIndex: 7, packets: 14, keyframe: true, seed: 4),
+        ]
+        let now: Int64 = 1_000_000
+        incomplete.sendAll(to: harness.reassembler, at: now, skipping: [1])
+
+        for nal in nals {
+            for index in 0..<nal.totalPackets {
+                nal.send(packet: index, to: harness.reassembler, at: now)
+                if (index + 1) % FEC.groupSize == 0 || index + 1 == nal.totalPackets {
+                    nal.sendParity(group: index / FEC.groupSize, to: harness.reassembler, at: now)
+                }
+            }
+        }
+
+        XCTAssertEqual(harness.frames.map { Array($0.data) }, nals.map(\.payload))
+        XCTAssertEqual(harness.reassembler.framesDropped, 1)
+    }
+
+    func testKeyframeParameterSetsBehindCompletingEarlierFrameStayInOrder() {
+        let harness = Harness()
+        let earlier = Group(frameIndex: 6, packets: 3, seed: 9)
+        let vps = Group(frameIndex: 7, packets: 1, lastPacketSize: 24, keyframe: true, seed: 1)
+        let sps = Group(frameIndex: 7, packets: 1, lastPacketSize: 60, keyframe: true, seed: 2)
+        let pps = Group(frameIndex: 7, packets: 1, lastPacketSize: 8, keyframe: true, seed: 3)
+        let idr = Group(frameIndex: 7, packets: 4, keyframe: true, seed: 4)
+        let now: Int64 = 1_000_000
+
+        earlier.sendAll(to: harness.reassembler, at: now, skipping: [1])
+        for paramSet in [vps, sps, pps] {
+            paramSet.send(packet: 0, to: harness.reassembler, at: now)
+            paramSet.sendParity(group: 0, to: harness.reassembler, at: now)
+        }
+        XCTAssertTrue(harness.frames.isEmpty, "queued parameter sets must wait for frame 6")
+
+        earlier.send(packet: 1, to: harness.reassembler, at: now + 1_000_000)
+        idr.sendAll(to: harness.reassembler, at: now + 2_000_000)
+
+        XCTAssertEqual(harness.frames.map { Array($0.data) },
+                       [earlier.payload, vps.payload, sps.payload, pps.payload, idr.payload])
+        XCTAssertEqual(harness.losses, 0)
+    }
+
     func testReorderedPacketsAndFramesAreDeliveredInOrder() {
         let harness = Harness()
         let first = Group(frameIndex: 10, packets: 5, keyframe: true)

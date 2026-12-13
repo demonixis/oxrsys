@@ -160,7 +160,8 @@ private:
     bool SetShellPassthroughActive(bool active);
     bool CanUseShellPassthrough() const;
     quest_passthrough::AlphaKeyDecision EvaluatePassthroughAlphaKey() const;
-    const char* ShellStatusText() const;
+    void SetShellStatusText(std::string text);
+    std::string ShellStatusText() const;
 
     bool SetupActions();
 
@@ -303,6 +304,7 @@ private:
     uint32_t decoderEncodedHeight_ = 0;
     std::atomic<protocol::VideoCodec> activeVideoCodec_{protocol::VideoCodec::H265};
     std::chrono::steady_clock::time_point connectionTime_;
+    mutable std::mutex shellStatusMutex_;
     std::string shellStatusText_ = "Searching for runtime";
     // Why the last session ended (a string literal), turned into shellHint_ on reconnect.
     std::atomic<const char*> lastConnectionLossReason_{nullptr};
@@ -317,8 +319,8 @@ private:
     float macEyeAspect_ = 0.0f;
 
     // Decoded frame state
-    uint32_t videoWidth_ = 0;
-    uint32_t videoHeight_ = 0;
+    std::atomic<uint32_t> videoWidth_{0};
+    std::atomic<uint32_t> videoHeight_{0};
     bool hasVideoTexture_ = false;  // True once we've bound at least one decoded frame
     std::chrono::steady_clock::time_point lastVideoFrameTime_;  // Detect stream loss
     float videoContentUMin_ = 0.0f;
@@ -434,7 +436,7 @@ private:
     } latencySamples_;
 
     // Diagnostic counters
-    uint32_t nalUnitsReceived_ = 0;
+    std::atomic<uint64_t> nalUnitsReceived_{0};
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
     // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
     std::atomic<bool> decoderAwaitingKeyframe_{false};

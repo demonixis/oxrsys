@@ -94,7 +94,8 @@ private:
         bool mayReceiveRetransmits = false;
     };
 
-    Slot* FindSlot(uint32_t frameIndex, uint32_t totalPackets);
+    Slot* FindIncompleteSlot(uint32_t frameIndex, uint32_t totalPackets);
+    const Slot* FindCompletedSlot(uint32_t frameIndex, uint32_t totalPackets) const;
     const RetiredGroup* FindRetired(uint32_t frameIndex, uint32_t totalPackets) const;
     void Retire(Slot& slot, bool mayReceiveRetransmits);
     Slot* OldestSlot();

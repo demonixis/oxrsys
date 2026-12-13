@@ -398,3 +398,97 @@ TEST_CASE("Quest reassembler delivers every NAL unit of a keyframe", "[quest][re
     REQUIRE(h.nacks.empty());
     REQUIRE(h.reassembler.FramesDropped() == 0);
 }
+
+TEST_CASE("Quest reassembler delivers keyframe parameter sets queued behind an incomplete frame",
+          "[quest][reassembly]")
+{
+    Harness h;
+    const uint8_t keyframe = protocol::VIDEO_FLAG_STEREO | protocol::VIDEO_FLAG_KEYFRAME;
+    h.SendFrame(6, 3, 0, 1); // frame 6 stays incomplete in slot 0
+
+    const std::vector<std::vector<uint8_t>> nals = {
+        std::vector<uint8_t>(24, 0x40),
+        std::vector<uint8_t>(60, 0x42),
+        std::vector<uint8_t>(8, 0x44),
+        Harness::Payload(7, 0, 13 * protocol::MAX_PACKET_PAYLOAD + 500),
+    };
+    auto sendPacket = [&h](const uint8_t* data, size_t size, uint32_t index, uint32_t total,
+                           uint8_t flags, uint16_t lastSize)
+    {
+        protocol::VideoPacketHeader header = {};
+        header.frameIndex = 7;
+        header.packetIndex = static_cast<uint16_t>(index);
+        header.totalPackets = static_cast<uint16_t>(total);
+        header.flags = flags;
+        header.payloadSize = static_cast<uint16_t>(size);
+        header.fecGroupLastPacketPayloadSize = lastSize;
+        h.reassembler.OnPacket(header, data, size, 1 * Ms);
+    };
+    for (const std::vector<uint8_t>& nal : nals)
+    {
+        const uint32_t total = static_cast<uint32_t>(
+            (nal.size() + protocol::MAX_PACKET_PAYLOAD - 1) / protocol::MAX_PACKET_PAYLOAD);
+        for (uint32_t p = 0; p < total; p++)
+        {
+            const size_t offset = p * protocol::MAX_PACKET_PAYLOAD;
+            const size_t size = std::min(nal.size() - offset, protocol::MAX_PACKET_PAYLOAD);
+            sendPacket(nal.data() + offset, size, p, total, keyframe, 0);
+            if ((p + 1) % protocol::FEC_GROUP_SIZE == 0 || p + 1 == total)
+            {
+                const uint32_t group = p / protocol::FEC_GROUP_SIZE;
+                uint32_t start = 0;
+                uint32_t end = 0;
+                fec::GroupRange(group, total, start, end);
+                std::vector<const uint8_t*> pointers;
+                std::vector<uint16_t> sizes;
+                for (uint32_t q = start; q < end; q++)
+                {
+                    const size_t qOffset = q * protocol::MAX_PACKET_PAYLOAD;
+                    pointers.push_back(nal.data() + qOffset);
+                    sizes.push_back(static_cast<uint16_t>(
+                        std::min(nal.size() - qOffset, protocol::MAX_PACKET_PAYLOAD)));
+                }
+                uint8_t parity[protocol::MAX_PACKET_PAYLOAD];
+                fec::Encode(pointers.data(), sizes.data(), end - start, parity);
+                sendPacket(parity, sizeof(parity), group, total,
+                           keyframe | protocol::VIDEO_FLAG_FEC, sizes.back());
+            }
+        }
+    }
+
+    REQUIRE(h.frames.size() == nals.size());
+    for (size_t i = 0; i < nals.size(); i++)
+    {
+        REQUIRE(h.frames[i].data == nals[i]);
+    }
+    REQUIRE(h.reassembler.FramesDropped() == 1);
+}
+
+TEST_CASE("Quest reassembler recovers a one-packet group when FEC arrives before data",
+          "[quest][reassembly]")
+{
+    Harness h;
+    const std::vector<uint8_t> vps = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60,
+    };
+    const uint8_t* ptr = vps.data();
+    const uint16_t sz = static_cast<uint16_t>(vps.size());
+    uint8_t parity[protocol::MAX_PACKET_PAYLOAD];
+    fec::Encode(&ptr, &sz, 1, parity);
+
+    protocol::VideoPacketHeader header = {};
+    header.frameIndex = 12;
+    header.packetIndex = 0;
+    header.totalPackets = 1;
+    header.flags = protocol::VIDEO_FLAG_STEREO | protocol::VIDEO_FLAG_KEYFRAME |
+                   protocol::VIDEO_FLAG_FEC;
+    header.payloadSize = sizeof(parity);
+    header.fecGroupLastPacketPayloadSize = sz;
+    h.reassembler.OnPacket(header, parity, sizeof(parity), 1 * Ms);
+
+    REQUIRE(h.frames.size() == 1);
+    REQUIRE(h.frames[0].data == vps);
+    REQUIRE((h.frames[0].flags & protocol::VIDEO_FLAG_KEYFRAME) != 0);
+    REQUIRE((h.frames[0].flags & protocol::VIDEO_FLAG_FEC) == 0);
+    REQUIRE(h.reassembler.FecRecoveries() == 1);
+}
