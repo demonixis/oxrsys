@@ -33,7 +33,7 @@ Release defaults to `universal`. The same architecture selection is passed to CM
 the runtime dylib plus Home executable are verified with `lipo` before packaging.
 
 Use `--skip-runtime-build` or `--skip-home-build` only when the reused output was built for the same
-requested architectures. The verification still rejects missing slices.
+requested architectures. The verification still rejects missing or unexpected slices.
 
 ## Signing And Notarization
 
@@ -72,6 +72,23 @@ script with `--help` for path overrides and the full option list.
 `oxrsys_runtime_default.sh` updates the current user's macOS OpenXR loader registration. OXRSys Home
 is preferred for interactive selection and compatible-app launching because it can show current
 runtime status and registration guidance.
+
+## visionOS Entitlement Check
+
+`check_visionos_entitlements.sh` checks which restricted visionOS entitlements the configured
+Apple signing team has been granted by running a signed `generic/platform=visionOS` build through
+`xcodebuild -allowProvisioningUpdates` for one entitlement key at a time (no physical Vision Pro
+required):
+
+```bash
+./scripts/check_visionos_entitlements.sh
+./scripts/check_visionos_entitlements.sh com.apple.developer.low-latency-streaming
+```
+
+With no arguments, it probes `com.apple.developer.low-latency-streaming`,
+`com.apple.developer.foveated-streaming-session`, and
+`com.apple.developer.foveated-streaming-provider`. Configure `DEVELOPMENT_TEAM` locally before
+running it. See [`../docs/platforms/visionos.md`](../docs/platforms/visionos.md) for details.
 
 ## Unity Package
 

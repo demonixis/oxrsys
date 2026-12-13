@@ -251,12 +251,13 @@ validate_binary_architectures() {
     actual_architectures="$(/usr/bin/lipo -archs "${binary_path}")" \
         || fail "Could not inspect ${label}: ${binary_path}"
 
-    local expected_arch
-    for expected_arch in "${EXPECTED_ARCHITECTURES[@]}"; do
-        if [[ " ${actual_architectures} " != *" ${expected_arch} "* ]]; then
-            fail "${label} is missing ${expected_arch}; found: ${actual_architectures}"
-        fi
-    done
+    local actual_sorted expected_sorted
+    actual_sorted="$(printf '%s\n' "${actual_architectures}" | /usr/bin/tr -s '[:space:]' '\n' | /usr/bin/sed '/^$/d' | LC_ALL=C /usr/bin/sort)"
+    expected_sorted="$(printf '%s\n' "${EXPECTED_ARCHITECTURES[@]}" | LC_ALL=C /usr/bin/sort)"
+
+    if [[ "${actual_sorted}" != "${expected_sorted}" ]]; then
+        fail "${label} must have exact architectures (${EXPECTED_ARCHITECTURES[*]}); found: ${actual_architectures}"
+    fi
 }
 
 # The helper must be arm64 and only arm64, for every package architecture: its
