@@ -60,6 +60,7 @@ set(OXRSYS_PROTOCOL_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../c
 add_library(oxrsys_android SHARED
     main.cpp
     XrApp.cpp
+    QuestFrameReassembler.cpp
     QuestPassthroughAlphaPolicy.cpp
     QuestShellInteraction.cpp
     VideoDecoder.cpp

@@ -84,4 +84,13 @@ public final class RenderPoseReprojector: @unchecked Sendable {
         lastSelectedKey = latestKey
         return latestPose
     }
+
+    /// The render pose recorded for exactly this frame, whatever its age or the decoder state.
+    /// Only for the rotation-only warp of a stale frame: no fallback to another frame's pose.
+    public func exactPose(forPresentationTimeNs presentationTimeNs: Int64) -> RenderPose? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard enabled, presentationTimeNs > 0 else { return nil }
+        return poseByPresentationNs[presentationTimeNs]
+    }
 }

@@ -7,6 +7,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Wi-Fi low-latency lock and broadcast discovery while the app is in the foreground -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- OpenXR runtime broker permissions (required by Khronos loader on Android 11+) -->
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />

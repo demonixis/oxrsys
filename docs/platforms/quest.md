@@ -193,8 +193,10 @@ bitrate by the same ratio. The Android decoder therefore keeps a bounded input-b
 of sizing MediaCodec input buffers only from `encodedWidth * encodedHeight`, so high-bitrate IDR
 frames still fit when foveated encoding is active.
 
-If a server is discovered but no first video frame arrives, the client treats the session as lost and
-returns to the normal discovery/retry loop rather than staying on the standby/loading color screen.
+If a server is discovered but no video packet arrives for five seconds, the client treats the session
+as lost and returns to the normal discovery/retry loop rather than staying on the standby/loading
+color screen. While video packets still arrive, the session is kept and keyframes are requested even
+if no frame decodes; once video has played, two seconds without any packet ends the session.
 
 ## Controller Profiles And Tracking Flags
 
@@ -271,7 +273,8 @@ link fixed addresses: the Mac service is set to `192.168.42.1/24` with no router
 `cmd ethernet set-ip-configuration`. Neither side changes its default route, so the headset stays on
 WiFi for everything else. No root privileges are needed.
 
-The runtime only beacons to the limited broadcast address, which does not cross the link. While the
+The runtime beacons to the limited broadcast address and to each interface's subnet broadcast, so the
+beacon may also reach the link, but the client does not connect through it. While the
 headset reports the cable's Ethernet network, the Quest client sends a one-byte `DiscoveryRequest` to
 `192.168.42.1:9946` every second and connects only through the reply, so a WiFi beacon from the same
 Mac cannot pull the session onto WiFi. Because the headset's default network stays WiFi, the client

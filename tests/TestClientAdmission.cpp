@@ -148,3 +148,47 @@ TEST_CASE("Client admission: the USB ADB owner may reconnect", "[client-admissio
                                                   /*candidateUsesUsbAdb=*/true);
     CHECK(decision.accept);
 }
+
+namespace
+{
+oxr::protocol::ClientConnect QuestConnect()
+{
+    oxr::protocol::ClientConnect connect = {};
+    connect.preferredCodec = static_cast<uint32_t>(oxr::protocol::VideoCodec::H265);
+    connect.maxBitrateMbps = 0;
+    connect.refreshRateHz = 90;
+    std::strncpy(connect.deviceName, "Quest 3", sizeof(connect.deviceName) - 1);
+    connect.clientCapabilities = 0x5;
+    connect.supportedCodecs = 0x3;
+    return connect;
+}
+} // namespace
+
+TEST_CASE("Client reconnect: an unchanged resend keeps the stream", "[client-admission]")
+{
+    CHECK(oxrsys::IsSameClientConnect(QuestConnect(), QuestConnect()));
+
+    // The reserved fields carry nothing the encoder is built from.
+    oxr::protocol::ClientConnect resend = QuestConnect();
+    resend.reserved = 7;
+    resend.reserved3 = 9;
+    CHECK(oxrsys::IsSameClientConnect(QuestConnect(), resend));
+}
+
+TEST_CASE("Client reconnect: changed parameters rebuild the stream", "[client-admission]")
+{
+    const oxr::protocol::ClientConnect connected = QuestConnect();
+    auto changed = [&](auto mutate) {
+        oxr::protocol::ClientConnect candidate = connected;
+        mutate(candidate);
+        return !oxrsys::IsSameClientConnect(connected, candidate);
+    };
+    CHECK(changed([](auto& c) { c.versionMinor = 1; }));
+    CHECK(changed([](auto& c) { c.preferredCodec = 1; }));
+    CHECK(changed([](auto& c) { c.maxBitrateMbps = 80; }));
+    CHECK(changed([](auto& c) { c.refreshRateHz = 120; }));
+    CHECK(changed([](auto& c) { std::strncpy(c.deviceName, "Quest Pro", sizeof(c.deviceName)); }));
+    CHECK(changed([](auto& c) { c.clientCapabilities = 0x7; }));
+    CHECK(changed([](auto& c) { c.audioSampleRateHz = 44100; }));
+    CHECK(changed([](auto& c) { c.supportedCodecs = 0x1; }));
+}

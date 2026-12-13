@@ -222,6 +222,8 @@ final class SimulatorModel {
                 codec: frame.codec,
                 presentationTimeNs: frame.presentationTimeNs
             )
+        }, onNack: { [weak self] nack in
+            self?.controlChannel.sendNack(nack)
         })
 
         Thread.sleep(forTimeInterval: 0.05)
@@ -246,6 +248,7 @@ final class SimulatorModel {
         stopStatsTimer()
         videoReceiver.stop()
         trackingSender.disconnect()
+        controlChannel.sendGoodbye()
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()

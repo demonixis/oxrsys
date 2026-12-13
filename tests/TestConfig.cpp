@@ -34,6 +34,7 @@ passthrough_enabled = true
 app_alpha_blend_passthrough = true
 occlusion_mode = "environment_depth"
 headset_audio = true
+wifi_peer_to_peer = true
 
 [spatial]
 enabled = true
@@ -69,6 +70,7 @@ quest_logcat = yes
     CHECK(values.appAlphaBlendPassthrough == true);
     CHECK(values.occlusionMode == "environment_depth");
     CHECK(values.headsetAudio == true);
+    CHECK(values.wifiPeerToPeer == true);
     CHECK(values.spatialEnabled == true);
     CHECK(values.spatialAnchors == true);
     CHECK(values.spatialScene == true);
@@ -495,6 +497,7 @@ mixed_reality_mode = "alpha"
 TEST_CASE("Config parser accepts the 3 streaming transport modes and falls back safely to wifi", "[config]")
 {
     CHECK(ConfigValues{}.streamingTransport == "wifi");
+    CHECK(ConfigValues{}.wifiPeerToPeer == false);
 
     for (const char* validTransport : {"wifi", "usb_adb", "usb_ncm"})
     {
@@ -504,6 +507,7 @@ TEST_CASE("Config parser accepts the 3 streaming transport modes and falls back 
         const ConfigValues values = ParseConfigToml(input);
         CHECK(values.streamingTransport == validTransport);
         CHECK(values.clientFoveationPreset == "auto");
+        CHECK(values.wifiPeerToPeer == false);
     }
 
     for (const char* invalidTransport : {"auto", "avp_usb", "unknown", ""})

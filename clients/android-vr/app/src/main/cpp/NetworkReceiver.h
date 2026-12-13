@@ -13,6 +13,8 @@
 
 #include <Protocol.h>
 
+#include "QuestFrameReassembler.h"
+
 namespace oxr
 {
 
@@ -42,7 +44,9 @@ public:
     NetworkReceiver(const NetworkReceiver&) = delete;
     NetworkReceiver& operator=(const NetworkReceiver&) = delete;
 
-    bool StartDiscovery(OnServerFoundCallback callback);
+    // rememberedServerIp, when not empty, is also asked directly so a network that does not
+    // deliver the broadcast beacon (AP isolation, VPN on the Mac) still finds the server.
+    bool StartDiscovery(OnServerFoundCallback callback, const std::string& rememberedServerIp);
     void StopDiscovery();
     bool StartReceiving(const char* serverIp, uint16_t videoPort, OnNalUnitCallback callback,
                         OnConnectionLostCallback connectionLostCallback);
@@ -60,6 +64,7 @@ public:
     uint32_t GetFramesDelivered() const { return framesDelivered_.load(); }
     uint32_t GetFramesDropped() const { return framesDropped_.load(); }
     uint32_t GetFecRecoveries() const { return fecRecoveries_.load(); }
+    bool IsAwaitingKeyframe() const { return awaitingKeyframe_.load(); }
 
     // Render pose from the server (set when VIDEO_FLAG_RENDER_POSE packets arrive)
     struct RenderPose
@@ -81,13 +86,13 @@ public:
     }
 
 private:
-    void DiscoveryThread(OnServerFoundCallback callback);
+    void DiscoveryThread(OnServerFoundCallback callback, std::string rememberedServerIp);
     void ReceiveThread(OnNalUnitCallback callback);
     void ReceiveTcpThread(OnNalUnitCallback callback);
-    void ReassembleFrame(const protocol::VideoPacketHeader& header,
-                         const uint8_t* payload, size_t payloadSize);
-    bool TryFecRecovery();
-    void SendNack(uint32_t frameIndex, uint32_t totalPackets);
+    void DeliverReassembledFrame(const uint8_t* data, size_t size, int64_t timestampNs,
+                                 uint8_t flags, uint8_t codec);
+    void SendNack(const protocol::NackRequest& nack);
+    void PublishReassemblyStats(const QuestFrameReassembler& reassembler);
     void StoreRenderPose(const protocol::VideoPacketHeader& header,
                          const uint8_t* payload, size_t payloadSize);
     void StoreRenderPose(const protocol::TcpRenderPose& pose);
@@ -100,27 +105,6 @@ private:
     std::atomic<bool> receiving_{false};
     std::atomic<bool> discovering_{false};
 
-    // Frame reassembly buffer (UDP mode only)
-    struct PendingFrame
-    {
-        uint32_t frameIndex = 0;
-        uint32_t totalPackets = 0;
-        uint32_t receivedPackets = 0;
-        int64_t timestampNs = 0;
-        uint8_t flags = 0;
-        uint8_t codec = static_cast<uint8_t>(protocol::VideoCodec::H265);
-        std::vector<uint8_t> data;
-        std::vector<uint8_t> packetReceived;
-        std::vector<uint16_t> packetSizes;  // Actual size of each packet's payload
-        std::vector<uint8_t> compactedData;
-
-        // FEC parity packets indexed by group number
-        uint32_t fecGroupCount = 0;
-        std::vector<uint8_t> fecReceived;
-        std::vector<uint8_t> fecData;  // fecGroupCount * MAX_PACKET_PAYLOAD
-        std::vector<uint16_t> fecGroupLastPacketSizes;
-    };
-    PendingFrame pendingFrame_;
     OnNalUnitCallback nalCallback_;
     OnConnectionLostCallback connectionLostCallback_;
 
@@ -134,6 +118,7 @@ private:
     std::atomic<uint32_t> framesDropped_{0};
     std::atomic<uint32_t> fecRecoveries_{0};
     std::atomic<uint32_t> nacksSent_{0};
+    std::atomic<bool> awaitingKeyframe_{false};
     std::atomic<int64_t> lastCompletedFrameReceiveTimeNs_{0};
 
     // Latest render pose from server

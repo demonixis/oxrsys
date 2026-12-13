@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Low-latency wireless networking for streamed game content (visionOS 26.0+).
+
+	     Keeps AWDL - the peer-to-peer radio layer behind AirDrop, AirPlay, Handoff and
+	     Bonjour - from taking the Wi-Fi radio off-channel mid-stream. AWDL does that for
+	     roughly 50-100ms about once a second, which arrives here as burst packet loss:
+	     captured logs show single frames reassembling from 13 of 79 and 2 of 42 packets,
+	     long enough that no frame completes and the session looks dead.
+
+	     RESTRICTED. A paid developer account is not sufficient on its own: Apple has to
+	     grant the entitlement and enable it on the Team ID before a provisioning profile
+	     can carry it. An app signed with an entitlement its profile does not include
+	     fails to sign and install, so CODE_SIGN_ENTITLEMENTS is deliberately NOT set in
+	     the committed project - see docs/platforms/visionos.md. -->
+	<key>com.apple.developer.low-latency-streaming</key>
+	<true/>
+</dict>
+</plist>

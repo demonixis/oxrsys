@@ -29,6 +29,16 @@ struct ContentView: View {
 
             runtimeActivitySummary
                 .padding(.horizontal, 20)
+                .padding(.bottom, 4)
+
+            if let guidance = model.runtimeGuidance {
+                RuntimeGuidanceRow(guidance: guidance)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 4)
+            }
+
+            macAddressesRow
+                .padding(.horizontal, 20)
                 .padding(.bottom, 8)
 
             if model.mainTransportSelection == .avpUsb {
@@ -288,6 +298,30 @@ struct ContentView: View {
             return .orange
         case .linkUnreachable:
             return .red
+        }
+    }
+
+    private var macAddressesRow: some View {
+        HStack(spacing: 10) {
+            Text("This Mac:")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if model.macNetworkAddresses.isEmpty {
+                Text("No network address. Connect to Wi-Fi or Ethernet.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(model.macNetworkAddresses) { address in
+                Button {
+                    model.copyMacNetworkAddress(address)
+                } label: {
+                    Label("\(address.address) (\(address.kind.displayName))", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Copy \(address.address) (\(address.interfaceName)) to type into a headset's manual connect field.")
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -1736,6 +1770,40 @@ private struct StatusPill: View {
             .background(color.opacity(0.14))
             .foregroundStyle(color)
             .clipShape(Capsule())
+    }
+}
+
+private struct RuntimeGuidanceRow: View {
+    let guidance: HomeRuntimeGuidance
+
+    private var systemImage: String {
+        switch guidance.severity {
+        case .info:
+            return "info.circle"
+        case .warning:
+            return "exclamationmark.triangle"
+        case .error:
+            return "xmark.octagon"
+        }
+    }
+
+    private var color: Color {
+        switch guidance.severity {
+        case .info:
+            return .secondary
+        case .warning:
+            return .orange
+        case .error:
+            return .red
+        }
+    }
+
+    var body: some View {
+        Label(guidance.message, systemImage: systemImage)
+            .font(.callout)
+            .foregroundStyle(color)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

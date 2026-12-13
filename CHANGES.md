@@ -67,6 +67,7 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 - Added foveated_encoding_preset = "medium_plus": centre 0.50x0.45, edges 4x5, between medium
   and light (2752x1216 encoded for 2160x2160 eyes, against 2560x1120 and 3456x1536). It is
   announced as Medium with its own centre/edge parameters, which clients already read.
+- Added the visionOS low-latency streaming entitlement (`com.apple.developer.low-latency-streaming`, visionOS 26+) as an opt-in signing capability. It asks the system to stop AWDL (AirDrop/AirPlay/Handoff/Bonjour) taking the Wi-Fi radio off-channel mid-stream, which shows up as burst packet loss rather than added latency. The entitlements file is committed but `CODE_SIGN_ENTITLEMENTS` is left unset, because signing with an entitlement the provisioning profile does not carry breaks the build; see `docs/platforms/visionos.md` to enable it.
 - Added first-class macOS `arm64` and `x86_64` CI lanes plus universal release packaging with
   architecture validation for the runtime and OXRSys Home.
 - Added a macOS/iOS simulator build lane covering the Cardboard-style stereo viewer and ARKit
@@ -112,6 +113,41 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   passthrough cameras. Each alpha pixel is the mean of a 2x2 block of encoded pixels, and the client rebuilds
   an edge pixel's alpha from its premultiplied colour against the block's mean colour, so coloured edges keep
   the full resolution.
+- Connection reliability across the runtime, Home, and all headset clients:
+  - The runtime times out a silent headset from its control thread, even while the application
+    submits no frames, and a new USB client replaces a half-open ADB stream.
+  - A repeated `ClientConnect` with unchanged parameters keeps the running encoder and forces one
+    keyframe, so clients resend it every 500 ms until video arrives.
+  - Keyframe requests are coalesced (one IDR answers every request while it is pending and for
+    200 ms after it is sent), and a P-frame dropped by the send queue forces the next IDR so clients
+    never decode with a broken reference chain.
+  - The NACK retransmit cache holds at least the last 16 frames and skips packets resent within 3 ms.
+    Quest/Pico and Apple clients reassemble up to four frames in order, request holes early with the
+    existing `NackRequest`, and drop frames until the next keyframe after an unrecoverable loss
+    instead of decoding incomplete or zero-filled frames.
+  - Quest/Pico and visionOS clients stay connected while video packets still arrive during burst
+    loss, and remember the last server, which they probe with a direct `DiscoveryRequest` while
+    searching, so networks without broadcast delivery and visionOS without the multicast
+    entitlement still connect.
+  - The discovery beacon also goes to every interface's subnet broadcast. `runtime_status.json`
+    adds `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`, `last_error`, and
+    `local_network_error`, and Home shows the matching next step.
+  - The Mac does not idle-sleep while a headset is connected. Apple clients and the runtime send
+    the one-byte `ServerDisconnect` when a session ends, so the other side returns to discovery at
+    once.
+  - Home restores Quest USB reverse mappings and USB Net setup after a replug, headset reboot, or
+    ADB server restart, and lists the Mac's IPv4 addresses for manual connects.
+  - Quest/Pico holds a low-latency Wi-Fi lock, probes USB ADB off the XR frame thread, and explains
+    why a session ended on the shell panel.
+  - visionOS keeps a stale frame world-locked with a rotation-only warp, dims it with a reconnecting
+    indicator, ends the session in the background and resumes on return, and samples head tracking
+    at the measured display refresh.
+  - Clients that advertise `CLIENT_CAPABILITY_CONTROL_REPLIES` get a `StreamIdle` heartbeat about
+    every 250 ms while the application submits no frames, so loading screens no longer end the
+    session, and a `ConnectResult` for every `ClientConnect` (accepted, busy with the current
+    headset's name, or encoder failed). Quest/Pico and visionOS show "Waiting for the app", "<Mac> is
+    streaming to <headset>", or the encoder error, and retry a refused connect every 3 s. Older
+    clients and runtimes are unaffected.
 
 ### Changed
 

@@ -63,3 +63,41 @@ TEST_CASE("Client liveness: a zero activity clock never disconnects", "[client-l
     CHECK_FALSE(decision.disconnect);
     CHECK(decision.state.lastActivityNs == 0);
 }
+
+TEST_CASE("Client liveness monitor: timer ticks alone time out a silent client", "[client-liveness]")
+{
+    // The control thread checks on a timer while the app submits no frames: the
+    // tracking count never moves after the connect, so the checks alone must
+    // disconnect the client once it has been silent for longer than the timeout.
+    oxrsys::ClientLivenessMonitor monitor;
+    monitor.Reset(/*currentCount=*/42, /*nowNs=*/1'000 * kMs);
+
+    int64_t silentNs = 0;
+    for (int64_t tickMs = 1'500; tickMs <= 4'000; tickMs += 500)
+    {
+        CHECK_FALSE(monitor.Check(42, tickMs * kMs, kTimeoutNs, silentNs));
+    }
+    CHECK(monitor.Check(42, 4'500 * kMs, kTimeoutNs, silentNs));
+    CHECK(silentNs == 3'500 * kMs);
+
+    // The disconnect is reported once; later ticks stay quiet until the next connect.
+    CHECK_FALSE(monitor.Check(42, 9'000 * kMs, kTimeoutNs, silentNs));
+
+    // A new connect re-arms the watchdog.
+    monitor.Reset(/*currentCount=*/0, /*nowNs=*/10'000 * kMs);
+    CHECK_FALSE(monitor.Check(0, 12'000 * kMs, kTimeoutNs, silentNs));
+    CHECK(monitor.Check(0, 13'500 * kMs, kTimeoutNs, silentNs));
+}
+
+TEST_CASE("Client liveness monitor: tracking packets keep the client alive", "[client-liveness]")
+{
+    oxrsys::ClientLivenessMonitor monitor;
+    monitor.Reset(/*currentCount=*/0, /*nowNs=*/1'000 * kMs);
+    int64_t silentNs = 0;
+    uint64_t count = 0;
+    for (int64_t tickMs = 1'500; tickMs <= 20'000; tickMs += 500)
+    {
+        count += 36; // about 72 Hz of tracking between ticks
+        CHECK_FALSE(monitor.Check(count, tickMs * kMs, kTimeoutNs, silentNs));
+    }
+}

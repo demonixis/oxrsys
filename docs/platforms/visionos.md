@@ -64,9 +64,76 @@ normal submission and presentation lifecycle. If world tracking has not produced
 during startup, the frame is presented with a nil anchor and without compositor pose adjustment;
 later frames resume the normal tracked path as soon as ARKit supplies an anchor.
 
+## Low-Latency Streaming
+
+AWDL - the peer-to-peer radio layer behind AirDrop, AirPlay, Handoff and Bonjour - periodically
+takes the Wi-Fi radio off-channel, for roughly 50-100ms about once a second. On a streaming client
+that arrives as burst packet loss rather than added latency: captured sessions show single frames
+reassembling from 13 of 79 and 2 of 42 packets, long enough that no frame completes and the stream
+appears to stall. No amount of client-side reprojection compensates for it, because the radio is
+simply absent.
+
+[`com.apple.developer.low-latency-streaming`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.low-latency-streaming)
+(Boolean, visionOS 26.0+) asks the system to suppress that contention. Apple documents it as
+intended for "applications consuming streamed game content on visionOS", and notes the system
+activates the mode only when it has the resources to - it is best-effort, not a guarantee.
+
+`OXRSys visionOS/OXRSys visionOS.entitlements` carries the key, but `CODE_SIGN_ENTITLEMENTS` is
+deliberately **not** set in the committed project. An app signed with an entitlement its
+provisioning profile does not carry fails to sign and install, which would break every build whose
+signing team lacks it. To enable it locally, point the target's `CODE_SIGN_ENTITLEMENTS` at that
+file, alongside the `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` values that are already kept
+out of the repository.
+
+Xcode's automatic signing has been observed issuing a development Team Provisioning Profile that
+includes this entitlement without a separate approval request. Verify rather than assume, on both
+sides - the signature and the profile:
+
+```
+codesign -d --entitlements - --xml "<built>.app" | plutil -convert xml1 -o - -
+security cms -D -i "<built>.app/embedded.mobileprovision" | plutil -extract Entitlements xml1 -o - -
+```
+
+Xcode strips an entitlement the profile does not grant instead of failing the build, so a
+successful build alone does not mean the app has it. Distribution signing may still require
+Apple's approval even where development signing does not.
+
+### Foveated Streaming entitlements
+
+Two sibling entitlements gate Apple's own `FoveatedStreaming` framework (present in the visionOS 27
+SDK), which is a session-based API for streaming spatial content from a PC, workstation or cloud
+endpoint - a different stack from this project's protocol, not a quality switch for it:
+
+- `com.apple.developer.foveated-streaming-session` (visionOS 26.4+) lets an app initiate such a
+  session. Verified granted by automatic signing on this team, in both profile and signature.
+- `com.apple.developer.foveated-streaming-provider` lets an app consume privacy-sensitive foveation
+  (gaze) data. **Not** granted automatically; Xcode refuses the build with "requires approval from
+  Apple to include in a profile".
+
+Neither is declared by default, because neither does anything until the framework is adopted.
+Declaring an unused entitlement only narrows where the app can be signed.
+
+Apple publishes no status page for a restricted entitlement request; the outcome arrives by email
+to the Apple ID that submitted it. `scripts/check_visionos_entitlements.sh` checks the grant
+directly instead, with no device and no deployment - Xcode negotiates a profile with Apple at
+signing time, so a signed build is the status check:
+
+```
+$ scripts/check_visionos_entitlements.sh
+ENTITLEMENT                                          STATUS
+com.apple.developer.low-latency-streaming            GRANTED
+com.apple.developer.foveated-streaming-session       GRANTED
+com.apple.developer.foveated-streaming-provider      NOT GRANTED (awaiting Apple approval)
+```
+
+It probes one key per build, because a single ungranted entitlement fails the whole build and
+would otherwise mask the state of every other key in the same file.
+
 ## Local Network Discovery
 
-`Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast. Apple requires the
+`Find Server` listens for the runtime's `ServerAnnounce` over IPv4 UDP broadcast, and once a second
+sends a unicast discovery request to the last server it streamed from and the saved direct host.
+Apple requires the
 restricted
 [`com.apple.developer.networking.multicast`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast)
 entitlement for multicast or broadcast UDP on visionOS. Before signing the device build, the signing

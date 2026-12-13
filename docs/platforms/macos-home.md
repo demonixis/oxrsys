@@ -15,7 +15,9 @@ tab. Its first tool opens the integrated OXRSys Simulator in a single Home-owned
 
 The main window also shows the current runtime activity: idle or streaming, the active transport
 when streaming, the connected device family, the OpenXR application name reported by the runtime,
-and a WiFi/USB/USB Net transport readiness control.
+and a WiFi/USB/USB Net transport readiness control. Below it, Home lists this Mac's reachable IPv4
+addresses labeled Wi-Fi, Ethernet, USB Net, or VPN; clicking one copies it for a headset's manual
+connect field.
 
 The Home app now targets direct notarized distribution instead of App Store/TestFlight sandboxing.
 The launcher and registration workflow need access to `/Applications`, app executables, Terminal
@@ -121,6 +123,19 @@ second and shows:
 The status file includes the runtime process id. If that process is no longer alive, the Home app
 treats the status as idle so stale streaming state does not survive a crashed app.
 
+Connection diagnostics are always present: `waiting_for_client` (the streaming server is running
+and waiting for a headset), `last_refused_client` (address and device name of the last headset
+refused while another was connected; cleared when that session ends), `last_disconnect_reason`
+(why the last session ended, for example `Headset stopped responding (3 s without tracking)`),
+`last_error` (the last streaming setup failure, such as an encoder initialization failure;
+cleared by the next successful connect), and `local_network_error` (set while discovery broadcasts
+fail in a way that indicates the app lacks macOS Local Network permission).
+
+Home also reads the optional `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`,
+`last_error`, and `local_network_error` keys and shows one next step below the summary: start an
+OpenXR app, open OXRSys on the headset, allow Local Network access for the app, the runtime error,
+or, while streaming, that a second headset was refused. Older runtimes omit these keys.
+
 When streaming, the runtime may also include a `streaming_stats` object. It is updated at most once
 per second from the existing encode telemetry callback and is omitted when the runtime returns to
 idle. The fields are:
@@ -157,7 +172,10 @@ authorized devices are visible, Home asks the user to pick one before configurin
 If setup fails, Home keeps the previous persisted transport and leaves the USB action available for
 retry. On startup, Home performs this automatic reverse setup only when the persisted transport is
 already `usb_adb`; the default `auto` transport only refreshes readiness until the user selects USB
-or presses `Configure USB Reverse`.
+or presses `Configure USB Reverse`. After a cable replug, headset reboot, or ADB server restart
+removes the mappings, the readiness poll restores them for the selected authorized device without
+alerts, retrying with a backoff from 2 to 30 seconds. With `usb_adb` this always happens; with
+`auto` it happens only for a device whose mappings Home already saw in the current session.
 
 Selecting USB Net sets up the USB network link for the selected or single authorized device: it
 switches the headset to its CDC-NCM USB mode over ADB, waits up to two minutes for the macOS accessory
@@ -166,7 +184,10 @@ sets the headset to `192.168.42.2/24` without a gateway, and checks that the hea
 over `usb0` and that the Mac's primary route did not change. The ping runs on the headset over ADB, so
 Home itself sends no local network traffic and needs no macOS Local Network permission. Home writes
 `streaming.transport = "usb_ncm"` only after that succeeds, and repeats the setup on startup when
-that transport is persisted. Readiness is refreshed from the IORegistry and the interface address. `Restore USB Mode` in the ADB section switches the headset back to its default USB mode.
+that transport is persisted. While it is persisted, the readiness poll also repeats the setup when
+the selected authorized headset comes back in its default USB mode after a replug or reboot,
+retrying with a backoff from 10 to 120 seconds; `Restore USB Mode` pauses this until USB Net is
+selected or configured again. Readiness is refreshed from the IORegistry and the interface address. `Restore USB Mode` in the ADB section switches the headset back to its default USB mode.
 See [Quest](quest.md#usb-network-transport) for the client side.
 
 The Settings ADB section stores an ADB mode and optional custom `adb` executable path in SwiftUI Home

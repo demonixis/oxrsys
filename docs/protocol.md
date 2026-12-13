@@ -268,6 +268,20 @@ played by the Quest/Pico client; the Apple clients do not play it.
 
 `NackRequest` lets a UDP client ask the runtime to retransmit specific recently sent video packets. It is a short-window recovery mechanism, not a guarantee of full stream reliability. USB TCP clients do not send NACKs.
 
+## Control Replies
+
+Clients that advertise `CLIENT_CAPABILITY_CONTROL_REPLIES` (`0x00001000`) receive two server
+messages on the control channel: a UDP datagram to the `ClientConnect` source address, or a
+`Control` record over USB ADB. Other clients never receive them.
+
+- `ConnectResult` (`MessageType` `0x06`, 68 bytes) answers every `ClientConnect`: `Accepted` (`0`),
+  `Busy` (`1`, another client owns the session and `ownerName` names it), or `EncoderFailed` (`2`,
+  the runtime is broadcasting again). Clients retry a refused or failed connect about every 3 s.
+- `StreamIdle` (`MessageType` `0x05`, 2 bytes, reason `0` = no frames submitted) is sent about every
+  250 ms while the client is connected and no video frame has been sent for 250 ms, such as while the
+  application loads. Clients count it as a live link and show that they are waiting for the
+  application; with neither video nor `StreamIdle` they keep their existing timeouts.
+
 ## Audio Stream
 
 The protocol reserves stereo 48 kHz float PCM speaker audio over UDP `AUDIO_PORT` or TCP `Audio`
