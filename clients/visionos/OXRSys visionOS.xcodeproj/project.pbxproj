@@ -161,7 +161,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "$(TARGET_NAME)/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "OXRSys visionOS";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "OXRSys visionOS discovers the OpenXR runtime and receives the local video stream.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -191,7 +190,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "$(TARGET_NAME)/Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "OXRSys visionOS";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "OXRSys visionOS discovers the OpenXR runtime and receives the local video stream.";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

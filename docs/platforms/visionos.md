@@ -13,17 +13,17 @@ The visionOS target is a first-pass native viewer that fits the Apple platform m
 
 - runtime discovery on the local network
 - a compact floating control window with explicit server search, connect, immersive entry, disconnect, and session toggles
-- UDP stream connection through the shared `OXRSysStreaming` package
+- UDP stream connection through the shared `OXRSysStreaming` package, including optional direct Wi-Fi peer-to-peer (AWDL) relay (`_oxrsys-p2p._udp`) and Developer Strap USB-Ethernet (`avp_usb`)
 - negotiated H.264/H.265 stream decoding through the shared VideoToolbox decoder, including 10-bit HEVC Main10 output, with H.265 kept as the preferred codec
-- limited-range BT.709 YCbCr conversion with bit-depth-specific 8-bit and 10-bit normalization for correct SDR black levels and color balance
+- limited-range BT.709 YCbCr conversion with bit-depth-specific 8-bit and 10-bit normalization and Rec.709-to-Display P3 color conversion for accurate SDR black levels and color balance
 - immersive stereo presentation through a native Metal compositor layer, on a single shared ARKit world-tracking session with a depth-backed drawable so the compositor can reproject
 - bounded world-space reprojection of each streamed frame from the runtime's per-frame render pose
   into the live head pose, with exact rotation and translation against the shared 2 m reprojection
   plane
 - optional automatic immersive VR entry once the stream is connected, with the control window hidden by default while immersed and restored when the immersive space is dismissed
 - 6DOF head-pose return while the immersive space is open, including the device's real per-eye FOV and IPD so the runtime renders a matching frustum
-- hand-joint streaming through the shared 26-joint tracking payload, plus a user toggle for visible hands in the immersive space
-- first-pass accessory controller pose and input streaming when a tracked spatial controller is available
+- hand-joint streaming through the shared 26-joint tracking payload (including packed per-joint orientations and validity masks), plus a user toggle for visible hands in the immersive space
+- accessory controller pose, input (including PS VR2 Sense thumbstick clicks), and haptics streaming when a tracked spatial controller is available
 
 ## Build
 
@@ -146,6 +146,17 @@ runtime answers with its real, complete `ServerAnnounce`, after which the normal
 handshake continues. This direct path does not require the multicast entitlement, but
 `NSLocalNetworkUsageDescription` and user-granted Local Network access are still required on a
 physical Vision Pro. The last valid direct host is retained as a convenience.
+
+### Direct Wi-Fi Peer-to-Peer (AWDL)
+
+When `streaming.wifi_peer_to_peer = true` is set in `oxrsys-runtime.toml` with
+`streaming.transport = "wifi"`, the runtime advertises the Bonjour service `_oxrsys-p2p._udp`
+through `Network.framework` (`NSBonjourServices` in `OXRSys visionOS/Info.plist` already declares
+this service). The visionOS client browses for `_oxrsys-p2p._udp` and relays the existing UDP video,
+tracking, and control datagrams over a direct peer-to-peer link (`PeerToPeerLink`) via loopback
+without changing the wire protocol. Runtime status reports the link state in `peer_to_peer_link`
+(`"off"`, `"advertising"`, or `"connected:<interface>"`, e.g. `"connected:awdl0"`). If the
+peer-to-peer link cannot be established or drops, the client falls back to the Mac's LAN address.
 
 Do not infer physical discovery support from the Simulator or unsigned generic-device build. Replay
 both automatic broadcast discovery on an entitled/provisioned Vision Pro and direct unicast

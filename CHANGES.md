@@ -2,14 +2,91 @@
 
 This file tracks user-facing, integration-facing, and runtime-relevant changes for OXRSys.
 
-## 1.3.1 - TBD
+## 1.4.0 - TBD
 
 ### Added
 
+- Expanded `render_device` to 8 presets (`quest1`, `quest2`, `quest3`, `quest3s`, `quest_pro`,
+  `pico4`, `avp`, and `custom` with `custom_render_width`/`custom_render_height`), replacing
+  `quest3_native`, with matching OXRSys Home per-headset/transport streaming profiles, passive USB
+  headset auto-detection, and a global vs. headset-scoped Settings split.
+- Added Apple Vision Pro Developer Strap USB-Ethernet streaming support (`avp_usb` runtime
+  classification and status reporting, plus OXRSys Home AVP USB host-address and link-status
+  controls).
+- Added opt-in Wi-Fi peer-to-peer (AWDL) direct streaming (`streaming.wifi_peer_to_peer`, Bonjour
+  `_oxrsys-p2p._udp`, `PeerToPeerLink` loopback relay, and `runtime_status.json`
+  `peer_to_peer_link` state) for Vision Pro, with automatic fallback to the Mac's LAN address.
+- Connection reliability across the runtime, Home, and all headset clients:
+  - The runtime times out a silent headset from its control thread, even while the application
+    submits no frames, and a new USB client replaces a half-open ADB stream.
+  - A repeated `ClientConnect` with unchanged parameters keeps the running encoder and forces one
+    keyframe, so clients resend it every 500 ms until video arrives.
+  - Keyframe requests are coalesced (one IDR answers every request while it is pending and for
+    200 ms after it is sent), and a P-frame dropped by the send queue forces the next IDR so clients
+    never decode with a broken reference chain.
+  - The NACK retransmit cache holds at least the last 16 frames and skips packets resent within 3 ms.
+    Quest/Pico and Apple clients reassemble up to four frames in order, request holes early with the
+    existing `NackRequest`, and drop frames until the next keyframe after an unrecoverable loss
+    instead of decoding incomplete or zero-filled frames.
+  - Quest/Pico and visionOS clients stay connected while video packets still arrive during burst
+    loss, and remember the last server, which they probe with a direct `DiscoveryRequest` while
+    searching, so networks without broadcast delivery and visionOS without the multicast
+    entitlement still connect.
+  - The discovery beacon also goes to every interface's subnet broadcast. `runtime_status.json`
+    adds `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`, `last_error`,
+    `local_network_error`, and `peer_to_peer_link`, and Home shows the matching next step.
+  - The Mac does not idle-sleep or display-sleep while a headset is connected. Apple clients and
+    the runtime send the one-byte `ServerDisconnect` when a session ends, so the other side returns
+    to discovery at once.
+  - Home restores Quest USB reverse mappings and USB Net setup after a replug, headset reboot, or
+    ADB server restart, and lists the Mac's IPv4 addresses for manual connects.
+  - Quest/Pico holds a low-latency Wi-Fi lock, probes USB ADB off the XR frame thread, and explains
+    why a session ended on the shell panel.
+  - visionOS keeps a stale frame world-locked with a rotation-only warp, dims it with a reconnecting
+    indicator, ends the session in the background and resumes on return, and samples head tracking
+    at the measured display refresh.
+  - Clients that advertise `CLIENT_CAPABILITY_CONTROL_REPLIES` get a `StreamIdle` heartbeat about
+    every 250 ms while the application submits no frames, so loading screens no longer end the
+    session, and a `ConnectResult` for every `ClientConnect` (accepted, busy with the current
+    headset's name, or encoder failed). Quest/Pico and visionOS show "Waiting for the app", "<Mac> is
+    streaming to <headset>", or the encoder error, and retry a refused connect every 3 s. Older
+    clients and runtimes are unaffected.
+- Added the visionOS low-latency streaming entitlement (`com.apple.developer.low-latency-streaming`,
+  visionOS 26+) as an opt-in signing capability, along with `scripts/check_visionos_entitlements.sh`.
+  It asks the system to stop AWDL (AirDrop/AirPlay/Handoff/Bonjour) taking the Wi-Fi radio
+  off-channel mid-stream, which shows up as burst packet loss rather than added latency. The
+  entitlements file is committed but `CODE_SIGN_ENTITLEMENTS` is left unset, because signing with an
+  entitlement the provisioning profile does not carry breaks the build; see
+  `docs/platforms/visionos.md` to enable it.
+- Added Vision Pro spatial controller haptics (`HapticsCommand` playback), PS VR2 Sense thumbstick
+  click forwarding, system-gesture claiming, focus recovery during immersive streaming, and
+  persistent visionOS menu preferences across launches.
+- Added per-joint hand orientation streaming (32-bit smallest-three quaternion packing and per-joint
+  validity masks in `TrackingPacket`, gated by `TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID`) across
+  the runtime, visionOS ARKit hand tracking, and Android VR Quest/Pico hand tracking.
 - Vulkan swapchains accept `XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT` and create those images with
-  `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, as Metal swapchains already did. OpenComposite copies each texture
-  an OpenVR game submits into its swapchain image, and asks for this usage; before, its swapchains
-  failed with `XR_ERROR_FEATURE_UNSUPPORTED` and the game got no frames to the headset.
+  `VK_IMAGE_USAGE_TRANSFER_DST_BIT`, as Metal swapchains already did. OpenComposite copies each
+  texture an OpenVR game submits into its swapchain image, and asks for this usage; before, its
+  swapchains failed with `XR_ERROR_FEATURE_UNSUPPORTED` and the game got no frames to the headset.
+- Added swapchain mipmap support, underlay compositing, bicubic downscaling, raised swapchain
+  dimension limits (8192), and expanded swapchain usage flags (`TRANSFER_SRC`, `UNORDERED_ACCESS`).
+- Added custom launch arguments for registered apps in OXRSys Home, release keystore signing via
+  environment variables in `clients/android-vr/app/build.gradle.kts`, and the `oxrsys_encoder_bench`
+  offline encoder benchmark tool.
+
+### Changed
+
+- Simplified runtime and Home streaming transport modes to `wifi`, `usb_adb`, and `usb_ncm`
+  (removing `transport = "auto"`): Wi-Fi remains active as a failover path in all three modes, and
+  `usb_ncm` keeps USB ADB listeners enabled so USB sessions can fall back cleanly when CDC-NCM is
+  unavailable.
+- Updated visionOS display rendering with linear Rec.709-to-Display P3 color conversion, 10-bit and
+  floating-point drawable support, 90 Hz cadence, and HEVC SPS bit-depth-aware 8-bit/10-bit decode
+  surface selection.
+- Improved OXRSys Home onboarding, smart transport UX, ADB status resolution, stale USB setup
+  request rejection, and ABR clarity.
+- Updated the bundled OpenXR SDK and loader to `release-1.1.65`, and offered the
+  `XR_META_touch_controller_plus` extension profile to applications binding its name.
 
 ### Fixed
 
@@ -20,16 +97,31 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   `Failed to bind control socket on port 9946` and never streamed. Subnautica through OpenComposite
   hit this when OpenComposite restarted its session to register controls. The runtime's sockets and
   the encoder helper's control socket and stderr pipe are now close-on-exec from creation.
+- Fixed restarting a Blender VR session crashing Blender. Blender stops rendering as soon as it
+  requests exit, so a session that had reached `FOCUSED` stayed there, and Blender's next
+  `xrCreateSession` failed with `XR_ERROR_LIMIT_REACHED`. `xrRequestExitSession` now moves any
+  running session to `STOPPING` immediately.
 - Fixed `xrCreateInstance` rejecting OpenXR 1.0/1.1 applications whose patch version exceeded the
-  runtime's SDK headers, and updated the bundled OpenXR SDK and loader to `release-1.1.65`.
+  runtime's SDK headers.
 - Fixed `xrLocateHandJointsEXT` returning joints in `STAGE` instead of transforming them into the
   requested `baseSpace`, and aligned synthesized hand joint orientations with the OpenXR
   `XR_EXT_hand_tracking` coordinate convention (`+Z` proximal, `+Y` dorsal).
 - Fixed `LOCAL` (and `LOCAL_FLOOR`) reference-space recentering not emitting
   `XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING` when the initial headset tracking pose arrives
   or resets on disconnect.
+- Fixed 10-bit software encoder fallback handling, ABR dynamic resolution lifecycle and foveated
+  encoding guards, per-frame render-pose tagging from submitted projection views, and Quest
+  MediaCodec adaptive decoder maximum dimensions.
+- Fixed Vision Pro keyframe delivery (delivering every NAL unit), reconnect state resets,
+  automatic immersive entry after runtime restarts, video receiver binding order, controller pose
+  anchoring on the head origin, and Meta Quest store manifest prevalidation.
 
-## 1.3.0 - TBD
+### Removed
+
+- Removed `streaming.transport = "auto"` and `render_device = "quest3_native"`; legacy configs
+  containing them fall back safely to `"wifi"` and `"quest3"`.
+
+## 1.3.0 - 2026-11-04
 
 ### Added
 
@@ -67,7 +159,6 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 - Added foveated_encoding_preset = "medium_plus": centre 0.50x0.45, edges 4x5, between medium
   and light (2752x1216 encoded for 2160x2160 eyes, against 2560x1120 and 3456x1536). It is
   announced as Medium with its own centre/edge parameters, which clients already read.
-- Added the visionOS low-latency streaming entitlement (`com.apple.developer.low-latency-streaming`, visionOS 26+) as an opt-in signing capability. It asks the system to stop AWDL (AirDrop/AirPlay/Handoff/Bonjour) taking the Wi-Fi radio off-channel mid-stream, which shows up as burst packet loss rather than added latency. The entitlements file is committed but `CODE_SIGN_ENTITLEMENTS` is left unset, because signing with an entitlement the provisioning profile does not carry breaks the build; see `docs/platforms/visionos.md` to enable it.
 - Added first-class macOS `arm64` and `x86_64` CI lanes plus universal release packaging with
   architecture validation for the runtime and OXRSys Home.
 - Added a macOS/iOS simulator build lane covering the Cardboard-style stereo viewer and ARKit
@@ -113,41 +204,6 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   passthrough cameras. Each alpha pixel is the mean of a 2x2 block of encoded pixels, and the client rebuilds
   an edge pixel's alpha from its premultiplied colour against the block's mean colour, so coloured edges keep
   the full resolution.
-- Connection reliability across the runtime, Home, and all headset clients:
-  - The runtime times out a silent headset from its control thread, even while the application
-    submits no frames, and a new USB client replaces a half-open ADB stream.
-  - A repeated `ClientConnect` with unchanged parameters keeps the running encoder and forces one
-    keyframe, so clients resend it every 500 ms until video arrives.
-  - Keyframe requests are coalesced (one IDR answers every request while it is pending and for
-    200 ms after it is sent), and a P-frame dropped by the send queue forces the next IDR so clients
-    never decode with a broken reference chain.
-  - The NACK retransmit cache holds at least the last 16 frames and skips packets resent within 3 ms.
-    Quest/Pico and Apple clients reassemble up to four frames in order, request holes early with the
-    existing `NackRequest`, and drop frames until the next keyframe after an unrecoverable loss
-    instead of decoding incomplete or zero-filled frames.
-  - Quest/Pico and visionOS clients stay connected while video packets still arrive during burst
-    loss, and remember the last server, which they probe with a direct `DiscoveryRequest` while
-    searching, so networks without broadcast delivery and visionOS without the multicast
-    entitlement still connect.
-  - The discovery beacon also goes to every interface's subnet broadcast. `runtime_status.json`
-    adds `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`, `last_error`, and
-    `local_network_error`, and Home shows the matching next step.
-  - The Mac does not idle-sleep while a headset is connected. Apple clients and the runtime send
-    the one-byte `ServerDisconnect` when a session ends, so the other side returns to discovery at
-    once.
-  - Home restores Quest USB reverse mappings and USB Net setup after a replug, headset reboot, or
-    ADB server restart, and lists the Mac's IPv4 addresses for manual connects.
-  - Quest/Pico holds a low-latency Wi-Fi lock, probes USB ADB off the XR frame thread, and explains
-    why a session ended on the shell panel.
-  - visionOS keeps a stale frame world-locked with a rotation-only warp, dims it with a reconnecting
-    indicator, ends the session in the background and resumes on return, and samples head tracking
-    at the measured display refresh.
-  - Clients that advertise `CLIENT_CAPABILITY_CONTROL_REPLIES` get a `StreamIdle` heartbeat about
-    every 250 ms while the application submits no frames, so loading screens no longer end the
-    session, and a `ConnectResult` for every `ClientConnect` (accepted, busy with the current
-    headset's name, or encoder failed). Quest/Pico and visionOS show "Waiting for the app", "<Mac> is
-    streaming to <headset>", or the encoder error, and retry a refused connect every 3 s. Older
-    clients and runtimes are unaffected.
 
 ### Changed
 
@@ -235,10 +291,6 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   example Arizona Sunshine under Wine) waited out its timeout and re-initialised. Such a session now
   moves to `STOPPING` immediately. Frame-driven and exit-driven state transitions are serialized so
   an exit request racing the first `xrEndFrame` can no longer be overwritten back to `SYNCHRONIZED`.
-- Fixed restarting a Blender VR session crashing Blender. Blender stops rendering as soon as it
-  requests exit, so a session that had reached `FOCUSED` stayed there, and Blender's next
-  `xrCreateSession` failed with `XR_ERROR_LIMIT_REACHED`. `xrRequestExitSession` now moves any
-  running session to `STOPPING` immediately.
 - Fixed a headset that connects after another client, such as the desktop simulator, losing every
   tracking packet as "reordered" and being disconnected by the liveness watchdog. Clients do not
   share a clock, and the reorder guard compared the new client's timestamps against the previous

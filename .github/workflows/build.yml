@@ -178,8 +178,8 @@ jobs:
             echo 'AppKit imports must stay under Platform/macOS.' >&2
             exit 1
           fi
-          if rg -n '^import UIKit' clients --glob '*.swift' | rg -v '/Platform/iOS/'; then
-            echo 'UIKit imports must stay under Platform/iOS.' >&2
+          if rg -n '^import UIKit' clients --glob '*.swift' | rg -v '/Platform/(iOS|visionOS)/'; then
+            echo 'UIKit imports must stay under Platform/iOS or Platform/visionOS.' >&2
             exit 1
           fi
       - name: Record toolchain version

@@ -4,6 +4,17 @@
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OXRSys connects to the OpenXR runtime on your Mac for immersive streaming.</string>
+	<!-- visionOS usage descriptions for ARKit providers and spatial controllers. Accessory tracking
+	     in particular REQUIRES NSAccessoryTrackingUsageDescription — without it the platform refuses
+	     to track paired spatial controllers (PSVR2 Sense). -->
+	<key>NSWorldSensingUsageDescription</key>
+	<string>OXRSys uses world sensing to place the streamed view and track controllers in your space.</string>
+	<key>NSHandsTrackingUsageDescription</key>
+	<string>OXRSys uses hand tracking to drive hand and emulated-controller input.</string>
+	<key>NSAccessoryTrackingUsageDescription</key>
+	<string>OXRSys tracks paired spatial controllers (such as PlayStation VR2 Sense) so you can use them in streamed games.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>OXRSys connects to Bluetooth spatial controllers.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_oxrsys-p2p._udp</string>

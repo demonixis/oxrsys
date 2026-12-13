@@ -34,7 +34,9 @@ The Quest USB path uses ADB reverse TCP on localhost ports:
 - Control TCP: `9946`
 - Spatial TCP: `9948`
 
-The runtime can run both transports in `auto` mode. `wifi` disables the TCP listeners. `usb_adb` disables WiFi discovery fallback. `usb_ncm` runs the WiFi UDP path only, for the USB network (CDC-NCM) link between the Mac at `192.168.42.1` and the headset at `192.168.42.2`.
+The runtime supports three `streaming.transport` modes (`wifi`, `usb_adb`, and `usb_ncm`; legacy `auto` values fall back to `wifi`). WiFi remains enabled in all three modes so USB sessions keep WiFi discovery and failover active. `wifi` disables the USB ADB TCP listeners; `usb_adb` enables them alongside WiFi; and `usb_ncm` runs the WiFi UDP path over the USB network (CDC-NCM) link between the Mac at `192.168.42.1` and the headset at `192.168.42.2` while keeping both USB ADB and WiFi failover active. A Vision Pro connecting over a wired USB-Ethernet subnet (such as the Developer Strap) is classified and reported as `avp_usb`.
+
+When `streaming.wifi_peer_to_peer = true` with `streaming.transport = "wifi"`, the runtime also starts an opt-in WiFi peer-to-peer (AWDL) relay using `Network.framework` and advertises Bonjour service `_oxrsys-p2p._udp`. Each datagram on that link starts with a one-byte channel tag (`0x01` video, `0x02` tracking, `0x03` control; see `runtime/src/PeerToPeerFraming.h`) followed by the unmodified UDP payload, relayed over `127.0.0.1` so the underlying wire protocol stays unchanged. While the peer-to-peer link is advertising, the runtime briefly holds WiFi discovery replies (up to 3 s, or until the link is ready) so a peer-to-peer headset connects over AWDL before falling back to LAN WiFi.
 
 TCP payloads are framed with `TcpRecordHeader`, which contains the record magic, protocol version, record type, and payload size. Current TCP record types are:
 
@@ -81,6 +83,7 @@ The handshake exposes:
 - foveated encoding preset and aligned AADT parameters
 - client foveation override preset and client upscaling mode
 - client reprojection mode
+- headset contrast-adaptive sharpening strength (`ServerAnnounce.clientSharpeningPercent`, 0–100, `0` = off; protocol v1.2 trailing field)
 - audio port and sample rate fields reserved for headset speaker audio
 
 `ServerAnnounce` is versioned as a 92-byte v1.0 base followed by v1.1 and v1.2 trailing fields.
@@ -202,13 +205,15 @@ the passthrough objects. Runtime status reports `passthrough_ready` only when bo
 - buttons, triggers, grips, and thumbsticks
 - IPD and eye FOV overrides
 - optional 26-joint hand tracking payloads for each hand
+- optional packed per-joint hand orientations (`leftHandJointOrientations`, `rightHandJointOrientations`, 32-bit smallest-three unit quaternions per `common/HandOrientationPacking.h`) and 26-bit per-joint validity masks (`leftHandJointValidMask`, `rightHandJointValidMask`), gated by `TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID` (`0x8000`)
 - STAGE bounds when the client can provide them
 - the controller profile the client's own runtime reports, and capacitive touch state
 
 The aim poses and every later field are appended after `TRACKING_PACKET_BASE_SIZE`. The runtime
 accepts any packet of at least that size and zero-fills the fields it does not carry. It clears a
-velocity or STAGE-bounds valid flag when the packet ends before that field, and it keeps
-`controllerProfile` and `touchState` only from a packet that reaches the end of `touchState`.
+velocity, STAGE-bounds, or hand-orientation valid flag when the packet ends before that field, and
+it keeps `controllerProfile` and `touchState` only from a packet that reaches the end of
+`touchState`.
 
 Hand presence is indicated by `TRACKING_FLAG_LEFT_HAND_ACTIVE` and `TRACKING_FLAG_RIGHT_HAND_ACTIVE`.
 Controller pose presence is indicated independently by `TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE` and
@@ -264,7 +269,8 @@ OpenXR extensions are still advertised only when there is a coherent runtime
 implementation or fallback for the selected mode.
 
 Keyframe requests let the client recover after packet loss or decode stalls. `HapticsCommand` is
-played by the Quest/Pico client; the Apple clients do not play it.
+played by the Quest/Pico client and by the visionOS client for paired spatial controllers; the
+simulator clients do not play it.
 
 `NackRequest` lets a UDP client ask the runtime to retransmit specific recently sent video packets. It is a short-window recovery mechanism, not a guarantee of full stream reliability. USB TCP clients do not send NACKs.
 

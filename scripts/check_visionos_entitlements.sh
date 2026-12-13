@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MPL-2.0
 # Report which restricted visionOS entitlements this signing team has been granted.
 #
 # Needs no device and no deployment. Xcode negotiates a provisioning profile with Apple at

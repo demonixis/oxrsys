@@ -115,7 +115,7 @@ The file is updated when an OpenXR app creates or destroys an instance, when the
 starts or stops, and when a headset client connects or disconnects. The Home app polls it once per
 second and shows:
 
-- state: `Idle`, `Streaming (WiFi)`, `Streaming (USB)`, or `Streaming (USB Network)`
+- state: `Idle`, `Streaming (WiFi)`, `Streaming (USB)`, `Streaming (USB Network)`, or `Streaming (AVP USB)`
 - device: `Quest`, `Pico`, `Simulator`, `Vision Pro`, or `Unknown`
 - profile app: the OpenXR application name from `XrInstanceCreateInfo`, with the Home-launched
   app as a fallback before the runtime has written status
@@ -128,8 +128,10 @@ and waiting for a headset), `last_refused_client` (address and device name of th
 refused while another was connected; cleared when that session ends), `last_disconnect_reason`
 (why the last session ended, for example `Headset stopped responding (3 s without tracking)`),
 `last_error` (the last streaming setup failure, such as an encoder initialization failure;
-cleared by the next successful connect), and `local_network_error` (set while discovery broadcasts
-fail in a way that indicates the app lacks macOS Local Network permission).
+cleared by the next successful connect), `local_network_error` (set while discovery broadcasts
+fail in a way that indicates the app lacks macOS Local Network permission), and `peer_to_peer_link`
+(the opt-in `wifi_peer_to_peer` AWDL relay state: `"off"`, `"advertising"`, or
+`"connected:<interface>"`, such as `"connected:awdl0"`).
 
 Home also reads the optional `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`,
 `last_error`, and `local_network_error` keys and shows one next step below the summary: start an
@@ -143,7 +145,7 @@ idle. The fields are:
 - `sample_unix_ms`
 - `refresh_rate_hz`, `current_bitrate_mbps`, `max_bitrate_mbps`, `configured_bitrate_mbps`
 - `render_width`, `render_height`, `encoded_width`, `encoded_height`
-- `video_codec`, `encoder_preset`, `foveated_encoding_preset`,
+- `video_codec`, `encoder_preset`, `encoder_10bit_active`, `foveated_encoding_preset`,
   `foveated_encoding_requested_preset`, `foveated_encoding_status`,
   `foveated_encoding_active`, `client_foveation_preset`, `client_upscaling`,
   `client_reprojection_mode`, `abr_mode`, `abr_state`, `abr_profile`,
@@ -160,22 +162,27 @@ idle. The fields are:
   `encode_ms.callback_p95`, `encode_ms.total_avg`, `encode_ms.total_p95`
 - `counters.encoded_frames_total`, `counters.encoder_dropped_frames_total`,
   `counters.replaced_frames_delta`, `counters.keyframe_requests_delta`,
-  `counters.pending_depth_max`, `counters.reprojected_frames_delta`,
+  `counters.pending_depth_max`, `counters.video_send_queue_depth_max`,
+  `counters.video_send_dropped_frames_delta`, `counters.video_tcp_send_failures_delta`,
+  `counters.video_udp_retransmitted_packets_delta`, `counters.reprojected_frames_delta`,
   `counters.stale_frame_reuses_delta`, `counters.render_pose_fallbacks_delta`
 
-The same header area includes a WiFi/USB/USB Net selector. Selecting WiFi writes `streaming.transport = "wifi"`
-and shows whether the Mac WiFi interface is powered on. Selecting USB first switches the header into
-USB setup, then checks the selected or single authorized Quest device and automatically configures
-missing reverse mappings on `9944`, `9945`, `9946`, and `9948`. The Home app writes
-`streaming.transport = "usb_adb"` only after USB validation or reverse setup succeeds. If multiple
-authorized devices are visible, Home asks the user to pick one before configuring reverse mappings.
-If setup fails, Home keeps the previous persisted transport and leaves the USB action available for
-retry. On startup, Home performs this automatic reverse setup only when the persisted transport is
-already `usb_adb`; the default `auto` transport only refreshes readiness until the user selects USB
-or presses `Configure USB Reverse`. After a cable replug, headset reboot, or ADB server restart
-removes the mappings, the readiness poll restores them for the selected authorized device without
-alerts, retrying with a backoff from 2 to 30 seconds. With `usb_adb` this always happens; with
-`auto` it happens only for a device whose mappings Home already saw in the current session.
+The same header area includes a headset-aware transport selector backed by the three runtime modes
+(`wifi`, `usb_adb`, `usb_ncm`; WiFi failover remains active in all three modes, and `usb_ncm` also
+keeps `usb_adb` listeners active for fallback). Selecting WiFi writes `streaming.transport = "wifi"`
+and shows whether the Mac WiFi interface is powered on. For Apple Vision Pro, Home also exposes
+`AVP USB` for Developer Strap USB-Ethernet links (`avp_usb` in runtime status) while keeping
+`streaming.transport = "wifi"`. Selecting USB first switches the header into USB setup, then checks
+the selected or single authorized Quest device and automatically configures missing reverse mappings
+on `9944`, `9945`, `9946`, and `9948`. The Home app writes `streaming.transport = "usb_adb"` only
+after USB validation or reverse setup succeeds. If multiple authorized devices are visible, Home
+asks the user to pick one before configuring reverse mappings. If setup fails, Home keeps the
+previous persisted transport and leaves the USB action available for retry. On startup, Home
+performs automatic reverse setup when the persisted transport is `usb_adb` (and passive USB
+auto-detection can also switch and configure an attached matching headset unless manually
+overridden). After a cable replug, headset reboot, or ADB server restart removes the mappings while
+`usb_adb` is active, the readiness poll restores them for the selected authorized device without
+alerts, retrying with a backoff from 2 to 30 seconds.
 
 Selecting USB Net sets up the USB network link for the selected or single authorized device: it
 switches the headset to its CDC-NCM USB mode over ADB, waits up to two minutes for the macOS accessory
@@ -217,22 +224,31 @@ Runtime registration mirrors `scripts/oxrsys_runtime_default.sh`:
 
 ## Streaming Config
 
-The structured editor covers the current runtime keys:
+The structured editor covers the current runtime keys (with per-headset and per-transport profiles
+persisted in Home for the 8 supported headset presets — `quest1`, `quest2`, `quest3`, `quest3s`,
+`quest_pro`, `pico4`, `avp`, and `custom`):
 
 - `general.runtime_enabled`
 - `streaming.bitrate_mbps`
 - `streaming.resolution_scale`
 - `streaming.dynamic_resolution_min_scale`
+- `streaming.render_device`
+- `streaming.custom_render_width`, `streaming.custom_render_height`
 - `streaming.refresh_rate_hz`
 - `streaming.keyframe_interval_sec`
 - `streaming.video_codec`
 - `streaming.encoder_preset`
+- `streaming.encoder_10bit`
+- `streaming.pacing_thread`
+- `streaming.send_pacing_ms`, `streaming.send_pacing_keyframe_ms`
 - `streaming.transport`
 - `streaming.foveated_encoding_preset`
 - `streaming.client_foveation_preset`
 - `streaming.client_upscaling`
+- `streaming.client_sharpening`
 - `streaming.client_reprojection`
 - `streaming.abr_mode`
+- `streaming.stage_height_offset_m`
 - `streaming.passthrough_enabled`
 - `streaming.app_alpha_blend_passthrough`
 - `streaming.occlusion_mode`
@@ -257,7 +273,8 @@ for clients that explicitly advertise H.264 support.
 The `encoder_10bit` control requests HEVC Main10 and takes effect only for an H.265 stream to a
 client that advertises 10-bit decode support. H.264 remains 8-bit.
 
-Two encoder keys are edited in the TOML only, not in Home:
+Three advanced keys are edited in `oxrsys-runtime.toml` directly (not exposed as Home UI controls;
+Home preserves them when saving edits):
 
 - `streaming.encoder_helper` (default `"auto"`) chooses where VideoToolbox encodes. `auto` uses the
   native `arm64` encoder helper only when the runtime's own process has no hardware encoder for the
@@ -266,6 +283,9 @@ Two encoder keys are edited in the TOML only, not in Home:
 - `streaming.encoder_helper_path` (default empty) overrides where the helper binary is found. Empty
   means `oxrsys-encoder-helper` next to the runtime dylib. The `OXRSYS_ENCODER_HELPER_PATH`
   environment variable takes precedence over both.
+- `streaming.wifi_peer_to_peer` (default `false`) enables the opt-in WiFi peer-to-peer (AWDL)
+  Bonjour `_oxrsys-p2p._udp` relay when `streaming.transport = "wifi"`. Runtime status publishes its
+  state in `peer_to_peer_link` (`"off"`, `"advertising"`, or `"connected:<interface>"`).
 
 See [Architecture](../architecture.md#encode-path) for the encode-path decision and fallback.
 
@@ -333,8 +353,8 @@ The runtime reloads config file changes opportunistically:
   clears headset logcat best-effort with a timeout before capture and continues if that clear fails
 - `foveated_encoding_preset` applies at the next OpenXR session, or with a live `abr_mode = "full"`
   resolution change; a client reconnect keeps the preset the stream started with
-- `bitrate_mbps`, `resolution_scale`, `dynamic_resolution_min_scale`, `refresh_rate_hz`, `encoder_preset`, `transport`,
-  `client_foveation_preset`, `client_upscaling`,
+- `bitrate_mbps`, `resolution_scale`, `dynamic_resolution_min_scale`, `refresh_rate_hz`, `encoder_preset`, `transport`, `wifi_peer_to_peer`,
+  `client_foveation_preset`, `client_upscaling`, `client_sharpening`,
   `client_reprojection`, `abr_mode`, `passthrough_enabled`,
   `app_alpha_blend_passthrough`, `occlusion_mode`, `[spatial]`, `headset_audio`, `encoder_helper`,
   and `encoder_helper_path` apply when streaming or the encoder/client connection is recreated

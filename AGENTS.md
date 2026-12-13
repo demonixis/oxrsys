@@ -149,6 +149,15 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
   broadcasting state may answer it on UDP `9946` with a real `ServerAnnounce` sent to the request
   source; the request must not fabricate announce fields, select a codec, or change connection
   state. Broadcast discovery and older clients remain unchanged.
+- `streaming.transport` supports `wifi`, `usb_adb`, and `usb_ncm` (no `auto`; unknown values fall
+  back to `wifi`). Wi-Fi stays enabled in all three modes for failover, `usb_adb` and `usb_ncm`
+  enable USB ADB TCP listeners, and a Vision Pro on a wired USB-Ethernet subnet reports as
+  `avp_usb`.
+- Opt-in Wi-Fi peer-to-peer (AWDL) streaming (`streaming.wifi_peer_to_peer` with
+  `transport = "wifi"`) advertises Bonjour `_oxrsys-p2p._udp`, relays 1-byte channel-tagged
+  datagrams (`PeerToPeerFraming.h`) over `127.0.0.1` using close-on-exec sockets, reports state in
+  `runtime_status.json` `peer_to_peer_link` (`"off"`, `"advertising"`, or
+  `"connected:<interface>"`), and falls back cleanly to LAN when unavailable.
 - Quest USB uses reconnecting ADB reverse TCP on ports `9944`, `9945`, `9946`, and reserved reliable
   spatial port `9948`. ADB reverse does not require an Android `UsbManager` permission dialog.
 - The Quest USB network transport (`usb_ncm`) is the WiFi UDP path over a CDC-NCM link with fixed
