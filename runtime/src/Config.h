@@ -53,7 +53,7 @@ struct ConfigValues
     std::string encoderHelperMode = "auto";
     std::string encoderHelperPath; // empty = sibling of the runtime dylib
     std::string streamingTransport = "wifi"; // "wifi", "usb_adb", "usb_ncm"
-    // wifi_peer_to_peer: with transport "wifi" (or legacy "auto"), advertise a Bonjour
+    // wifi_peer_to_peer: with transport "wifi", advertise a Bonjour
     // _oxrsys-p2p._udp service that accepts a direct Wi-Fi peer-to-peer (AWDL) link and relays it
     // to the Wi-Fi server over loopback (see PeerToPeerBridge.h).
     bool wifiPeerToPeer = false;

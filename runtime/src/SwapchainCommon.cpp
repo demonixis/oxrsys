@@ -8,9 +8,9 @@
 #include <exception>
 
 Swapchain::Swapchain(const GraphicsContext& graphicsContext, const XrSwapchainCreateInfo* createInfo)
-    : device_(graphicsContext.metalDevice),
-      metalCommandQueue_(graphicsContext.metalCommandQueue),
-      graphicsApi_(graphicsContext.api)
+    : graphicsApi_(graphicsContext.api),
+      device_(graphicsContext.metalDevice),
+      metalCommandQueue_(graphicsContext.metalCommandQueue)
 {
 #ifdef XR_USE_GRAPHICS_API_METAL
     if (graphicsContext.api == GraphicsApi::Metal)

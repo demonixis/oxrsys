@@ -462,7 +462,8 @@ void Session::GetDebugUtilsLabels(std::vector<XrDebugUtilsLabelEXT>& labels, std
     {
         labelNames.push_back(activeLabel.labelName);
 
-        XrDebugUtilsLabelEXT label = {XR_TYPE_DEBUG_UTILS_LABEL_EXT};
+        XrDebugUtilsLabelEXT label = {};
+        label.type = XR_TYPE_DEBUG_UTILS_LABEL_EXT;
         label.labelName = labelNames.back().c_str();
         labels.push_back(label);
     }
@@ -1117,7 +1118,8 @@ void Session::AppendOverlayLayers(const XrFrameEndInfo& frameEndInfo, uint32_t p
         {
             continue;
         }
-        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+        XrSpaceLocation location = {};
+        location.type = XR_TYPE_SPACE_LOCATION;
         if (layerSpace->LocateSpace(projectionSpace, frameEndInfo.displayTime, &location) != XR_SUCCESS ||
             (location.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) == 0 ||
             (location.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0)

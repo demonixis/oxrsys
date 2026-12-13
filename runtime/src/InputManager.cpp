@@ -309,10 +309,17 @@ bool IsUnsetAimPose(const glm::vec3& pos, const glm::quat& rot)
     return zeroRotation || identityAtOrigin;
 }
 
+XrSpaceVelocity EmptySpaceVelocity()
+{
+    XrSpaceVelocity velocity = {};
+    velocity.type = XR_TYPE_SPACE_VELOCITY;
+    return velocity;
+}
+
 XrSpaceVelocity ReadTrackedVelocity(bool linearValid, bool angularValid,
                                     const float* linear, const float* angular)
 {
-    XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
+    XrSpaceVelocity velocity = EmptySpaceVelocity();
     if (linearValid && std::isfinite(linear[0]) && std::isfinite(linear[1]) && std::isfinite(linear[2]))
     {
         velocity.velocityFlags |= XR_SPACE_VELOCITY_LINEAR_VALID_BIT;
@@ -800,7 +807,7 @@ XrSpaceVelocity InputManager::GetHeadVelocity() const
     oxr::protocol::TrackingPacket packet = {};
     if (trackingReceiver_ == nullptr || !trackingReceiver_->GetFreshPose(packet))
     {
-        return {XR_TYPE_SPACE_VELOCITY};
+        return EmptySpaceVelocity();
     }
     return ReadTrackedVelocity(
         (packet.trackingFlags & oxr::protocol::TRACKING_FLAG_HEAD_LINEAR_VELOCITY_VALID) != 0,
@@ -1387,20 +1394,20 @@ XrSpaceVelocity InputManager::GetPoseVelocityForProfile(Hand hand, const std::st
         IsHandInteractionProfile(profilePath) ||
         (profilePath.empty() && IsHandTrackingActive(hand)))
     {
-        return {XR_TYPE_SPACE_VELOCITY};
+        return EmptySpaceVelocity();
     }
 
     oxr::protocol::TrackingPacket packet = {};
     if (trackingReceiver_ == nullptr || !trackingReceiver_->GetFreshPose(packet))
     {
-        return {XR_TYPE_SPACE_VELOCITY};
+        return EmptySpaceVelocity();
     }
     const uint32_t activeFlag = hand == Hand::Left
         ? oxr::protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE
         : oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE;
     if ((packet.trackingFlags & activeFlag) == 0)
     {
-        return {XR_TYPE_SPACE_VELOCITY};
+        return EmptySpaceVelocity();
     }
 
     const glm::vec3& pos = hand == Hand::Left ? leftControllerAimPos_ : rightControllerAimPos_;

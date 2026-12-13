@@ -80,7 +80,7 @@ sockaddr_in LoopbackAddress(uint16_t port)
     return address;
 }
 
-int OpenLoopbackSocket(uint16_t port)
+int OpenLoopbackSocket(uint16_t port, bool logAddressInUseError = true)
 {
     int fd = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
     if (!oxrsys::runtime_socket::IsValid(fd))
@@ -99,8 +99,12 @@ int OpenLoopbackSocket(uint16_t port)
     const sockaddr_in address = LoopbackAddress(port);
     if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) < 0)
     {
-        spdlog::error("PeerToPeerBridge: cannot bind a loopback socket to 127.0.0.1:{}: {}", port,
-                      std::strerror(errno));
+        const int err = errno;
+        if (err != EADDRINUSE || logAddressInUseError)
+        {
+            spdlog::error("PeerToPeerBridge: cannot bind a loopback socket to 127.0.0.1:{}: {}",
+                          port, std::strerror(err));
+        }
         oxrsys::runtime_socket::Close(fd);
         return -1;
     }
@@ -133,6 +137,10 @@ struct PeerToPeerBridge::State
     // The relayed connection and its loopback sockets.
     nw_connection_t connection = nullptr;
     bool connectionReady = false;
+    uint64_t connectionGeneration = 0;
+    uint32_t pendingVideoSocketCloses = 0;
+    nw_connection_t pendingConnection = nullptr;
+    uint64_t pendingConnectionGeneration = 0;
     int controlSocket = -1;  // 127.0.0.1:0, the client's control address the server sees
     uint16_t controlPort = 0; // Bound local port of controlSocket (host byte order)
     int trackingSocket = -1; // 127.0.0.1:0, the tracking source address the server sees
@@ -158,6 +166,24 @@ namespace
 
 using BridgeState = std::shared_ptr<PeerToPeerBridge::State>;
 
+constexpr int kLoopbackOpenAttempts = 25;
+constexpr int64_t kLoopbackOpenRetryNs = 20 * NSEC_PER_MSEC;
+
+void OpenLink(const BridgeState& state, nw_connection_t connection, uint64_t generation,
+              int attemptsLeft);
+
+void CancelPendingConnection(const BridgeState& state)
+{
+    if (state->pendingConnection == nullptr)
+    {
+        return;
+    }
+    nw_connection_cancel(state->pendingConnection);
+    nw_release(state->pendingConnection);
+    state->pendingConnection = nullptr;
+    state->pendingConnectionGeneration = 0;
+}
+
 void CloseLink(const BridgeState& state)
 {
     if (state->connection == nullptr)
@@ -165,17 +191,27 @@ void CloseLink(const BridgeState& state)
         return;
     }
     // The read sources close their sockets in their cancel handlers.
-    dispatch_source_cancel(state->controlSource);
-    dispatch_release(state->controlSource);
-    state->controlSource = nullptr;
+    if (state->controlSource != nullptr)
+    {
+        dispatch_source_cancel(state->controlSource);
+        dispatch_release(state->controlSource);
+        state->controlSource = nullptr;
+    }
     state->controlSocket = -1;
     state->controlPort = 0;
-    dispatch_source_cancel(state->videoSource);
-    dispatch_release(state->videoSource);
-    state->videoSource = nullptr;
+    if (state->videoSource != nullptr)
+    {
+        state->pendingVideoSocketCloses++;
+        dispatch_source_cancel(state->videoSource);
+        dispatch_release(state->videoSource);
+        state->videoSource = nullptr;
+    }
     state->videoSocket = -1;
-    close(state->trackingSocket);
-    state->trackingSocket = -1;
+    if (state->trackingSocket >= 0)
+    {
+        close(state->trackingSocket);
+        state->trackingSocket = -1;
+    }
     nw_connection_cancel(state->connection);
     nw_release(state->connection);
     state->connection = nullptr;
@@ -217,6 +253,11 @@ void RelaySocketToHeadset(const BridgeState& state, int fd, Channel channel)
     for (int count = 0; count < kMaxDatagramsPerReadEvent; ++count)
     {
         auto* frame = static_cast<uint8_t*>(malloc(oxrsys::peer_to_peer::kTagSize + kMaxDatagramSize));
+        if (frame == nullptr)
+        {
+            state->dropsOut++;
+            return;
+        }
         iovec vector = {frame + oxrsys::peer_to_peer::kTagSize, kMaxDatagramSize};
         msghdr message = {};
         message.msg_iov = &vector;
@@ -227,7 +268,7 @@ void RelaySocketToHeadset(const BridgeState& state, int fd, Channel channel)
             free(frame);
             return;
         }
-        if ((message.msg_flags & MSG_TRUNC) != 0)
+        if (received == 0 || (message.msg_flags & MSG_TRUNC) != 0)
         {
             free(frame);
             state->dropsOut++;
@@ -246,6 +287,22 @@ dispatch_source_t CreateReadSource(const BridgeState& state, int fd, Channel cha
     });
     dispatch_source_set_cancel_handler(source, ^{
         close(fd);
+        if (channel != Channel::Video)
+        {
+            return;
+        }
+        if (state->pendingVideoSocketCloses > 0)
+        {
+            state->pendingVideoSocketCloses--;
+        }
+        if (state->pendingVideoSocketCloses == 0 && state->pendingConnection != nullptr)
+        {
+            nw_connection_t pendingConnection = state->pendingConnection;
+            const uint64_t pendingGeneration = state->pendingConnectionGeneration;
+            state->pendingConnection = nullptr;
+            state->pendingConnectionGeneration = 0;
+            OpenLink(state, pendingConnection, pendingGeneration, kLoopbackOpenAttempts);
+        }
     });
     dispatch_resume(source);
     return source;
@@ -342,7 +399,10 @@ void HandleConnectionState(const BridgeState& state, nw_connection_t connection,
             spdlog::info("PeerToPeerBridge: connection ready on {}", interfaceName);
             RuntimeStatus::SetPeerToPeerLink("connected:" + interfaceName);
             ReceiveFromHeadset(state, connection);
-            state->onLinkReady();
+            if (state->onLinkReady)
+            {
+                state->onLinkReady();
+            }
             return;
         }
         case nw_connection_state_waiting:
@@ -367,44 +427,52 @@ void HandleConnectionState(const BridgeState& state, nw_connection_t connection,
     }
 }
 
-constexpr int kLoopbackOpenAttempts = 25;
-constexpr int64_t kLoopbackOpenRetryNs = 20 * NSEC_PER_MSEC;
-
-void OpenLink(const BridgeState& state, nw_connection_t connection, int attemptsLeft);
-
 void HandleNewConnection(const BridgeState& state, nw_connection_t connection)
 {
     nw_endpoint_t remote = nw_connection_copy_endpoint(connection);
     char* remoteDescription = nw_endpoint_copy_address_string(remote);
+    const bool replacing = state->connection != nullptr || state->pendingConnection != nullptr;
     spdlog::info("PeerToPeerBridge: accepted a connection from {}{}",
                  remoteDescription != nullptr ? remoteDescription : "an unknown peer",
-                 state->connection != nullptr ? ", replacing the previous one" : "");
+                 replacing ? ", replacing the previous one" : "");
     free(remoteDescription);
     nw_release(remote);
+    const uint64_t generation = ++state->connectionGeneration;
+    CancelPendingConnection(state);
     CloseLink(state);
     if (state->listener != nullptr)
     {
         RuntimeStatus::SetPeerToPeerLink("advertising");
     }
     nw_retain(connection);
-    OpenLink(state, connection, kLoopbackOpenAttempts);
+    if (state->pendingVideoSocketCloses > 0)
+    {
+        // Wait for the replaced video read source's cancel handler to close 127.0.0.1:9944 before
+        // binding the replacement so normal reconnects do not hit transient EADDRINUSE.
+        state->pendingConnection = connection;
+        state->pendingConnectionGeneration = generation;
+        return;
+    }
+    OpenLink(state, connection, generation, kLoopbackOpenAttempts);
 }
 
-// A replaced link's sockets close in their read sources' cancel handlers, which run later on the
-// bridge queue, so the video port can still be bound for a moment: retry before refusing.
-// Takes over the caller's retain of connection.
-void OpenLink(const BridgeState& state, nw_connection_t connection, int attemptsLeft)
+// A previous bridge instance's video socket may still be closing asynchronously, so retry bind
+// briefly before refusing. Takes over the caller's retain of connection.
+void OpenLink(const BridgeState& state, nw_connection_t connection, uint64_t generation,
+              int attemptsLeft)
 {
-    if (state->listener == nullptr || state->connection != nullptr)
+    if (state->listener == nullptr || state->connection != nullptr ||
+        state->connectionGeneration != generation)
     {
         // Stopped, or a newer connection arrived while this one waited.
         nw_connection_cancel(connection);
         nw_release(connection);
         return;
     }
-    const int controlSocket = OpenLoopbackSocket(0);
-    const int trackingSocket = OpenLoopbackSocket(0);
-    const int videoSocket = OpenLoopbackSocket(oxr::protocol::VIDEO_PORT);
+    const bool finalAttempt = attemptsLeft <= 1;
+    const int controlSocket = OpenLoopbackSocket(0, finalAttempt);
+    const int trackingSocket = OpenLoopbackSocket(0, finalAttempt);
+    const int videoSocket = OpenLoopbackSocket(oxr::protocol::VIDEO_PORT, finalAttempt);
     if (controlSocket < 0 || trackingSocket < 0 || videoSocket < 0)
     {
         for (const int fd : {controlSocket, trackingSocket, videoSocket})
@@ -414,10 +482,10 @@ void OpenLink(const BridgeState& state, nw_connection_t connection, int attempts
                 close(fd);
             }
         }
-        if (attemptsLeft > 1)
+        if (!finalAttempt)
         {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kLoopbackOpenRetryNs), state->queue, ^{
-                OpenLink(state, connection, attemptsLeft - 1);
+                OpenLink(state, connection, generation, attemptsLeft - 1);
             });
             return;
         }
@@ -473,7 +541,7 @@ void LogCounters(const BridgeState& state)
 
 } // namespace
 
-PeerToPeerBridge::PeerToPeerBridge() : state_(std::make_shared<State>()) {}
+PeerToPeerBridge::PeerToPeerBridge() = default;
 
 PeerToPeerBridge::~PeerToPeerBridge()
 {
@@ -482,12 +550,15 @@ PeerToPeerBridge::~PeerToPeerBridge()
 
 bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
 {
-    if (state_->queue != nullptr)
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     {
-        return true;
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        if (state_ != nullptr)
+        {
+            return true;
+        }
     }
 
-    state_->onLinkReady = std::move(onLinkReady);
     nw_parameters_t parameters = nw_parameters_create_secure_udp(
         NW_PARAMETERS_DISABLE_PROTOCOL, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_parameters_set_include_peer_to_peer(parameters, true);
@@ -506,8 +577,13 @@ bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
 
     dispatch_queue_attr_t attributes = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    state_->queue = dispatch_queue_create("com.oxrsys.runtime.peer-to-peer", attributes);
-    const BridgeState state = state_;
+    const BridgeState state = std::make_shared<State>();
+    state->onLinkReady = std::move(onLinkReady);
+    state->queue = dispatch_queue_create("com.oxrsys.runtime.peer-to-peer", attributes);
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        state_ = state;
+    }
     dispatch_sync(state->queue, ^{
         state->listener = listener;
         nw_listener_set_queue(listener, state->queue);
@@ -543,6 +619,10 @@ bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
             });
         nw_listener_set_advertised_endpoint_changed_handler(
             listener, ^(nw_endpoint_t endpoint, bool added) {
+                if (state->listener != listener)
+                {
+                    return;
+                }
                 const char* name = nw_endpoint_get_bonjour_service_name(endpoint);
                 spdlog::info("PeerToPeerBridge: {} Bonjour service '{}' type {}",
                              added ? "advertising" : "stopped advertising",
@@ -574,24 +654,37 @@ bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
 
 void PeerToPeerBridge::Stop()
 {
-    if (state_->queue == nullptr)
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    BridgeState state;
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        state = std::move(state_);
+    }
+    if (state == nullptr)
     {
         return;
     }
-    const BridgeState state = state_;
     dispatch_sync(state->queue, ^{
         // Relay what the server has already sent, such as a ServerDisconnect, before the link closes.
         if (state->controlSocket >= 0)
         {
             RelaySocketToHeadset(state, state->controlSocket, Channel::Control);
         }
+        state->connectionGeneration++;
+        CancelPendingConnection(state);
         CloseLink(state);
-        nw_listener_cancel(state->listener);
-        nw_release(state->listener);
-        state->listener = nullptr;
-        dispatch_source_cancel(state->counterTimer);
-        dispatch_release(state->counterTimer);
-        state->counterTimer = nullptr;
+        if (state->listener != nullptr)
+        {
+            nw_listener_cancel(state->listener);
+            nw_release(state->listener);
+            state->listener = nullptr;
+        }
+        if (state->counterTimer != nullptr)
+        {
+            dispatch_source_cancel(state->counterTimer);
+            dispatch_release(state->counterTimer);
+            state->counterTimer = nullptr;
+        }
     });
     dispatch_release(state->queue);
     state->queue = nullptr;
@@ -601,6 +694,15 @@ void PeerToPeerBridge::Stop()
 
 PeerToPeerBridge::ActiveLinkInfo PeerToPeerBridge::GetActiveLinkInfo() const
 {
-    std::lock_guard<std::mutex> lock(state_->activeLinkMutex);
-    return state_->activeLink;
+    BridgeState state;
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex_);
+        state = state_;
+    }
+    if (state == nullptr)
+    {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(state->activeLinkMutex);
+    return state->activeLink;
 }

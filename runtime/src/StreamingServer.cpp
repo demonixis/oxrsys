@@ -78,11 +78,6 @@ int64_t SteadyClockNowNs()
         Clock::now().time_since_epoch()).count();
 }
 
-double ToMilliseconds(Clock::duration duration)
-{
-    return std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(duration).count();
-}
-
 size_t BoundedStringLength(const char* value, size_t capacity)
 {
     size_t length = 0;
@@ -675,6 +670,21 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
     clientUsesPeerToPeer_.store(false);
     activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     frameIndex_.store(0, std::memory_order_relaxed);
+    requestKeyframeTotalForAbr_.store(0);
+    videoSendDroppedFramesTotalForAbr_.store(0);
+    encoderDroppedFramesTotalForAbr_.store(0);
+    submittedFramesTotalForAbr_.store(0);
+    videoUdpRetransmittedPackets_.store(0);
+    videoUdpRetransmittedPacketsTotalForAbr_.store(0);
+    {
+        std::lock_guard<std::mutex> abrLock(abrMutex_);
+        lastKeyframeRequestCountForAbr_ = 0;
+        lastVideoSendDroppedFrameCountForAbr_ = 0;
+        lastEncoderDroppedFrameCountForAbr_ = 0;
+        lastUdpRetransmitsForAbr_ = 0;
+        lastSubmittedFrameCountForAbr_ = 0;
+        lastAbrReportTimeNs_ = 0;
+    }
     ResetKeyframeRequests();
     {
         std::lock_guard<std::mutex> lock(clientMutex_);
@@ -2249,6 +2259,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
                 submittedFramesTotalForAbr_.store(0);
+                videoUdpRetransmittedPacketsTotalForAbr_.store(0);
                 {
                     std::lock_guard<std::mutex> streamConfigLock(streamConfigMutex_);
                     ResetPendingStreamConfigLocked();
@@ -2293,7 +2304,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
                     lastKeyframeRequestCountForAbr_ = 0;
                     lastVideoSendDroppedFrameCountForAbr_ = 0;
                     lastEncoderDroppedFrameCountForAbr_ = 0;
-                    lastUdpRetransmitsForAbr_ = videoUdpRetransmittedPackets_.load();
+                    lastUdpRetransmitsForAbr_ = 0;
                     lastSubmittedFrameCountForAbr_ = 0;
                     lastAbrReportTimeNs_ = 0;
                     abrController_.Reset(sessionConfig.abrMode,
@@ -2609,6 +2620,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                 videoSendDroppedFramesTotalForAbr_.store(0);
                 encoderDroppedFramesTotalForAbr_.store(0);
                 submittedFramesTotalForAbr_.store(0);
+                videoUdpRetransmittedPacketsTotalForAbr_.store(0);
                 {
                     std::lock_guard<std::mutex> streamConfigLock(streamConfigMutex_);
                     ResetPendingStreamConfigLocked();
@@ -2653,7 +2665,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                     lastKeyframeRequestCountForAbr_ = 0;
                     lastVideoSendDroppedFrameCountForAbr_ = 0;
                     lastEncoderDroppedFrameCountForAbr_ = 0;
-                    lastUdpRetransmitsForAbr_ = videoUdpRetransmittedPackets_.load();
+                    lastUdpRetransmitsForAbr_ = 0;
                     lastSubmittedFrameCountForAbr_ = 0;
                     lastAbrReportTimeNs_ = 0;
                     abrController_.Reset(sessionConfig.abrMode,
@@ -2797,6 +2809,10 @@ void StreamingServer::ResetFailedConnectLocked()
         packetDispatchState_->videoSocket = videoSocket_;
         packetDispatchState_->videoUsesTcp = false;
     }
+    clientFoveatedEncodingActive_.store(false);
+    tenBitEncodingRequested_.store(false);
+    tenBitEncodingActive_.store(false);
+    packedAlphaActive_.store(false);
     clientSupportsControlReplies_.store(false);
     clientSupportsFoveatedEncoding_.store(false);
     clientSupportsFoveationEyeCenter_.store(false);
@@ -2804,8 +2820,30 @@ void StreamingServer::ResetFailedConnectLocked()
     clientSupportsMixedRealityPassthrough_.store(false);
     clientSupportsMixedRealityAlpha_.store(false);
     clientSupportsSpatialEntity_.store(false);
+    lastVideoSentNs_.store(0);
     appSubmittedAlphaBlendFrame_.store(false);
+    activeVideoCodec_.store(oxr::protocol::VideoCodec::H265);
     targetRefreshRateHz_.store(refreshRateHz_);
+    SetActiveSessionConfig({});
+    {
+        std::lock_guard<std::mutex> abrLock(abrStateMutex_);
+        abrStateName_ = "stable";
+        abrProfileName_ = "bitrate_only";
+    }
+    requestKeyframeTotalForAbr_.store(0);
+    videoSendDroppedFramesTotalForAbr_.store(0);
+    encoderDroppedFramesTotalForAbr_.store(0);
+    submittedFramesTotalForAbr_.store(0);
+    videoUdpRetransmittedPacketsTotalForAbr_.store(0);
+    {
+        std::lock_guard<std::mutex> abrLock(abrMutex_);
+        lastKeyframeRequestCountForAbr_ = 0;
+        lastVideoSendDroppedFrameCountForAbr_ = 0;
+        lastEncoderDroppedFrameCountForAbr_ = 0;
+        lastUdpRetransmitsForAbr_ = 0;
+        lastSubmittedFrameCountForAbr_ = 0;
+        lastAbrReportTimeNs_ = 0;
+    }
     UpdatePredictionHorizon();
 
     if (!running_.load())
@@ -2948,6 +2986,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
         state_.compare_exchange_strong(previousState, State::Broadcasting);
     }
     clientSupportsControlReplies_.store(false);
+    lastVideoSentNs_.store(0);
     bool hadClient = false;
     bool wasUsbClient = false;
     {
@@ -3051,6 +3090,7 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
     videoSendDroppedFramesTotalForAbr_.store(0);
     encoderDroppedFramesTotalForAbr_.store(0);
     submittedFramesTotalForAbr_.store(0);
+    videoUdpRetransmittedPacketsTotalForAbr_.store(0);
     {
         std::lock_guard<std::mutex> abrLock(abrMutex_);
         lastKeyframeRequestCountForAbr_ = 0;
@@ -3124,7 +3164,7 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
             uint32_t newEncoderDrops =
                 encoderDroppedFrames - lastEncoderDroppedFrameCountForAbr_;
             lastEncoderDroppedFrameCountForAbr_ = encoderDroppedFrames;
-            const uint64_t udpRetransmits = videoUdpRetransmittedPackets_.load();
+            const uint64_t udpRetransmits = videoUdpRetransmittedPacketsTotalForAbr_.load();
             const uint32_t newUdpRetransmits = static_cast<uint32_t>(
                 udpRetransmits >= lastUdpRetransmitsForAbr_ ? udpRetransmits - lastUdpRetransmitsForAbr_ : 0);
             lastUdpRetransmitsForAbr_ = udpRetransmits;
@@ -4365,6 +4405,7 @@ void StreamingServer::HandleNackRequest(const oxr::protocol::NackRequest& reques
     if (retransmitted > 0)
     {
         videoUdpRetransmittedPackets_.fetch_add(retransmitted);
+        videoUdpRetransmittedPacketsTotalForAbr_.fetch_add(retransmitted);
         spdlog::info("StreamingServer: NACK retransmitted {}/{} packets for frame {}",
                       retransmitted, std::popcount(request.missingBitmask),
                       request.frameIndex);

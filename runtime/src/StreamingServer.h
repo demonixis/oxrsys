@@ -606,6 +606,7 @@ private:
     std::atomic<uint32_t> videoSendDroppedFramesTotalForAbr_{0};
     std::atomic<uint32_t> videoTcpSendFailures_{0};
     std::atomic<uint32_t> videoUdpRetransmittedPackets_{0};
+    std::atomic<uint64_t> videoUdpRetransmittedPacketsTotalForAbr_{0};
     // Packet pacing (send_pacing_ms): true while a frame newer than the one being
     // sent is queued, so the pacer sends the rest of the current frame at once.
     std::atomic<bool> videoSendNewerFrameQueued_{false};

@@ -1325,11 +1325,24 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     {
         spdlog::warn("VideoEncoder: HEVC Main10 failed to prepare ({}); downgrading to 8-bit Main",
                      prepareStatus);
-        VTSessionSetProperty(compressionSession,
+        const OSStatus downgradeStatus = VTSessionSetProperty(compressionSession,
             kVTCompressionPropertyKey_ProfileLevel,
             VideoToolboxProfileLevel(codec_, false));
-        inProcessTenBit = false;
-        VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+        if (downgradeStatus != noErr)
+        {
+            spdlog::warn("VideoEncoder: failed to set 8-bit Main profile after HEVC Main10 prepare failure ({})",
+                         downgradeStatus);
+        }
+        else
+        {
+            inProcessTenBit = false;
+            const OSStatus reprepareStatus = VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+            if (reprepareStatus != noErr)
+            {
+                spdlog::warn("VideoEncoder: failed to re-prepare downgraded 8-bit Main HEVC session ({})",
+                             reprepareStatus);
+            }
+        }
     }
     {
         std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
@@ -1345,10 +1358,25 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         if (inProcessTenBit && !sessionUsesHardware)
         {
             spdlog::warn("VideoEncoder: HEVC Main10 session fell back to software; downgrading to 8-bit Main");
-            VTSessionSetProperty(compressionSession,
+            const OSStatus downgradeStatus = VTSessionSetProperty(compressionSession,
                 kVTCompressionPropertyKey_ProfileLevel,
                 VideoToolboxProfileLevel(codec_, false));
-            inProcessTenBit = false;
+            if (downgradeStatus != noErr)
+            {
+                spdlog::warn("VideoEncoder: failed to downgrade post-prepare software HEVC session to 8-bit Main ({})",
+                             downgradeStatus);
+            }
+            else
+            {
+                inProcessTenBit = false;
+                const OSStatus reprepareStatus =
+                    VTCompressionSessionPrepareToEncodeFrames(compressionSession);
+                if (reprepareStatus != noErr)
+                {
+                    spdlog::warn("VideoEncoder: failed to re-prepare downgraded 8-bit Main HEVC session ({})",
+                                 reprepareStatus);
+                }
+            }
         }
         inProcessTenBitActive_.store(inProcessTenBit, std::memory_order_release);
         if (sessionUsesHardware)

@@ -5,9 +5,10 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
-// Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi" or "auto".
+// Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi".
 //
 // A Network.framework UDP listener that includes peer-to-peer interfaces advertises the Bonjour
 // service _oxrsys-p2p._udp under the Mac's computer name. One headset connection is relayed at a
@@ -48,5 +49,7 @@ public:
     struct State;
 
 private:
+    std::mutex lifecycleMutex_;
+    mutable std::mutex stateMutex_;
     std::shared_ptr<State> state_;
 };

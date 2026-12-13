@@ -182,14 +182,15 @@ TEST_CASE("Wired USB Ethernet subnets and UDP transport classification distingui
     CHECK_FALSE(IsVisionProClientName(""));
 }
 
-TEST_CASE("Wi-Fi peer-to-peer is available in automatic and Wi-Fi transport modes", "[streaming][transport]")
+TEST_CASE("Wi-Fi peer-to-peer is available only in Wi-Fi transport mode", "[streaming][transport]")
 {
     using oxrsys::streaming_transport::AllowsPeerToPeer;
 
-    CHECK(AllowsPeerToPeer("auto"));
     CHECK(AllowsPeerToPeer("wifi"));
+    CHECK_FALSE(AllowsPeerToPeer("auto"));
     CHECK_FALSE(AllowsPeerToPeer("usb_adb"));
     CHECK_FALSE(AllowsPeerToPeer("usb_ncm"));
+    CHECK_FALSE(AllowsPeerToPeer(""));
 }
 
 namespace

@@ -26,13 +26,6 @@ constexpr uint32_t SERVER_ANNOUNCE_BASE_SIZE = 92;
 constexpr uint32_t CLIENT_CONNECT_BASE_SIZE = 80;
 constexpr uint32_t LATENCY_REPORT_BASE_SIZE = 20;
 
-enum class StreamingTransport : uint8_t
-{
-    Auto = 0,
-    Wifi = 1,
-    UsbAdb = 2,
-};
-
 // ─── TCP Framing (USB ADB reverse transport) ─────────────────────────────────
 
 constexpr uint32_t TCP_RECORD_MAGIC = 0x4f585255; // "OXRU", little-endian on supported targets

@@ -67,7 +67,7 @@ inline TransportListenerPolicy ResolveTransportListeners(std::string_view transp
 
 inline bool AllowsPeerToPeer(std::string_view transport)
 {
-    return transport == "wifi" || transport == "auto";
+    return transport == "wifi";
 }
 
 inline bool UsbAdbTcpListenersReady(bool controlReady,

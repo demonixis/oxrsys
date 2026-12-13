@@ -545,7 +545,7 @@ static void ResolveDebugUtilsSessionLabels(
         }
     }
 
-    resolvedSessionLabels.resize(resolvedSessionLabelNames.size(), {XR_TYPE_DEBUG_UTILS_LABEL_EXT});
+    resolvedSessionLabels.resize(resolvedSessionLabelNames.size());
     for (size_t i = 0; i < resolvedSessionLabels.size(); ++i)
     {
         resolvedSessionLabels[i].type = XR_TYPE_DEBUG_UTILS_LABEL_EXT;
@@ -1420,8 +1420,10 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrLocateSpaces(
             return XR_ERROR_HANDLE_INVALID;
         }
 
-        XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
-        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+        XrSpaceVelocity velocity = {};
+        velocity.type = XR_TYPE_SPACE_VELOCITY;
+        XrSpaceLocation location = {};
+        location.type = XR_TYPE_SPACE_LOCATION;
         location.next = velocities != nullptr ? &velocity : nullptr;
         XrResult result = space->LocateSpace(baseSpace, locateInfo->time, &location);
         if (XR_FAILED(result))
@@ -3370,8 +3372,8 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrSubmitDebugUtilsMessageEXT(
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
-    XrDebugUtilsMessengerCallbackDataEXT resolvedCallbackData = {
-        XR_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT};
+    XrDebugUtilsMessengerCallbackDataEXT resolvedCallbackData = {};
+    resolvedCallbackData.type = XR_TYPE_DEBUG_UTILS_MESSENGER_CALLBACK_DATA_EXT;
     std::vector<XrDebugUtilsObjectNameInfoEXT> resolvedObjects;
     std::vector<std::string> resolvedObjectNames;
     std::vector<XrDebugUtilsLabelEXT> resolvedSessionLabels;
