@@ -17,6 +17,7 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<ServerAnnounce>.size, 152)
         XCTAssertEqual(MemoryLayout<ServerAnnounce>.offset(of: \.serverFeatures), OXRProtocol.serverAnnounceBaseSize)
         XCTAssertEqual(MemoryLayout<ServerAnnounce>.offset(of: \.spatialPort), 144)
+        XCTAssertEqual(MemoryLayout<ServerAnnounce>.offset(of: \.clientSharpeningPercent), 148)
         XCTAssertEqual(MemoryLayout<ClientConnect>.size, 96)
         XCTAssertEqual(MemoryLayout<ClientConnect>.offset(of: \.clientCapabilities), OXRProtocol.clientConnectBaseSize)
         XCTAssertEqual(MemoryLayout<ClientConnect>.offset(of: \.supportedCodecs), 88)
@@ -38,13 +39,32 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(ConnectResultCode.busy.rawValue, 1)
         XCTAssertEqual(ConnectResultCode.encoderFailed.rawValue, 2)
         XCTAssertEqual(ServerFeatureFlags.streamReconfigure, 0x00000010)
+        XCTAssertEqual(ServerFeatureFlags.foveationEyeCenter, 0x00000400)
         XCTAssertEqual(ClientCapabilityFlags.streamReconfigure, 0x00000010)
         XCTAssertEqual(ClientCapabilityFlags.tenBitEncoding, 0x00000400)
+        XCTAssertEqual(ClientCapabilityFlags.foveationEyeCenter, 0x00000800)
         XCTAssertEqual(VideoCodec.h264.rawValue, 1)
         XCTAssertEqual(ClientCodecCapability.h265, 0x00000001)
         XCTAssertEqual(ClientCodecCapability.h264, 0x00000002)
         XCTAssertEqual(ClientConnect().preferredCodec, VideoCodec.h265.rawValue)
         XCTAssertEqual(ClientConnect().maxBitrateMbps, OXRProtocol.clientMaxBitrateUseServerConfig)
+    }
+
+    func testClientConnectSetDeviceNameZeroesEntireBuffer() {
+        var connect = ClientConnect()
+        connect.setDeviceName("Apple Vision Pro Developer Strap")
+        connect.setDeviceName("Short")
+
+        let bytes = withUnsafeBytes(of: connect.deviceName) { Array($0) }
+        XCTAssertEqual(bytes.count, 64)
+        XCTAssertEqual(Array(bytes.prefix(5)), Array("Short".utf8))
+        XCTAssertTrue(bytes.dropFirst(5).allSatisfy { $0 == 0 })
+
+        let longName = String(repeating: "A", count: 80)
+        connect.setDeviceName(longName)
+        let truncated = withUnsafeBytes(of: connect.deviceName) { Array($0) }
+        XCTAssertTrue(truncated.prefix(63).allSatisfy { $0 == UInt8(ascii: "A") })
+        XCTAssertEqual(truncated[63], 0)
     }
 
     func testHapticsCommandDecodesFromTheServerDatagram() {
@@ -152,6 +172,16 @@ final class ProtocolLayoutTests: XCTestCase {
     }
 
     func testDiscoveryProbesImmediatelyWhenARouteBecomesReady() throws {
+        try checkDiscoveryProbeRetries(addAfterStarting: false, announceReadyAfterFirstProbe: true)
+    }
+
+    func testDiscoveryStopAndImmediateRestartFindsServer() throws {
+        let client = DiscoveryClient()
+        for _ in 0..<3 {
+            client.start(probeHosts: ["127.0.0.1"]) { _ in }
+            Thread.sleep(forTimeInterval: 0.01)
+            client.stop()
+        }
         try checkDiscoveryProbeRetries(addAfterStarting: false, announceReadyAfterFirstProbe: true)
     }
 

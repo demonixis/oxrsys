@@ -4,10 +4,62 @@
 
 import CoreMedia
 import CoreVideo
+import Foundation
 import Observation
 import simd
 import SwiftUI
 import OXRSysStreaming
+
+private final class KeyframeRecoveryState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var consecutiveDecodeErrors = 0
+    private var lastKeyframeRequestTime: UInt64 = 0
+
+    func reset() {
+        lock.lock()
+        consecutiveDecodeErrors = 0
+        lastKeyframeRequestTime = 0
+        lock.unlock()
+    }
+
+    func noteDecodedFrame() {
+        lock.lock()
+        consecutiveDecodeErrors = 0
+        lock.unlock()
+    }
+
+    func shouldRequestKeyframe(now: UInt64, threshold: Int, cooldownNs: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        consecutiveDecodeErrors += 1
+        guard consecutiveDecodeErrors >= threshold else {
+            return false
+        }
+
+        guard lastKeyframeRequestTime == 0 ||
+                (now >= lastKeyframeRequestTime && now - lastKeyframeRequestTime > cooldownNs) else {
+            return false
+        }
+
+        lastKeyframeRequestTime = now
+        consecutiveDecodeErrors = 0
+        return true
+    }
+
+    func shouldRequestKeyframeNow(now: UInt64, cooldownNs: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard lastKeyframeRequestTime == 0 ||
+                (now >= lastKeyframeRequestTime && now - lastKeyframeRequestTime > cooldownNs) else {
+            return false
+        }
+
+        lastKeyframeRequestTime = now
+        return true
+    }
+}
 
 @Observable
 final class SimulatorModel {
@@ -82,8 +134,7 @@ final class SimulatorModel {
     private var trackingSource: DispatchSourceTimer?
     private var lastTrackingTimeNs: Int64 = 0
 
-    private var consecutiveDecodeErrors: Int = 0
-    private var lastKeyframeRequestTime: UInt64 = 0
+    private let keyframeRecoveryState = KeyframeRecoveryState()
     private var lastObservedDroppedFrames: UInt32 = 0
     private let keyframeErrorThreshold = 3
     private let keyframeRequestCooldownNs: UInt64 = 1_000_000_000
@@ -178,14 +229,20 @@ final class SimulatorModel {
         state = .connecting
         statusText = "Connecting to \(server.name)..."
 
+        keyframeRecoveryState.reset()
+        lastObservedDroppedFrames = 0
+        let refreshRateHz = refreshRate
+        let keyframeErrorThreshold = keyframeErrorThreshold
+        let keyframeRequestCooldownNs = keyframeRequestCooldownNs
+
         decoder.configure { [weak self] pixelBuffer, presentationTime in
             guard let self else { return }
-            self.consecutiveDecodeErrors = 0
+            self.keyframeRecoveryState.noteDecodedFrame()
             self.renderer?.submitFrame(pixelBuffer)
             self.latencyReporter.noteFrameDecoded(
                 presentationTimeNs: Self.nanoseconds(from: presentationTime),
                 decodeTimeNs: VideoReceiver.monotonicNs(),
-                refreshRateHz: self.refreshRate,
+                refreshRateHz: refreshRateHz,
                 controlChannel: self.controlChannel
             )
             Task { @MainActor [weak self] in
@@ -196,18 +253,16 @@ final class SimulatorModel {
 
         decoder.onDecodeError = { [weak self] in
             guard let self else { return }
-            self.consecutiveDecodeErrors += 1
-            if self.consecutiveDecodeErrors >= self.keyframeErrorThreshold {
-                let now = VideoReceiver.monotonicNs()
-                let elapsed = UInt64(now) - self.lastKeyframeRequestTime
-                if elapsed > self.keyframeRequestCooldownNs {
-                    self.lastKeyframeRequestTime = UInt64(now)
-                    self.consecutiveDecodeErrors = 0
-                    self.controlChannel.requestKeyframe(
-                        reason: KeyframeReason.decodeStall.rawValue
-                    )
-                    print("[Viewer] Requested keyframe after decode errors")
-                }
+            let now = UInt64(max(0, VideoReceiver.monotonicNs()))
+            if self.keyframeRecoveryState.shouldRequestKeyframe(
+                now: now,
+                threshold: keyframeErrorThreshold,
+                cooldownNs: keyframeRequestCooldownNs
+            ) {
+                self.controlChannel.requestKeyframe(
+                    reason: KeyframeReason.decodeStall.rawValue
+                )
+                print("[Viewer] Requested keyframe after decode errors")
             }
         }
 
@@ -253,6 +308,8 @@ final class SimulatorModel {
         decoder.invalidate()
         discovery.stop()
         latencyReporter.reset()
+        keyframeRecoveryState.reset()
+        lastObservedDroppedFrames = 0
 
         state = .disconnected
         discoveredServer = nil
@@ -473,9 +530,11 @@ final class SimulatorModel {
 
         let currentDropped = videoReceiver.framesDropped
         if currentDropped > lastObservedDroppedFrames {
-            let nowMono = UInt64(now)
-            if nowMono - lastKeyframeRequestTime > keyframeRequestCooldownNs {
-                lastKeyframeRequestTime = nowMono
+            let nowMono = UInt64(max(0, now))
+            if keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: nowMono,
+                cooldownNs: keyframeRequestCooldownNs
+            ) {
                 controlChannel.requestKeyframe(
                     reason: KeyframeReason.frameLoss.rawValue,
                     detail: UInt32(currentDropped - lastObservedDroppedFrames)
@@ -488,9 +547,11 @@ final class SimulatorModel {
         if lastPacket > 0 && framesDecoded > 0 {
             let stallMs = Double(now - lastPacket) / 1_000_000.0
             if stallMs > 2000.0 {
-                let nowMono = UInt64(now)
-                if nowMono - lastKeyframeRequestTime > keyframeRequestCooldownNs {
-                    lastKeyframeRequestTime = nowMono
+                let nowMono = UInt64(max(0, now))
+                if keyframeRecoveryState.shouldRequestKeyframeNow(
+                    now: nowMono,
+                    cooldownNs: keyframeRequestCooldownNs
+                ) {
                     controlChannel.requestKeyframe(
                         reason: KeyframeReason.decodeStall.rawValue,
                         detail: UInt32(stallMs)

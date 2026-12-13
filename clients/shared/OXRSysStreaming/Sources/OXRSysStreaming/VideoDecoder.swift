@@ -45,6 +45,10 @@ public final class VideoDecoder: @unchecked Sendable {
 
     public init() {}
 
+    deinit {
+        invalidate()
+    }
+
     /// Requests a 10-bit VideoToolbox output surface when the decoded HEVC stream is >8-bit
     /// (e.g. Main10). 8-bit HEVC Main and H.264 streams remain on the standard 8-bit output path.
     public func setPrefer10Bit(_ value: Bool) {
@@ -215,7 +219,10 @@ public final class VideoDecoder: @unchecked Sendable {
             paramSetsReady = false
             return (true, old)
         }
-        guard shouldRebuild else { return }
+        guard shouldRebuild else {
+            invokeDecodeErrorCallback()
+            return
+        }
 
         print("[VideoDecoder/\(codec.logName)] Decompression session invalid (\(status)); rebuilding")
         if let oldSession {
@@ -504,6 +511,8 @@ public final class VideoDecoder: @unchecked Sendable {
             }
             if Self.isSessionFatal(decStatus) {
                 rebuildSessionAfterFatalError(codec: codec, status: decStatus)
+            } else {
+                invokeDecodeErrorCallback()
             }
         } else if sliceNumber <= 3 || sliceNumber % 200 == 0 {
             print("[VideoDecoder/\(codec.logName)] Decoded slice #\(sliceNumber) - NAL type \(nalType), \(nalUnit.count) bytes")
@@ -700,6 +709,18 @@ public final class VideoDecoder: @unchecked Sendable {
         return String((first >> 1) & 0x3F)
     }
 
+    func recordAsyncDecodeError(status: OSStatus) {
+        let (errorCount, codec, callback) = locked { () -> (Int, VideoCodec, (@Sendable () -> Void)?) in
+            decodeErrorCount += 1
+            awaitingKeyframe = true
+            return (decodeErrorCount, activeCodec, onDecodeErrorCallback)
+        }
+        if errorCount <= 5 || errorCount % 100 == 0 {
+            print("[VideoDecoder/\(codec.logName)] Async decode error: \(status) (error #\(errorCount))")
+        }
+        callback?()
+    }
+
     fileprivate func invokeDecodeErrorCallback() {
         // Enter recovery: drop inter slices until a keyframe so corruption can't propagate.
         let callback = locked { () -> (@Sendable () -> Void)? in
@@ -751,7 +772,7 @@ private func decompressionCallback(
 
     guard status == noErr, let pixelBuffer = imageBuffer else {
         if status != noErr {
-            decoder.invokeDecodeErrorCallback()
+            decoder.recordAsyncDecodeError(status: status)
         }
         return
     }

@@ -109,6 +109,7 @@ public struct ServerFeatureFlags {
     public static let depthOcclusion: UInt32 = 0x00000080
     public static let spatialEntity: UInt32 = 0x00000100
     public static let sceneCapture: UInt32 = 0x00000200
+    public static let foveationEyeCenter: UInt32 = 0x00000400 // foveation centres follow each eye's forward direction
 }
 
 public struct ClientCapabilityFlags {
@@ -123,6 +124,7 @@ public struct ClientCapabilityFlags {
     public static let spatialEntity: UInt32 = 0x00000100
     public static let sceneCapture: UInt32 = 0x00000200
     public static let tenBitEncoding: UInt32 = 0x00000400
+    public static let foveationEyeCenter: UInt32 = 0x00000800 // decodes eye-centred foveation
     public static let controlReplies: UInt32 = 0x00001000 // handles StreamIdle and ConnectResult
 }
 
@@ -242,7 +244,7 @@ public struct ClientConnect: Sendable {
 
     public mutating func setDeviceName(_ name: String) {
         withUnsafeMutableBytes(of: &deviceName) { buf in
-            buf.storeBytes(of: 0, as: UInt8.self) // zero-fill
+            buf.initializeMemory(as: UInt8.self, repeating: 0)
             let bytes = Array(name.utf8.prefix(63))
             for (i, b) in bytes.enumerated() {
                 buf[i] = b

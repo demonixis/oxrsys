@@ -11,7 +11,7 @@ struct ContentView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.openWindow) private var openWindow
     @State private var networkAddresses: [InterfaceAddress] = []
-    @State private var nonEthernetInterfaces: Set<String> = []
+    @State private var nonEthernetInterfaces: Set<String>?
     @State private var focusRequestID = 0
     @State private var focusRequestedAt: Date?
     @State private var focusRequestFailed = false
@@ -172,7 +172,7 @@ struct ContentView: View {
     private var networkAddressDiagnostics: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Local IPv4 addresses")
+                Text("Wired / USB-Ethernet IPv4 addresses")
                     .font(.headline)
 
                 Spacer()
@@ -186,8 +186,12 @@ struct ContentView: View {
                 .accessibilityLabel("Refresh network addresses")
             }
 
-            if networkAddresses.isEmpty {
-                Text("No network addresses found")
+            if nonEthernetInterfaces == nil {
+                Text("Checking network interfaces…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if networkAddresses.isEmpty {
+                Text("No wired or USB-Ethernet addresses found")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -392,6 +396,10 @@ struct ContentView: View {
 
     /// Returns active non-loopback, non-wireless IPv4 interface addresses (such as USB-Ethernet).
     private func getAllInterfaceAddresses() -> [InterfaceAddress] {
+        guard let nonEthernetInterfaces else {
+            return []
+        }
+
         var addresses: [InterfaceAddress] = []
         var interfaceList: UnsafeMutablePointer<ifaddrs>?
 

@@ -24,7 +24,34 @@ public final class DiscoveryClient: @unchecked Sendable {
     private static let directDiscoveryAttempts = 3
     private static let directDiscoveryResolutionTimeout = DispatchTimeInterval.seconds(2)
     private static let directDiscoveryTimeoutMicroseconds: Int32 = 750_000
+    private static let directDiscoveryTimeoutMilliseconds: Int32 = 750
+    private static let discoveryPollTimeoutMilliseconds: Int32 = 250
     private static let probeIntervalNs: UInt64 = 1_000_000_000
+
+    private struct WakePipe {
+        let readFd: Int32
+        let writeFd: Int32
+
+        static func make() -> WakePipe {
+            var fds: [Int32] = [-1, -1]
+            guard Darwin.pipe(&fds) == 0 else {
+                return WakePipe(readFd: -1, writeFd: -1)
+            }
+            for fd in fds {
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                let flags = fcntl(fd, F_GETFL)
+                if flags >= 0 {
+                    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                }
+            }
+            return WakePipe(readFd: fds[0], writeFd: fds[1])
+        }
+
+        func closeAll() {
+            if readFd >= 0 { Darwin.close(readFd) }
+            if writeFd >= 0 { Darwin.close(writeFd) }
+        }
+    }
 
     private final class IPv4Resolution: @unchecked Sendable {
         private let result = OSAllocatedUnfairLock<sockaddr_in?>(initialState: nil)
@@ -42,6 +69,8 @@ public final class DiscoveryClient: @unchecked Sendable {
 
     private struct State {
         var socket: Int32 = -1
+        var wakeWriteFd: Int32 = -1
+        var workerDone: DispatchGroup?
         var running = false
         var generation: UInt64 = 0
         var additionalProbeHosts: Set<String> = []
@@ -100,9 +129,14 @@ public final class DiscoveryClient: @unchecked Sendable {
     /// only while it is waiting for a client, so probing continues until one does.
     public func start(probeHosts: [String] = [],
                       onServerFound: @escaping @Sendable (DiscoveredServer) -> Void) {
-        guard let generation = beginSearch() else { return }
+        guard let (generation, previousWorkerDone) = beginSearch() else { return }
 
         let thread = Thread { [self] in
+            if let previousWorkerDone {
+                _ = previousWorkerDone.wait(timeout: .now() + .milliseconds(50))
+                guard isRunning(generation: generation) else { return }
+            }
+
             let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else {
                 _ = finishPendingStart(generation: generation)
@@ -112,6 +146,7 @@ public final class DiscoveryClient: @unchecked Sendable {
 
             var yes: Int32 = 1
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
 
             var addr = sockaddr_in()
@@ -136,13 +171,20 @@ public final class DiscoveryClient: @unchecked Sendable {
             var tv = timeval(tv_sec: 0, tv_usec: 250_000)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
+            let wakePipe = WakePipe.make()
+            let workerDone = DispatchGroup()
+            workerDone.enter()
             let shouldContinue = state.withLock { state in
                 guard state.running, state.generation == generation else { return false }
                 state.socket = fd
+                state.wakeWriteFd = wakePipe.writeFd
+                state.workerDone = workerDone
                 return true
             }
             guard shouldContinue else {
                 close(fd)
+                wakePipe.closeAll()
+                workerDone.leave()
                 return
             }
             print("[Discovery] Listening on port \(OXRProtocol.discoveryPort)")
@@ -182,10 +224,17 @@ public final class DiscoveryClient: @unchecked Sendable {
                     }
                 }
 
+                guard Self.waitForReadable(
+                    fd: fd,
+                    wakeReadFd: wakePipe.readFd,
+                    timeoutMs: Self.discoveryPollTimeoutMilliseconds
+                ) else { continue }
+                guard isRunning(generation: generation) else { break }
+
                 senderLen = socklen_t(MemoryLayout<sockaddr_in>.size)
                 let n = withUnsafeMutablePointer(to: &senderAddr) { ptr in
                     ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        recvfrom(fd, &buf, buf.count, 0, sa, &senderLen)
+                        recvfrom(fd, &buf, buf.count, MSG_DONTWAIT, sa, &senderLen)
                     }
                 }
 
@@ -211,7 +260,7 @@ public final class DiscoveryClient: @unchecked Sendable {
                 onServerFound(server)
             }
 
-            _ = finish(socket: fd, generation: generation)
+            _ = finish(socket: fd, wakePipe: wakePipe, workerDone: workerDone, generation: generation)
             print("[Discovery] Stopped")
         }
         thread.qualityOfService = .userInitiated
@@ -232,12 +281,17 @@ public final class DiscoveryClient: @unchecked Sendable {
             return
         }
 
-        guard let generation = beginSearch() else {
+        guard let (generation, previousWorkerDone) = beginSearch() else {
             onError("A server search is already in progress.")
             return
         }
 
         let thread = Thread { [self] in
+            if let previousWorkerDone {
+                _ = previousWorkerDone.wait(timeout: .now() + .milliseconds(50))
+                guard isRunning(generation: generation) else { return }
+            }
+
             let resolution = IPv4Resolution()
             DispatchQueue.global(qos: .userInitiated).async {
                 resolution.finish(with: Self.resolveIPv4Address(host))
@@ -272,13 +326,20 @@ public final class DiscoveryClient: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                        socklen_t(MemoryLayout<timeval>.size))
 
+            let wakePipe = WakePipe.make()
+            let workerDone = DispatchGroup()
+            workerDone.enter()
             let shouldContinue = state.withLock { state in
                 guard state.running, state.generation == generation else { return false }
                 state.socket = fd
+                state.wakeWriteFd = wakePipe.writeFd
+                state.workerDone = workerDone
                 return true
             }
             guard shouldContinue else {
                 close(fd)
+                wakePipe.closeAll()
+                workerDone.leave()
                 return
             }
 
@@ -294,38 +355,57 @@ public final class DiscoveryClient: @unchecked Sendable {
                 }
                 guard sent == MemoryLayout<UInt8>.size else { continue }
 
-                var senderAddress = sockaddr_in()
-                var senderLength = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let received = withUnsafeMutablePointer(to: &senderAddress) { pointer in
-                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                        recvfrom(fd, &buffer, buffer.count, 0, socketAddress, &senderLength)
+                let attemptDeadlineNs = DispatchTime.now().uptimeNanoseconds +
+                    UInt64(Self.directDiscoveryTimeoutMilliseconds) * 1_000_000
+                while isRunning(generation: generation) {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    guard nowNs < attemptDeadlineNs else { break }
+                    let remainingMs = Int32(min(
+                        UInt64(Int32.max),
+                        (attemptDeadlineNs - nowNs + 999_999) / 1_000_000
+                    ))
+                    guard Self.waitForReadable(fd: fd, wakeReadFd: wakePipe.readFd, timeoutMs: remainingMs),
+                          isRunning(generation: generation) else {
+                        break
                     }
-                }
 
-                guard received >= OXRProtocol.serverAnnounceBaseSize,
-                      buffer[0] == MessageType.serverAnnounce.rawValue,
-                      senderAddress.sin_family == sa_family_t(AF_INET),
-                      senderAddress.sin_port == targetAddress.sin_port,
-                      senderAddress.sin_addr.s_addr == targetAddress.sin_addr.s_addr else {
-                    continue
-                }
-
-                var announce = ServerAnnounce()
-                withUnsafeMutableBytes(of: &announce) { announceBytes in
-                    buffer.withUnsafeBytes { raw in
-                        announceBytes.copyBytes(from: raw.prefix(min(received, announceBytes.count)))
+                    var senderAddress = sockaddr_in()
+                    var senderLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let received = withUnsafeMutablePointer(to: &senderAddress) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                            recvfrom(fd, &buffer, buffer.count, MSG_DONTWAIT, socketAddress, &senderLength)
+                        }
                     }
-                }
 
-                guard let address = Self.ipv4String(senderAddress.sin_addr) else { continue }
-                let server = DiscoveredServer(announce: announce, address: address)
-                guard finish(socket: fd, generation: generation) else { return }
-                print("[Discovery] Directly found server: \(server.name) at \(address)")
-                onServerFound(server)
-                return
+                    guard received >= OXRProtocol.serverAnnounceBaseSize,
+                          buffer[0] == MessageType.serverAnnounce.rawValue,
+                          senderAddress.sin_family == sa_family_t(AF_INET),
+                          senderAddress.sin_port == targetAddress.sin_port,
+                          senderAddress.sin_addr.s_addr == targetAddress.sin_addr.s_addr else {
+                        continue
+                    }
+
+                    var announce = ServerAnnounce()
+                    withUnsafeMutableBytes(of: &announce) { announceBytes in
+                        buffer.withUnsafeBytes { raw in
+                            announceBytes.copyBytes(from: raw.prefix(min(received, announceBytes.count)))
+                        }
+                    }
+
+                    guard let address = Self.ipv4String(senderAddress.sin_addr) else { continue }
+                    let server = DiscoveredServer(announce: announce, address: address)
+                    guard finish(socket: fd, wakePipe: wakePipe, workerDone: workerDone, generation: generation) else {
+                        return
+                    }
+                    print("[Discovery] Directly found server: \(server.name) at \(address)")
+                    onServerFound(server)
+                    return
+                }
             }
 
-            guard finish(socket: fd, generation: generation) else { return }
+            guard finish(socket: fd, wakePipe: wakePipe, workerDone: workerDone, generation: generation) else {
+                return
+            }
             onError(
                 "No OXRSys runtime responded at \(host):\(OXRProtocol.controlPort). " +
                 "Check the address, runtime state, and local network."
@@ -337,14 +417,16 @@ public final class DiscoveryClient: @unchecked Sendable {
     }
 
     public func stop() {
-        let socketToClose = state.withLock { state in
+        // Detach the socket and wake the receive thread; the worker closes its own socket and pipe
+        // descriptors after leaving poll/recvfrom so no fd can be closed and reused early.
+        state.withLock { state in
             state.running = false
-            let socket = state.socket
             state.socket = -1
-            return socket
-        }
-        if socketToClose >= 0 {
-            close(socketToClose)
+            if state.wakeWriteFd >= 0 {
+                var byte: UInt8 = 1
+                _ = Darwin.write(state.wakeWriteFd, &byte, 1)
+                state.wakeWriteFd = -1
+            }
         }
     }
 
@@ -413,13 +495,15 @@ public final class DiscoveryClient: @unchecked Sendable {
         stop()
     }
 
-    private func beginSearch() -> UInt64? {
+    private func beginSearch() -> (generation: UInt64, previousWorkerDone: DispatchGroup?)? {
         state.withLock { state in
             guard !state.running else { return nil }
+            let previousWorkerDone = state.workerDone
+            state.workerDone = nil
             state.running = true
             state.generation &+= 1
             state.additionalProbeHosts.removeAll()
-            return state.generation
+            return (state.generation, previousWorkerDone)
         }
     }
 
@@ -435,19 +519,59 @@ public final class DiscoveryClient: @unchecked Sendable {
         }
     }
 
-    /// Clears and closes a socket only when this worker still owns it. Returns false when stop()
-    /// already cancelled and closed it, which also suppresses stale callbacks.
-    private func finish(socket fd: Int32, generation: UInt64) -> Bool {
-        let shouldClose = state.withLock { state in
-            guard state.running, state.generation == generation, state.socket == fd else { return false }
+    /// Detaches and always closes this worker's socket and wake pipe. Returns false when stop()
+    /// already cancelled the search, which suppresses stale callbacks.
+    private func finish(
+        socket fd: Int32,
+        wakePipe: WakePipe,
+        workerDone: DispatchGroup,
+        generation: UInt64
+    ) -> Bool {
+        let stillActive = state.withLock { state in
+            if state.socket == fd {
+                state.socket = -1
+            }
+            if state.wakeWriteFd == wakePipe.writeFd {
+                state.wakeWriteFd = -1
+            }
+            guard state.running, state.generation == generation else { return false }
             state.running = false
-            state.socket = -1
             return true
         }
-        if shouldClose {
-            close(fd)
+        close(fd)
+        wakePipe.closeAll()
+        workerDone.leave()
+        return stillActive
+    }
+
+    private static func waitForReadable(fd: Int32, wakeReadFd: Int32, timeoutMs: Int32) -> Bool {
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, timeoutMs)) * 1_000_000
+        while true {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let remainingMs: Int32
+            if nowNs >= deadlineNs {
+                remainingMs = 0
+            } else {
+                remainingMs = Int32(min(UInt64(Int32.max), (deadlineNs - nowNs + 999_999) / 1_000_000))
+            }
+            var pollFds = [
+                pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeReadFd, events: Int16(POLLIN), revents: 0),
+            ]
+            let count: nfds_t = wakeReadFd >= 0 ? 2 : 1
+            let ready = pollFds.withUnsafeMutableBufferPointer { buffer in
+                Darwin.poll(buffer.baseAddress, count, remainingMs)
+            }
+            if ready < 0 && errno == EINTR {
+                if remainingMs == 0 { return false }
+                continue
+            }
+            guard ready > 0 else { return false }
+            if wakeReadFd >= 0 && (pollFds[1].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                return false
+            }
+            return (pollFds[0].revents & Int16(POLLIN)) != 0
         }
-        return shouldClose
     }
 
     private static func sendProbe(to address: sockaddr_in, from fd: Int32) {

@@ -133,6 +133,11 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
         }
     }
 
+    /// Spatial controllers currently resolved to left/right hands via ARKit accessory chirality.
+    func pairedControllers() -> (left: GCController?, right: GCController?) {
+        lock.withLock { (controllers[0], controllers[1]) }
+    }
+
     /// Runs accessory tracking again with the spatial controllers connected now.
     @MainActor
     private func trackConnectedControllers() {

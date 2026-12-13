@@ -28,7 +28,7 @@ struct ControlWindowFocusAdapter: UIViewRepresentable {
                 onFailure()
                 return
             }
-            UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session)) { error in
+            UIApplication.shared.activateSceneSession(for: UISceneSessionActivationRequest(session: session)) { [weak view] error in
                 print("[Window] Could not activate the VR controls: \(error)")
                 Task { @MainActor [weak view] in
                     guard view?.handledRequestID == requestID else { return }

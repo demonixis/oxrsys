@@ -266,6 +266,7 @@ final class AppModel {
     var shouldRestoreControlWindowOnImmersiveClose = false
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
+    private var preservedImmersiveCloseStatusText: String?
     var statusText = "Looking for OXRSys on your Mac…"
     private(set) var routeWarning: String?
     var directServerHost = UserDefaults.standard.string(
@@ -293,21 +294,71 @@ final class AppModel {
         }
         previousControllerButtons = buttons
 
-        let paired = GCController.controllers()
-            .filter { $0.productCategory == GCProductCategorySpatialController }
-            .map { $0.vendorName ?? "" }
-        let next = { (current: ControllerIndicator, state: VisionControllerState?, suffix: String) -> ControllerIndicator in
-            guard paired.contains(where: { $0.hasSuffix(suffix) }) else { return .unpaired }
+        let paired = pairedSpatialHands()
+        let next = { (current: ControllerIndicator, state: VisionControllerState?, isPaired: Bool) -> ControllerIndicator in
+            guard isPaired else { return .unpaired }
             guard let state else { return current == .unpaired ? .paired : current }
             let hasInput = state.buttonState != 0 || state.trigger > 0.1 || state.grip > 0.1 ||
                 simd_length(state.thumbstick) > 0.2
             if current == .working || hasInput { return .working }
             return .tracked
         }
-        let newLeft = next(leftControllerIndicator, left, "(L)")
+        let newLeft = next(leftControllerIndicator, left, paired.left)
         if newLeft != leftControllerIndicator { leftControllerIndicator = newLeft }
-        let newRight = next(rightControllerIndicator, right, "(R)")
+        let newRight = next(rightControllerIndicator, right, paired.right)
         if newRight != rightControllerIndicator { rightControllerIndicator = newRight }
+    }
+
+    private func resetControllerIndicators() {
+        let paired = pairedSpatialHands()
+        leftControllerIndicator = paired.left ? .paired : .unpaired
+        rightControllerIndicator = paired.right ? .paired : .unpaired
+    }
+
+    /// Identifies paired spatial controllers per hand, preferring ARKit accessory chirality and
+    /// falling back gracefully when a controller has not resolved yet or omits a "(L)"/"(R)" suffix.
+    private func pairedSpatialHands() -> (left: Bool, right: Bool) {
+        let spatialControllers = GCController.controllers().filter {
+            $0.productCategory == GCProductCategorySpatialController
+        }
+        guard !spatialControllers.isEmpty else { return (false, false) }
+
+        let tracked = AccessoryControllerTracking.shared.pairedControllers()
+        var leftPaired = tracked.left.map { left in spatialControllers.contains { $0 === left } } ?? false
+        var rightPaired = tracked.right.map { right in spatialControllers.contains { $0 === right } } ?? false
+
+        var unresolvedCount = 0
+        for controller in spatialControllers {
+            if controller === tracked.left || controller === tracked.right {
+                continue
+            }
+            let name = controller.vendorName ?? ""
+            if Self.vendorNameIndicatesHand(name, isLeft: true) {
+                leftPaired = true
+            } else if Self.vendorNameIndicatesHand(name, isLeft: false) {
+                rightPaired = true
+            } else {
+                unresolvedCount += 1
+            }
+        }
+
+        if unresolvedCount > 0 && !leftPaired {
+            leftPaired = true
+            unresolvedCount -= 1
+        }
+        if unresolvedCount > 0 && !rightPaired {
+            rightPaired = true
+        }
+        return (leftPaired, rightPaired)
+    }
+
+    private static func vendorNameIndicatesHand(_ name: String, isLeft: Bool) -> Bool {
+        let lowered = name.lowercased()
+        if lowered.contains(isLeft ? "(l)" : "(r)") {
+            return true
+        }
+        let handWord = isLeft ? "left" : "right"
+        return lowered.split { !$0.isLetter && !$0.isNumber }.contains(Substring(handWord))
     }
     var stats = StreamStats()
     var showStats = true
@@ -748,7 +799,9 @@ final class AppModel {
         let serverAddress = resolvedServerAddress(for: server)
         streamsOverPeerLink = Self.usesPeerLink && serverAddress == PeerToPeerLink.relayHost
         if Self.usesPeerLink && !streamsOverPeerLink && !usesDirectServerAddress {
-            routeWarning = Self.awdlFallbackWarning
+            let showAwdlFallback = (peerLinkAdvertised || peerLinkUnavailable) &&
+                !Self.isLinkLocalIPv4(serverAddress)
+            routeWarning = showAwdlFallback ? Self.awdlFallbackWarning : nil
             stopPeerLink()
         }
         connectedServerName = streamsOverPeerLink ? peerLinkServiceName ?? server.name : server.name
@@ -854,8 +907,9 @@ final class AppModel {
         })
 
         guard videoPort != nil else {
-            disconnect(userInitiated: false, keepSelectedServer: true)
-            statusText = "Couldn’t open the video receiver. Select Enter Immersive to try again."
+            let errorMessage = "Couldn’t open the video receiver. Select Enter Immersive to try again."
+            disconnect(userInitiated: false, keepSelectedServer: true, statusText: errorMessage)
+            preservedImmersiveCloseStatusText = errorMessage
             return
         }
 
@@ -905,6 +959,7 @@ final class AppModel {
     /// Re-enter the immersive view from the menu while already connected (server already found).
     func enterImmersiveSpace(automatically: Bool = false) {
         guard connectionState == .ready, immersiveSpaceState == .closed else { return }
+        preservedImmersiveCloseStatusText = nil
         immersiveOpenRetry?.cancel()
         immersiveOpenRetry = nil
         retryAutomaticImmersionOnError = automatically
@@ -914,11 +969,16 @@ final class AppModel {
         wantsImmersiveSpace = true
     }
 
-    func disconnect(userInitiated: Bool = true, keepSelectedServer: Bool = false) {
+    func disconnect(
+        userInitiated: Bool = true,
+        keepSelectedServer: Bool = false,
+        statusText overrideStatusText: String? = nil
+    ) {
         if userInitiated {
             shouldAutoReconnect = false
             routeWarning = nil
         }
+        preservedImmersiveCloseStatusText = nil
         let hadStream = connectedAtNs != 0
         connectedAtNs = 0
         trackingStartupNotice?.cancel()
@@ -965,7 +1025,10 @@ final class AppModel {
         stats = StreamStats()
         lastControllerPressAt = nil
         previousControllerButtons = 0
-        if keepSelectedServer {
+        resetControllerIndicators()
+        if let overrideStatusText {
+            statusText = overrideStatusText
+        } else if keepSelectedServer {
             statusText = hadStream ? "Enter Immersive to resume streaming." : "Enter Immersive to start streaming."
         } else {
             statusText = "Find your Mac or connect by address"
@@ -1080,10 +1143,12 @@ final class AppModel {
         guard immersivePresentationID == presentationID, immersiveSpaceState != .closed else { return }
         let shouldReenter = enterAfterClosing
         enterAfterClosing = false
+        let preservedStatus = preservedImmersiveCloseStatusText
+        preservedImmersiveCloseStatusText = nil
         immersiveSpaceState = .closed
         wantsImmersiveSpace = false
         if connectionState == .ready || connectionState == .streaming {
-            disconnect(userInitiated: false, keepSelectedServer: true)
+            disconnect(userInitiated: false, keepSelectedServer: true, statusText: preservedStatus)
             if shouldReenter {
                 enterImmersiveSpace(automatically: true)
             }
@@ -1328,6 +1393,10 @@ final class AppModel {
         eyeProjectionState.set(fovAngles: fovAngles, ipd: ipd)
     }
 
+    private static func isLinkLocalIPv4(_ address: String) -> Bool {
+        address.hasPrefix("169.254.")
+    }
+
     private func resolvedServerAddress(for server: DiscoveredServer) -> String {
         if usesDirectServerAddress {
             return server.address
@@ -1372,7 +1441,7 @@ final class AppModel {
             }
         }
         validMask = mask
-        return !hand.jointOrientations.isEmpty
+        return mask != 0
     }
 
     nonisolated private static func nanoseconds(from time: CMTime) -> Int64 {

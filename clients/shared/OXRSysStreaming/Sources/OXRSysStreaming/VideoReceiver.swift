@@ -31,6 +31,7 @@ public final class VideoReceiver: @unchecked Sendable {
 
     private struct State {
         var socket: Int32 = -1
+        var workerDone: DispatchGroup?
         var running = false
         var generation: UInt64 = 0
         var packetsReceived: UInt32 = 0
@@ -72,14 +73,19 @@ public final class VideoReceiver: @unchecked Sendable {
                                       onRenderPose: OnRenderPose? = nil,
                                       onNack: OnNack? = nil,
                                       onFrameLoss: OnFrameLoss? = nil) -> UInt16? {
-        let generation = state.withLock { state -> UInt64? in
+        let startContext = state.withLock { state -> (generation: UInt64, previousWorkerDone: DispatchGroup?)? in
             guard !state.running else { return nil }
+            let previousWorkerDone = state.workerDone
             // A new connection must wait for its own video. Old counters would suppress
             // ClientConnect retries and make a restarted stream appear to have stalled.
             state = State(running: true, generation: state.generation &+ 1)
-            return state.generation
+            return (state.generation, previousWorkerDone)
         }
-        guard let generation else { return nil }
+        guard let (generation, previousWorkerDone) = startContext else { return nil }
+        if let previousWorkerDone {
+            _ = previousWorkerDone.wait(timeout: .now() + .milliseconds(25))
+            guard isRunning(generation: generation) else { return nil }
+        }
 
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
@@ -90,6 +96,7 @@ public final class VideoReceiver: @unchecked Sendable {
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
 
         // Request large receive buffer — critical for high-bitrate UDP video
         var rcvBuf: Int32 = 8 * 1024 * 1024
@@ -140,13 +147,17 @@ public final class VideoReceiver: @unchecked Sendable {
         var tv = timeval(tv_sec: 0, tv_usec: 5_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
+        let workerDone = DispatchGroup()
+        workerDone.enter()
         let shouldContinue = state.withLock { state in
             guard state.running, state.generation == generation else { return false }
             state.socket = fd
+            state.workerDone = workerDone
             return true
         }
         guard shouldContinue else {
             close(fd)
+            workerDone.leave()
             return nil
         }
         print("[VideoRecv] Listening on port \(boundPort)")
@@ -155,15 +166,14 @@ public final class VideoReceiver: @unchecked Sendable {
             self.receiveLoop(fd: fd, generation: generation, onNalUnit: onNalUnit, onRenderPose: onRenderPose,
                              onNack: onNack, onFrameLoss: onFrameLoss)
 
-            let shouldClose = state.withLock { state in
-                guard state.generation == generation, state.socket == fd else { return false }
-                state.running = false
-                state.socket = -1
-                return true
+            state.withLock { state in
+                if state.generation == generation && state.socket == fd {
+                    state.running = false
+                    state.socket = -1
+                }
             }
-            if shouldClose {
-                close(fd)
-            }
+            close(fd)
+            workerDone.leave()
             print("[VideoRecv] Stopped")
         }
         thread.qualityOfService = .userInteractive
@@ -173,14 +183,11 @@ public final class VideoReceiver: @unchecked Sendable {
     }
 
     public func stop() {
-        let socketToClose = state.withLock { state in
+        // The receive thread closes its own socket after exiting recv() (bounded by SO_RCVTIMEO),
+        // so the descriptor cannot be closed and reused while that thread is still reading it.
+        state.withLock { state in
             state.running = false
-            let socket = state.socket
             state.socket = -1
-            return socket
-        }
-        if socketToClose >= 0 {
-            close(socketToClose)
         }
     }
 
