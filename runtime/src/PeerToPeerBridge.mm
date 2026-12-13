@@ -5,6 +5,7 @@
 #import <Network/Network.h>
 
 #include "PeerToPeerFraming.h"
+#include "RuntimeSockets.h"
 #include "RuntimeStatus.h"
 
 #include <Protocol.h>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -80,29 +82,47 @@ sockaddr_in LoopbackAddress(uint16_t port)
 
 int OpenLoopbackSocket(uint16_t port)
 {
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0)
+    int fd = oxrsys::runtime_socket::Create(AF_INET, SOCK_DGRAM, 0);
+    if (!oxrsys::runtime_socket::IsValid(fd))
     {
         spdlog::error("PeerToPeerBridge: cannot create a loopback socket: {}", std::strerror(errno));
         return -1;
     }
-    const int on = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    oxrsys::runtime_socket::SetNoSigpipe(fd);
+    if (!oxrsys::runtime_socket::SetNonBlocking(fd, true))
+    {
+        spdlog::error("PeerToPeerBridge: cannot set loopback socket non-blocking: {}",
+                      std::strerror(errno));
+        oxrsys::runtime_socket::Close(fd);
+        return -1;
+    }
     const sockaddr_in address = LoopbackAddress(port);
     if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) < 0)
     {
         spdlog::error("PeerToPeerBridge: cannot bind a loopback socket to 127.0.0.1:{}: {}", port,
                       std::strerror(errno));
-        close(fd);
+        oxrsys::runtime_socket::Close(fd);
         return -1;
     }
     return fd;
 }
 
+uint16_t BoundPort(int fd)
+{
+    sockaddr_in bound = {};
+    socklen_t length = sizeof(bound);
+    if (fd < 0 || getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &length) != 0 ||
+        bound.sin_family != AF_INET)
+    {
+        return 0;
+    }
+    return ntohs(bound.sin_port);
+}
+
 } // namespace
 
-// Every field is used on queue only, except queue itself, which Start and Stop own.
+// Every field is used on queue only, except queue itself (owned by Start and Stop)
+// and activeLink (guarded by activeLinkMutex for cross-thread snapshots).
 struct PeerToPeerBridge::State
 {
     dispatch_queue_t queue = nullptr;
@@ -114,11 +134,15 @@ struct PeerToPeerBridge::State
     nw_connection_t connection = nullptr;
     bool connectionReady = false;
     int controlSocket = -1;  // 127.0.0.1:0, the client's control address the server sees
+    uint16_t controlPort = 0; // Bound local port of controlSocket (host byte order)
     int trackingSocket = -1; // 127.0.0.1:0, the tracking source address the server sees
     int videoSocket = -1;    // 127.0.0.1:9944, where the server sends video
     dispatch_source_t controlSource = nullptr;
     dispatch_source_t videoSource = nullptr;
     uint32_t sendsInFlight = 0;
+
+    mutable std::mutex activeLinkMutex;
+    PeerToPeerBridge::ActiveLinkInfo activeLink;
 
     // Since the last counter log.
     Counter videoOut;
@@ -145,6 +169,7 @@ void CloseLink(const BridgeState& state)
     dispatch_release(state->controlSource);
     state->controlSource = nullptr;
     state->controlSocket = -1;
+    state->controlPort = 0;
     dispatch_source_cancel(state->videoSource);
     dispatch_release(state->videoSource);
     state->videoSource = nullptr;
@@ -155,6 +180,10 @@ void CloseLink(const BridgeState& state)
     nw_release(state->connection);
     state->connection = nullptr;
     state->connectionReady = false;
+    {
+        std::lock_guard<std::mutex> lock(state->activeLinkMutex);
+        state->activeLink = {};
+    }
 }
 
 // Takes ownership of frame, which holds kTagSize free bytes and then datagramSize bytes.
@@ -306,6 +335,10 @@ void HandleConnectionState(const BridgeState& state, nw_connection_t connection,
             }
             state->connectionReady = true;
             const std::string interfaceName = InterfaceName(connection);
+            {
+                std::lock_guard<std::mutex> lock(state->activeLinkMutex);
+                state->activeLink = {true, state->controlPort, interfaceName};
+            }
             spdlog::info("PeerToPeerBridge: connection ready on {}", interfaceName);
             RuntimeStatus::SetPeerToPeerLink("connected:" + interfaceName);
             ReceiveFromHeadset(state, connection);
@@ -399,6 +432,7 @@ void OpenLink(const BridgeState& state, nw_connection_t connection, int attempts
     state->connection = connection;
     state->connectionReady = false;
     state->controlSocket = controlSocket;
+    state->controlPort = BoundPort(controlSocket);
     state->trackingSocket = trackingSocket;
     state->videoSocket = videoSocket;
     state->controlSource = CreateReadSource(state, controlSocket, Channel::Control);
@@ -479,19 +513,29 @@ bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
         nw_listener_set_queue(listener, state->queue);
         nw_listener_set_state_changed_handler(
             listener, ^(nw_listener_state_t listenerState, nw_error_t error) {
+                if (state->listener != listener)
+                {
+                    return;
+                }
                 switch (listenerState)
                 {
                     case nw_listener_state_ready:
                         spdlog::info("PeerToPeerBridge: listener ready on UDP port {}",
                                      nw_listener_get_port(listener));
-                        RuntimeStatus::SetPeerToPeerLink("advertising");
+                        if (!state->connectionReady)
+                        {
+                            RuntimeStatus::SetPeerToPeerLink("advertising");
+                        }
                         break;
                     case nw_listener_state_waiting:
                         spdlog::warn("PeerToPeerBridge: listener waiting: {}", ErrorText(error));
                         break;
                     case nw_listener_state_failed:
                         spdlog::error("PeerToPeerBridge: listener failed: {}", ErrorText(error));
-                        RuntimeStatus::SetPeerToPeerLink("off");
+                        if (!state->connectionReady)
+                        {
+                            RuntimeStatus::SetPeerToPeerLink("off");
+                        }
                         break;
                     default:
                         break;
@@ -505,6 +549,11 @@ bool PeerToPeerBridge::Start(std::function<void()> onLinkReady)
                              name != nullptr ? name : "", kServiceType);
             });
         nw_listener_set_new_connection_handler(listener, ^(nw_connection_t connection) {
+            if (state->listener != listener)
+            {
+                nw_connection_cancel(connection);
+                return;
+            }
             HandleNewConnection(state, connection);
         });
         nw_listener_start(listener);
@@ -548,4 +597,10 @@ void PeerToPeerBridge::Stop()
     state->queue = nullptr;
     RuntimeStatus::SetPeerToPeerLink("off");
     spdlog::info("PeerToPeerBridge: stopped");
+}
+
+PeerToPeerBridge::ActiveLinkInfo PeerToPeerBridge::GetActiveLinkInfo() const
+{
+    std::lock_guard<std::mutex> lock(state_->activeLinkMutex);
+    return state_->activeLink;
 }

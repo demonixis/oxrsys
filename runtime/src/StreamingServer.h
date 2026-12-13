@@ -419,7 +419,12 @@ private:
     // A repeated ClientConnect from the connected client with unchanged parameters keeps the
     // running encoder and forces one IDR. Returns false when the normal connect must run.
     bool KeepStreamForRepeatedConnect(const oxr::protocol::ClientConnect& clientConnect,
-                                      bool usbAdb, uint16_t clientPort);
+                                      bool usbAdb, uint16_t clientPort, bool peerToPeer = false);
+    // Called under disconnectMutex_ when encoder initialization fails after partial connect state
+    // was installed, returning the server cleanly to Broadcasting (unless Stop() is in flight).
+    void ResetFailedConnectLocked();
+    // True when a UDP datagram on CONTROL_PORT came from the active PeerToPeerBridge socket.
+    bool IsPeerToPeerSource(const sockaddr_in& clientAddr, std::string* interfaceName = nullptr) const;
     // reason is the short readable cause reported as last_disconnect_reason.
     void HandleClientDisconnect(const std::string& reason);
     // Watchdog: if a connected client stops sending tracking (e.g. killed abruptly on the
@@ -515,6 +520,7 @@ private:
     // Adaptive bitrate state
     std::atomic<uint32_t> configMaxBitrateMbps_{50};
     std::atomic<uint32_t> currentBitrateMbps_{50};
+    std::mutex abrMutex_;
     uint32_t lastKeyframeRequestCountForAbr_ = 0;
     uint32_t lastVideoSendDroppedFrameCountForAbr_ = 0;
     uint32_t lastEncoderDroppedFrameCountForAbr_ = 0;
@@ -563,6 +569,7 @@ private:
     std::atomic_bool clientUsesUsbAdb_{false};
     std::atomic_bool clientUsesUsbNetwork_{false};
     std::atomic_bool clientUsesAvpUsb_{false};
+    std::atomic_bool clientUsesPeerToPeer_{false};
 
     // Client info
     std::string clientIp_;
@@ -645,5 +652,5 @@ private:
     GraphicsContext graphicsContext_ = {};
 
     // Frame sending state
-    uint32_t frameIndex_ = 0;
+    std::atomic<uint32_t> frameIndex_{0};
 };

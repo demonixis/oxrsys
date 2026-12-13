@@ -192,3 +192,71 @@ TEST_CASE("Client reconnect: changed parameters rebuild the stream", "[client-ad
     CHECK(changed([](auto& c) { c.audioSampleRateHz = 44100; }));
     CHECK(changed([](auto& c) { c.supportedCodecs = 0x1; }));
 }
+
+TEST_CASE("UDP control payloads are accepted only from the admitted non-USB-ADB client",
+          "[client-admission]")
+{
+    using oxrsys::ShouldAcceptWifiControlPayload;
+
+    CHECK(ShouldAcceptWifiControlPayload(/*clientConnected=*/true, /*clientUsesUsbAdb=*/false,
+                                         "192.0.2.10", "192.0.2.10"));
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(false, false, "192.0.2.10", "192.0.2.10"));
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(true, false, "", "192.0.2.10"));
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(true, false, "192.0.2.10", "192.0.2.20"));
+    // While USB ADB owns the session, stray UDP control packets (including loopback) are ignored.
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(true, /*clientUsesUsbAdb=*/true, "127.0.0.1",
+                                               "127.0.0.1"));
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(true, /*clientUsesUsbAdb=*/true, "127.0.0.1",
+                                               "192.0.2.10"));
+}
+
+TEST_CASE("Peer-to-peer loopback bridge is isolated from other 127.0.0.1 UDP clients",
+          "[client-admission][peer-to-peer]")
+{
+    using oxrsys::IsPeerToPeerControlSource;
+    using oxrsys::ShouldAcceptWifiControlPayload;
+
+    constexpr uint32_t kLoopback = 0x7F000001u;
+    constexpr uint32_t kLanPeer = 0xC0A8010Au;
+
+    CHECK(IsPeerToPeerControlSource(true, 54321, kLoopback, 54321));
+    CHECK_FALSE(IsPeerToPeerControlSource(false, 54321, kLoopback, 54321));
+    CHECK_FALSE(IsPeerToPeerControlSource(true, 0, kLoopback, 0));
+    CHECK_FALSE(IsPeerToPeerControlSource(true, 54321, kLoopback, 54322));
+    CHECK_FALSE(IsPeerToPeerControlSource(true, 54321, kLanPeer, 54321));
+
+    // A local loopback simulator on 127.0.0.1 cannot hijack, control, or disconnect a P2P headset.
+    ClientAdmissionState state;
+    const auto simConnect = EvaluateClientAdmission(
+        state, true, "127.0.0.1", "127.0.0.1", 1'000 * kMs, kLogIntervalNs,
+        /*connectedUsesUsbAdb=*/false, /*candidateUsesUsbAdb=*/false,
+        /*connectedUsesPeerToPeer=*/true, /*candidateUsesPeerToPeer=*/false);
+    CHECK_FALSE(simConnect.accept);
+    CHECK(simConnect.log);
+    CHECK_FALSE(ShouldHonorWifiDisconnect(true, false, "127.0.0.1", "127.0.0.1",
+                                          /*connectedUsesPeerToPeer=*/true,
+                                          /*sourceUsesPeerToPeer=*/false));
+    CHECK_FALSE(ShouldAcceptWifiControlPayload(true, false, "127.0.0.1", "127.0.0.1",
+                                               /*connectedUsesPeerToPeer=*/true,
+                                               /*sourceUsesPeerToPeer=*/false));
+
+    // Conversely, a P2P headset cannot hijack a local loopback simulator session.
+    const auto p2pConnect = EvaluateClientAdmission(
+        state, true, "127.0.0.1", "127.0.0.1", 2'000 * kMs, kLogIntervalNs,
+        /*connectedUsesUsbAdb=*/false, /*candidateUsesUsbAdb=*/false,
+        /*connectedUsesPeerToPeer=*/false, /*candidateUsesPeerToPeer=*/true);
+    CHECK_FALSE(p2pConnect.accept);
+
+    // The active P2P owner may reconnect, send control payloads, and disconnect.
+    const auto p2pReconnect = EvaluateClientAdmission(
+        state, true, "127.0.0.1", "127.0.0.1", 3'000 * kMs, kLogIntervalNs,
+        /*connectedUsesUsbAdb=*/false, /*candidateUsesUsbAdb=*/false,
+        /*connectedUsesPeerToPeer=*/true, /*candidateUsesPeerToPeer=*/true);
+    CHECK(p2pReconnect.accept);
+    CHECK(ShouldAcceptWifiControlPayload(true, false, "127.0.0.1", "127.0.0.1",
+                                         /*connectedUsesPeerToPeer=*/true,
+                                         /*sourceUsesPeerToPeer=*/true));
+    CHECK(ShouldHonorWifiDisconnect(true, false, "127.0.0.1", "127.0.0.1",
+                                    /*connectedUsesPeerToPeer=*/true,
+                                    /*sourceUsesPeerToPeer=*/true));
+}

@@ -158,6 +158,15 @@ TEST_CASE("Wired USB Ethernet subnets and UDP transport classification distingui
     CHECK(ClassifyUdpTransport(ipv4("192.168.55.20"), wiredUsbSubnets, false) == UdpTransport::Wifi);
     CHECK(ClassifyUdpTransport(ipv4("169.254.12.34"), wiredUsbSubnets, false) == UdpTransport::Wifi);
 
+    // Vision Pro relayed over loopback (127.0.0.1) via PeerToPeerBridge classifies as avp_usb
+    // when the bridge's active interface is a wired USB Ethernet interface, and wifi on AWDL/Wi-Fi.
+    CHECK(ClassifyUdpTransport(ipv4("127.0.0.1"), {}, true,
+                               /*peerToPeerOnWiredUsbInterface=*/true) == UdpTransport::AvpUsb);
+    CHECK(ClassifyUdpTransport(ipv4("127.0.0.1"), {}, true,
+                               /*peerToPeerOnWiredUsbInterface=*/false) == UdpTransport::Wifi);
+    CHECK(ClassifyUdpTransport(ipv4("127.0.0.1"), {}, false,
+                               /*peerToPeerOnWiredUsbInterface=*/true) == UdpTransport::Wifi);
+
     CHECK(std::string(UdpTransportName(UdpTransport::Wifi)) == "wifi");
     CHECK(std::string(UdpTransportName(UdpTransport::UsbNcm)) == "usb_ncm");
     CHECK(std::string(UdpTransportName(UdpTransport::AvpUsb)) == "avp_usb");

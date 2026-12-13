@@ -69,7 +69,6 @@ target_link_libraries(oxrsys_runtime PRIVATE
     "-framework CoreMedia"
     "-framework CoreVideo"
     "-framework IOSurface"
-    "-framework IOKit"
     "-framework Network"
 )
 

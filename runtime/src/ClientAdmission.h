@@ -25,12 +25,25 @@
 // is gone. The port is deliberately not compared.
 //
 // The transport is part of the identity. A USB ADB session records the placeholder
-// address "127.0.0.1", so a WiFi ClientConnect over loopback (the desktop simulator)
-// must not pass as that client reconnecting, and a USB ClientConnect must not take over
-// a WiFi session. A USB ClientConnect while a USB client owns the session is a
-// reconnect: there is only one ADB reverse path.
+// address "127.0.0.1", and a Wi-Fi peer-to-peer bridge (PeerToPeerBridge) relays the
+// headset over loopback from 127.0.0.1:<bridgeControlPort>, so a local loopback WiFi
+// client (e.g. the desktop simulator) must not pass as either one reconnecting, and a
+// USB or peer-to-peer ClientConnect must not take over another transport's session.
+// A USB ClientConnect while USB owns the session, or a peer-to-peer ClientConnect while
+// the peer-to-peer bridge owns the session, is a reconnect: there is only one ADB
+// reverse path and one relayed peer-to-peer link at a time.
 namespace oxrsys
 {
+
+inline bool IsPeerToPeerControlSource(bool peerToPeerReady,
+                                      uint16_t peerToPeerControlPort,
+                                      uint32_t sourceAddrHostOrder,
+                                      uint16_t sourcePortHostOrder)
+{
+    return peerToPeerReady && peerToPeerControlPort != 0 &&
+           sourceAddrHostOrder == 0x7F000001u &&
+           sourcePortHostOrder == peerToPeerControlPort;
+}
 
 struct ClientAdmissionDecision
 {
@@ -56,11 +69,15 @@ inline ClientAdmissionDecision EvaluateClientAdmission(ClientAdmissionState& sta
                                                        int64_t nowNs,
                                                        int64_t logIntervalNs,
                                                        bool connectedUsesUsbAdb = false,
-                                                       bool candidateUsesUsbAdb = false)
+                                                       bool candidateUsesUsbAdb = false,
+                                                       bool connectedUsesPeerToPeer = false,
+                                                       bool candidateUsesPeerToPeer = false)
 {
     ClientAdmissionDecision decision;
     const bool sameClient = connectedUsesUsbAdb == candidateUsesUsbAdb &&
-                            (candidateUsesUsbAdb || connectedIp == candidateIp);
+                            connectedUsesPeerToPeer == candidateUsesPeerToPeer &&
+                            (candidateUsesUsbAdb || candidateUsesPeerToPeer ||
+                             connectedIp == candidateIp);
     if (!clientConnected || connectedIp.empty() || sameClient)
     {
         return decision;
@@ -79,14 +96,32 @@ inline ClientAdmissionDecision EvaluateClientAdmission(ClientAdmissionState& sta
 // A WiFi ServerDisconnect ends the session only when it comes from the admitted WiFi
 // client. A refused headset that times out waiting for video sends ServerDisconnect on
 // its way back to discovery; honouring it from any source would let that headset end the
-// connected client's session, and would let a WiFi peer end a USB ADB session.
+// connected client's session, and would let a WiFi peer end a USB ADB or peer-to-peer
+// session.
 inline bool ShouldHonorWifiDisconnect(bool clientConnected,
                                       bool clientUsesUsbAdb,
                                       const std::string& connectedIp,
-                                      const std::string& sourceIp)
+                                      const std::string& sourceIp,
+                                      bool connectedUsesPeerToPeer = false,
+                                      bool sourceUsesPeerToPeer = false)
 {
     return clientConnected && !clientUsesUsbAdb && !connectedIp.empty() &&
+           connectedUsesPeerToPeer == sourceUsesPeerToPeer &&
            connectedIp == sourceIp;
+}
+
+// UDP control payloads (LatencyReport, RequestKeyframe, NackRequest, StreamConfigAck)
+// are accepted only from the admitted non-USB-ADB client so unadmitted peers or stray
+// loopback traffic cannot race on ABR state or disrupt an active session.
+inline bool ShouldAcceptWifiControlPayload(bool clientConnected,
+                                           bool clientUsesUsbAdb,
+                                           const std::string& connectedIp,
+                                           const std::string& sourceIp,
+                                           bool connectedUsesPeerToPeer = false,
+                                           bool sourceUsesPeerToPeer = false)
+{
+    return ShouldHonorWifiDisconnect(clientConnected, clientUsesUsbAdb, connectedIp, sourceIp,
+                                     connectedUsesPeerToPeer, sourceUsesPeerToPeer);
 }
 
 // Clients resend ClientConnect until video arrives. A ClientConnect from the connected client

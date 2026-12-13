@@ -136,13 +136,15 @@ inline bool IsVisionProClientName(std::string clientName)
 
 inline UdpTransport ClassifyUdpTransport(uint32_t peerAddrHostOrder,
                                          const std::vector<Ipv4Subnet>& wiredUsbSubnets,
-                                         bool isVisionPro)
+                                         bool isVisionPro,
+                                         bool peerToPeerOnWiredUsbInterface = false)
 {
     if (IsUsbNetworkClientAddress(peerAddrHostOrder))
     {
         return UdpTransport::UsbNcm;
     }
-    if (isVisionPro && IsPeerInSubnets(peerAddrHostOrder, wiredUsbSubnets))
+    if (isVisionPro && (peerToPeerOnWiredUsbInterface ||
+                        IsPeerInSubnets(peerAddrHostOrder, wiredUsbSubnets)))
     {
         return UdpTransport::AvpUsb;
     }

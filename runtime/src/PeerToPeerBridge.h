@@ -2,16 +2,18 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 // Wi-Fi peer-to-peer (AWDL) link to a headset, enabled by wifi_peer_to_peer with transport "wifi" or "auto".
 //
 // A Network.framework UDP listener that includes peer-to-peer interfaces advertises the Bonjour
 // service _oxrsys-p2p._udp under the Mac's computer name. One headset connection is relayed at a
 // time; a new connection replaces the previous one. Each datagram on the link carries a channel tag
-// (PeerToPeerFraming.h), and the bridge relays it over loopback so the unchanged StreamingServer
-// sees an ordinary Wi-Fi client at 127.0.0.1:
+// (PeerToPeerFraming.h), and the bridge relays it over loopback so StreamingServer receives
+// datagrams from 127.0.0.1 while still identifying the active bridge socket and interface:
 //   - control: from a socket bound to 127.0.0.1:0 to 127.0.0.1:9946; every reply the server sends
 //     to that socket goes back to the headset tagged control
 //   - tracking: from a socket bound to 127.0.0.1:0 to 127.0.0.1:9945
@@ -21,6 +23,13 @@
 class PeerToPeerBridge
 {
 public:
+    struct ActiveLinkInfo
+    {
+        bool ready = false;
+        uint16_t controlPort = 0; // Local 127.0.0.1 control socket port (host byte order)
+        std::string interfaceName;
+    };
+
     PeerToPeerBridge();
     ~PeerToPeerBridge();
 
@@ -32,6 +41,9 @@ public:
     bool Start(std::function<void()> onLinkReady);
     // Cancels the listener and the connection and closes the loopback sockets. Idempotent.
     void Stop();
+
+    // Thread-safe snapshot of the active relayed connection's local control port and BSD interface.
+    ActiveLinkInfo GetActiveLinkInfo() const;
 
     struct State;
 

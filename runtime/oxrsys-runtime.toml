@@ -114,6 +114,11 @@ encoder_helper_path = ""
 #   usb_ncm = USB network (CDC-NCM) UDP with both USB ADB and Wi-Fi fallback active
 transport = "wifi"
 
+# Advertise a direct Wi-Fi peer-to-peer (AWDL) Bonjour service (_oxrsys-p2p._udp)
+# alongside Wi-Fi discovery when transport = "wifi". Relays a compatible headset's
+# direct peer-to-peer link over loopback without routing through the Wi-Fi access point.
+wifi_peer_to_peer = false
+
 # Server-side foveated video encoding preset: "off", "light", "medium", "medium_plus", or "high".
 # This compresses frame edges before video encoding and asks compatible clients
 # to re-expand the image after decode. "medium_plus" sits between medium and light
