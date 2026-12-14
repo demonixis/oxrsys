@@ -4839,6 +4839,117 @@ final class HomeLauncherTests: XCTestCase {
         }
     }
 
+    func testShellRunCapturesLargeStdoutAndStderrWithoutDeadlock() throws {
+        let expectedBytes = 160 * 1024
+        let successOutput = try Shell.run(
+            "/bin/sh",
+            [
+                "-c",
+                "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'E' >&2; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'O'",
+            ],
+            timeout: 10
+        )
+        try expect(
+            successOutput.utf8.count == expectedBytes,
+            "Expected \(expectedBytes) stdout bytes, got \(successOutput.utf8.count)"
+        )
+        try expect(
+            successOutput.allSatisfy { $0 == "O" },
+            "Expected stdout payload to contain only 'O' bytes"
+        )
+
+        do {
+            _ = try Shell.run(
+                "/bin/sh",
+                [
+                    "-c",
+                    "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'O'; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'E' >&2; exit 7",
+                ],
+                timeout: 10
+            )
+            try expect(false, "Expected non-zero command to throw ShellCommandError.commandFailed")
+        } catch let ShellCommandError.commandFailed(_, stderr, exitCode) {
+            try expect(exitCode == 7, "Expected exit code 7, got \(exitCode)")
+            try expect(
+                stderr.utf8.count == expectedBytes,
+                "Expected \(expectedBytes) stderr bytes, got \(stderr.utf8.count)"
+            )
+            try expect(
+                stderr.allSatisfy { $0 == "E" },
+                "Expected stderr payload to contain only 'E' bytes"
+            )
+        }
+    }
+
+    func testShellRunTimesOutHangingProcess() throws {
+        let start = Date()
+        do {
+            _ = try Shell.run("/bin/sleep", ["10"], timeout: 0.2)
+            try expect(false, "Expected hanging process to throw ShellCommandError.timedOut")
+        } catch ShellCommandError.timedOut {
+            let elapsed = Date().timeIntervalSince(start)
+            try expect(elapsed < 3.0, "Expected timed-out command to abort promptly, took \(elapsed) s")
+        }
+    }
+
+    func testLaunchAgentPlistEscapesXmlSpecialCharacters() throws {
+        let manifestPath = "/Users/test/a&b/<c>\"d'/oxrsys-runtime.json"
+        let plistData = try HomeAppModel.launchAgentPlistData(manifestPath: manifestPath)
+        let xmlText = String(decoding: plistData, as: UTF8.self)
+        try expect(xmlText.contains("&amp;"), "Expected LaunchAgent plist XML to escape '&'")
+        try expect(xmlText.contains("&lt;"), "Expected LaunchAgent plist XML to escape '<'")
+
+        var format = PropertyListSerialization.PropertyListFormat.binary
+        let parsed = try PropertyListSerialization.propertyList(
+            from: plistData,
+            options: [],
+            format: &format
+        ) as? [String: Any]
+        try expect(format == .xml, "Expected XML plist format")
+        try expect(
+            parsed?["Label"] as? String == "net.demonixis.oxrsys.runtime-env",
+            "Expected LaunchAgent Label"
+        )
+        try expect(parsed?["RunAtLoad"] as? Bool == true, "Expected RunAtLoad = true")
+        let programArguments = parsed?["ProgramArguments"] as? [String]
+        try expect(
+            programArguments == ["/bin/launchctl", "setenv", "XR_RUNTIME_JSON", manifestPath],
+            "Expected ProgramArguments to round-trip special characters verbatim, got \(String(describing: programArguments))"
+        )
+    }
+
+    func testLogHandlerClearsReadabilityHandlerOnEOFAndPreservesSplitUTF8() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let suiteName = "oxrsys-home-log-handler-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: root.appendingPathComponent("oxrsys-runtime.toml").path,
+            profilesFilePath: root.appendingPathComponent("headset_profiles.json").path,
+            startBackgroundTasks: false
+        )
+
+        let pipe = Pipe()
+        let appID = "log-handler-test-app"
+        pipe.fileHandleForReading.readabilityHandler = model.logHandler(for: appID)
+
+        // Write valid ASCII followed by the first two bytes of a 4-byte UTF-8 sequence, then close.
+        var splitChunk = Data("split-utf8-prefix ".utf8)
+        splitChunk.append(contentsOf: [0xF0, 0x9F])
+        try pipe.fileHandleForWriting.write(contentsOf: splitChunk)
+        try pipe.fileHandleForWriting.close()
+
+        try await waitUntil("Expected logHandler to decode split UTF-8 chunk and clear readabilityHandler on EOF") {
+            pipe.fileHandleForReading.readabilityHandler == nil
+                && model.appLogs[appID]?.contains("split-utf8-prefix ") == true
+        }
+    }
+
     private func waitForSemaphore(_ semaphore: DispatchSemaphore, message: String) async throws {
         let signaled = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {

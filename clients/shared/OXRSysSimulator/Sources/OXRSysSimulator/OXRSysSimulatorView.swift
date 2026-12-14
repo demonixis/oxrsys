@@ -8,6 +8,9 @@ import SwiftUI
 public struct OXRSysSimulatorView: View {
     @State private var model = SimulatorModel()
     @State private var showSettings = false
+    #if os(iOS)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
 
     public init() {}
 
@@ -29,6 +32,22 @@ public struct OXRSysSimulatorView: View {
         #if os(iOS)
         .preferredColorScheme(.dark)
         .persistentSystemOverlays(.hidden)
+        .onAppear {
+            SimulatorPlatform.setIdleTimerDisabled(model.shouldDisableIdleTimer)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                model.handleDidEnterBackground()
+            case .active:
+                model.handleDidBecomeActive()
+            default:
+                break
+            }
+        }
+        .onChange(of: model.shouldDisableIdleTimer) { _, disabled in
+            SimulatorPlatform.setIdleTimerDisabled(disabled)
+        }
         #endif
         .sheet(isPresented: $showSettings) {
             SettingsSheet(model: model)
@@ -42,44 +61,91 @@ public struct OXRSysSimulatorView: View {
             if model.inputManager.mouseCaptured {
                 SimulatorPlatform.setPointerCaptured(false)
             }
+            #elseif os(iOS)
+            SimulatorPlatform.setIdleTimerDisabled(false)
             #endif
             model.disconnect()
         }
     }
 
     private var disconnectedView: some View {
-        VStack(spacing: 24) {
-            Image(systemName: "visionpro")
-                .font(.system(size: 60))
-                .foregroundStyle(.white.opacity(0.85))
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 18) {
+                    Image(systemName: "visionpro")
+                        .font(.system(size: 52))
+                        .foregroundStyle(.white.opacity(0.85))
 
-            Text("OXRSys Simulator")
-                .font(.title)
-                .fontWeight(.semibold)
-                .foregroundStyle(.white)
+                    Text("OXRSys Simulator")
+                        .font(.title)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.white)
 
-            Text("Unified streaming client with Simulator and StereoView modes.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+                    Text("Unified streaming client with Simulator and StereoView modes.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
 
-            Button {
-                model.startDiscovery()
-            } label: {
-                Label("Search for Server", systemImage: "antenna.radiowaves.left.and.right")
-                    .font(.headline)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 12)
+                    Text(model.statusText)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+
+                    Button {
+                        model.startDiscovery()
+                    } label: {
+                        Label("Search for Server", systemImage: "antenna.radiowaves.left.and.right")
+                            .font(.headline)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    VStack(spacing: 8) {
+                        Text("Connect by address")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            TextField(
+                                "IPv4 address or hostname",
+                                text: Binding(
+                                    get: { model.directServerHost },
+                                    set: { model.directServerHost = $0 }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.asciiCapable)
+                            #endif
+                            .accessibilityLabel("Mac IPv4 address or hostname")
+                            .onSubmit {
+                                model.connectDirect()
+                            }
+
+                            Button("Connect") {
+                                model.connectDirect()
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!model.directServerHostIsValid)
+                        }
+                        .frame(maxWidth: 360)
+                    }
+
+                    Text(model.controlHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
+                .padding()
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
-            .buttonStyle(.borderedProminent)
-
-            Text(model.controlHint)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
+            .scrollIndicators(.hidden)
         }
-        .padding()
     }
 
     private var discoveryView: some View {
@@ -233,7 +299,32 @@ private struct ViewerHUD: View {
             .padding(.horizontal, 16)
             .padding(.top, 10)
 
-            Spacer()
+            if let notice = model.streamNotice {
+                Spacer()
+
+                HStack(spacing: 10) {
+                    if model.isServerRefused {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    }
+                    Text(notice)
+                        .font(.callout)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.75), in: Capsule())
+                .padding(.horizontal, 24)
+
+                Spacer()
+            } else {
+                Spacer()
+            }
         }
     }
 
@@ -384,6 +475,9 @@ private struct MobileControlsOverlay: View {
             }
             .padding(.bottom, 42)
         }
+        .onDisappear {
+            inputManager.resetJoysticks()
+        }
     }
 }
 
@@ -415,13 +509,16 @@ private struct JoystickView: View {
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .local)
                 .onChanged { drag in
-                    let t = drag.translation
-                    let len = sqrt(t.width * t.width + t.height * t.height)
-                    let clamped: CGSize = len > radius
-                        ? CGSize(width: t.width / len * radius, height: t.height / len * radius)
-                        : t
-                    offset = clamped
-                    onChange(Float(clamped.width / radius), Float(clamped.height / radius))
+                    let axes = SimulatorInputManager.joystickAxes(
+                        translationX: Float(drag.translation.width),
+                        translationY: Float(drag.translation.height),
+                        radius: Float(radius)
+                    )
+                    offset = CGSize(
+                        width: CGFloat(axes.x) * radius,
+                        height: CGFloat(-axes.y) * radius
+                    )
+                    onChange(axes.x, axes.y)
                 }
                 .onEnded { _ in
                     offset = .zero

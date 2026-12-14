@@ -63,6 +63,9 @@ private final class KeyframeRecoveryState: @unchecked Sendable {
 
 @Observable
 final class SimulatorModel {
+    static let directServerHostPreferenceKey = "simulatorDirectServerHost"
+    private static let lastStreamingServerPreferenceKey = "simulatorLastStreamingServer"
+
     enum State {
         case disconnected
         case discovering
@@ -96,9 +99,24 @@ final class SimulatorModel {
         var deliveryFps: Double = 0
     }
 
+    enum StreamHealthAction: Equatable {
+        case keepAlive(resendClientConnect: Bool, requestRecoveryKeyframe: Bool)
+        case disconnect(reason: String)
+    }
+
+    private enum BackgroundResumeAction: Equatable {
+        case none
+        case discover
+        case reconnect(host: String)
+    }
+
     var state: State = .disconnected
     var discoveredServer: DiscoveredServer?
     var statusText: String
+    var streamNotice: String?
+    var isServerRefused: Bool = false
+    var isWaitingForApp: Bool = false
+    var directServerHost: String
     var framesDecoded: UInt64 = 0
     var isTracking: Bool = false
     var stats = StreamStats()
@@ -118,9 +136,26 @@ final class SimulatorModel {
         didSet { updateSimulatorProjection() }
     }
 
+    private let userDefaults: UserDefaults
+    private let controlPort: UInt16
+
     private var statsTimer: Timer?
     private var lastStatsTime: Int64 = 0
     private var lastStatsFramesDelivered: UInt32 = 0
+    private var searchGeneration: UInt64 = 0
+    private var connectionGeneration: UInt64 = 0
+    private var resumeAfterBackground: BackgroundResumeAction = .none
+
+    private var pendingClientConnect: ClientConnect?
+    private var lastClientConnectSentNs: Int64 = 0
+    private var connectedAtNs: Int64 = 0
+    private var connectedServerName = ""
+    private var connectedServerAddress = ""
+    private var rememberedConnectedServer = false
+    private var lastPacketsReceived: UInt32 = 0
+    private var lastPacketProgressNs: Int64 = 0
+    private var lastDecodedFrames: UInt64 = 0
+    private var lastDecodeProgressNs: Int64 = 0
 
     let renderer: StereoRenderer?
     private let discovery = DiscoveryClient()
@@ -135,26 +170,44 @@ final class SimulatorModel {
     private var lastTrackingTimeNs: Int64 = 0
 
     private let keyframeRecoveryState = KeyframeRecoveryState()
-    private var lastObservedDroppedFrames: UInt32 = 0
     private let keyframeErrorThreshold = 3
     private let keyframeRequestCooldownNs: UInt64 = 1_000_000_000
+    private let lossKeyframeRequestCooldownNs: UInt64 = 250_000_000
 
     #if os(iOS)
     private let arTracking = ARTrackingManager()
     #endif
 
-    init() {
+    private static var defaultIdleStatusText: String {
+        #if os(iOS)
+        "Tap Search or enter your Mac's address"
+        #else
+        "Click Search or enter a host address"
+        #endif
+    }
+
+    init(
+        userDefaults: UserDefaults = .standard,
+        controlPort: UInt16 = OXRProtocol.controlPort,
+        createRenderer: Bool = true
+    ) {
+        self.userDefaults = userDefaults
+        self.controlPort = controlPort
+
         let initialViewerMode: ViewerMode
-        let initialStatusText: String
         #if os(iOS)
         initialViewerMode = .stereoView
-        initialStatusText = "Tap Search to find the runtime"
         #else
         initialViewerMode = .simulator
-        initialStatusText = "Click Search to find the runtime"
         #endif
         viewerMode = initialViewerMode
-        statusText = initialStatusText
+        statusText = Self.defaultIdleStatusText
+        directServerHost = userDefaults.string(forKey: Self.directServerHostPreferenceKey) ?? ""
+
+        guard createRenderer else {
+            renderer = nil
+            return
+        }
 
         guard let device = MTLCreateSystemDefaultDevice() else {
             renderer = nil
@@ -178,6 +231,14 @@ final class SimulatorModel {
 
     var showsSimulationControls: Bool {
         viewerMode == .simulator
+    }
+
+    var shouldDisableIdleTimer: Bool {
+        state == .streaming
+    }
+
+    var directServerHostIsValid: Bool {
+        DiscoveryClient.normalizedDirectHost(directServerHost) != nil
     }
 
     var canResetPose: Bool {
@@ -209,14 +270,39 @@ final class SimulatorModel {
         #endif
     }
 
+    static func makeClientConnect(refreshRateHz: UInt32) -> ClientConnect {
+        DiscoveryClient.makeClientConnect(
+            deviceName: "OXRSys Simulator",
+            refreshRateHz: refreshRateHz,
+            clientCapabilities: ClientCapabilityFlags.controlReplies
+        )
+    }
+
     func startDiscovery() {
         guard state == .disconnected else { return }
+        resumeAfterBackground = .none
         state = .discovering
+        discoveredServer = nil
         statusText = "Searching for server..."
 
-        discovery.start { [weak self] server in
+        searchGeneration &+= 1
+        let generation = searchGeneration
+
+        var probeHosts: [String] = []
+        if let remembered = userDefaults.string(forKey: Self.lastStreamingServerPreferenceKey),
+           let normalized = DiscoveryClient.normalizedDirectHost(remembered) {
+            probeHosts.append(normalized)
+        }
+        if let direct = DiscoveryClient.normalizedDirectHost(directServerHost),
+           !probeHosts.contains(direct) {
+            probeHosts.append(direct)
+        }
+
+        discovery.start(probeHosts: probeHosts) { [weak self] server in
             Task { @MainActor [weak self] in
-                guard let self, self.state == .discovering else { return }
+                guard let self,
+                      self.state == .discovering,
+                      self.searchGeneration == generation else { return }
                 self.discoveredServer = server
                 self.updateSimulatorProjection()
                 self.statusText = "Found: \(server.name) (\(server.resolution) @ \(server.refreshRate)Hz)"
@@ -224,16 +310,64 @@ final class SimulatorModel {
         }
     }
 
+    func connectDirect() {
+        guard state == .disconnected else { return }
+        guard let host = DiscoveryClient.normalizedDirectHost(directServerHost) else {
+            statusText = "Enter a valid IPv4 address or hostname without a port"
+            return
+        }
+
+        directServerHost = host
+        userDefaults.set(host, forKey: Self.directServerHostPreferenceKey)
+        requestDirectConnect(to: host)
+    }
+
+    private func requestDirectConnect(to host: String) {
+        resumeAfterBackground = .none
+        state = .discovering
+        discoveredServer = nil
+        statusText = "Contacting \(host)..."
+
+        searchGeneration &+= 1
+        let generation = searchGeneration
+
+        discovery.requestServer(at: host) { [weak self] server in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.state == .discovering,
+                      self.searchGeneration == generation else { return }
+                self.discoveredServer = server
+                self.updateSimulatorProjection()
+                self.statusText = "Found: \(server.name) (\(server.resolution) @ \(server.refreshRate)Hz)"
+                self.connect()
+            }
+        } onError: { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.state == .discovering,
+                      self.searchGeneration == generation else { return }
+                self.state = .disconnected
+                self.statusText = message
+            }
+        }
+    }
+
     func connect() {
         guard let server = discoveredServer else { return }
+        discovery.stop()
+        searchGeneration &+= 1
+        resumeAfterBackground = .none
         state = .connecting
         statusText = "Connecting to \(server.name)..."
+        streamNotice = statusText
+        isServerRefused = false
+        isWaitingForApp = false
 
         keyframeRecoveryState.reset()
-        lastObservedDroppedFrames = 0
         let refreshRateHz = refreshRate
         let keyframeErrorThreshold = keyframeErrorThreshold
         let keyframeRequestCooldownNs = keyframeRequestCooldownNs
+        let lossKeyframeRequestCooldownNs = lossKeyframeRequestCooldownNs
 
         decoder.configure { [weak self] pixelBuffer, presentationTime in
             guard let self else { return }
@@ -266,7 +400,7 @@ final class SimulatorModel {
             }
         }
 
-        videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
+        let videoPort = videoReceiver.startReceivingEncoded(onNalUnit: { [weak self] frame in
             guard let self else { return }
             self.latencyReporter.noteFrameReceived(
                 presentationTimeNs: frame.presentationTimeNs,
@@ -279,50 +413,156 @@ final class SimulatorModel {
             )
         }, onNack: { [weak self] nack in
             self?.controlChannel.sendNack(nack)
+        }, onFrameLoss: { [weak self] in
+            guard let self else { return }
+            let now = UInt64(max(0, VideoReceiver.monotonicNs()))
+            if self.keyframeRecoveryState.shouldRequestKeyframeNow(
+                now: now,
+                cooldownNs: lossKeyframeRequestCooldownNs
+            ) {
+                self.controlChannel.requestKeyframe(
+                    reason: KeyframeReason.frameLoss.rawValue
+                )
+            }
         })
 
-        Thread.sleep(forTimeInterval: 0.05)
+        guard videoPort != nil else {
+            decoder.invalidate()
+            state = .disconnected
+            streamNotice = nil
+            statusText = "Could not open the video receiver"
+            return
+        }
 
-        discovery.sendConnect(
-            to: server,
-            deviceName: "OXRSys Simulator",
-            refreshRateHz: UInt32(refreshRate)
+        connectionGeneration &+= 1
+        let generation = connectionGeneration
+
+        // ClientConnect goes out on the live control socket so ServerDisconnect,
+        // ConnectResult, and StreamIdle come back to the same socket.
+        controlChannel.connect(
+            serverIP: server.address,
+            port: controlPort,
+            onServerDisconnect: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleServerDisconnect(generation: generation)
+                }
+            }
         )
+        let clientConnect = Self.makeClientConnect(refreshRateHz: UInt32(refreshRateHz))
         trackingSender.connect(serverIP: server.address)
-        controlChannel.connect(serverIP: server.address)
+        controlChannel.sendClientConnect(clientConnect)
+
+        let now = VideoReceiver.monotonicNs()
+        pendingClientConnect = clientConnect
+        lastClientConnectSentNs = now
+        connectedAtNs = now
+        connectedServerName = server.name
+        connectedServerAddress = server.address
+        rememberedConnectedServer = false
+        lastPacketsReceived = 0
+        lastPacketProgressNs = 0
+        lastDecodedFrames = 0
+        lastDecodeProgressNs = now
 
         startStatsTimer()
         reconfigureTracking()
 
         state = .streaming
-        statusText = "Streaming"
+        statusText = "Waiting for video from \(server.name)…"
+        streamNotice = statusText
     }
 
-    func disconnect() {
+    func disconnect(
+        sendGoodbye: Bool = true,
+        statusText overrideStatusText: String? = nil,
+        clearBackgroundResume: Bool = true
+    ) {
+        connectionGeneration &+= 1
+        searchGeneration &+= 1
+        if clearBackgroundResume {
+            resumeAfterBackground = .none
+        }
+
+        #if os(macOS)
+        if inputManager.mouseCaptured {
+            inputManager.setMouseCaptured(false)
+            SimulatorPlatform.setPointerCaptured(false)
+        }
+        #endif
+
+        let hadActiveSession = connectedAtNs != 0
+        connectedAtNs = 0
+        pendingClientConnect = nil
+        lastClientConnectSentNs = 0
+        connectedServerName = ""
+        connectedServerAddress = ""
+        rememberedConnectedServer = false
+        lastPacketsReceived = 0
+        lastPacketProgressNs = 0
+        lastDecodedFrames = 0
+        lastDecodeProgressNs = 0
+
         stopTracking()
         stopStatsTimer()
         videoReceiver.stop()
         trackingSender.disconnect()
-        controlChannel.sendGoodbye()
+        if sendGoodbye && hadActiveSession {
+            controlChannel.sendGoodbye()
+        }
         controlChannel.disconnect()
         decoder.invalidate()
         discovery.stop()
         latencyReporter.reset()
         keyframeRecoveryState.reset()
-        lastObservedDroppedFrames = 0
 
         state = .disconnected
         discoveredServer = nil
         updateSimulatorProjection()
         framesDecoded = 0
         isTracking = false
-        statusText = {
-            #if os(iOS)
-            "Tap Search to find the runtime"
-            #else
-            "Click Search to find the runtime"
-            #endif
-        }()
+        stats = StreamStats()
+        streamNotice = nil
+        isServerRefused = false
+        isWaitingForApp = false
+        statusText = overrideStatusText ?? Self.defaultIdleStatusText
+    }
+
+    func handleDidEnterBackground() {
+        switch state {
+        case .disconnected:
+            return
+        case .discovering:
+            resumeAfterBackground = .discover
+            disconnect(
+                sendGoodbye: false,
+                statusText: "Paused while in the background",
+                clearBackgroundResume: false
+            )
+        case .connecting, .streaming:
+            let host = connectedServerAddress.isEmpty
+                ? (discoveredServer?.address ?? "")
+                : connectedServerAddress
+            resumeAfterBackground = host.isEmpty ? .discover : .reconnect(host: host)
+            disconnect(
+                sendGoodbye: true,
+                statusText: "Paused while in the background",
+                clearBackgroundResume: false
+            )
+        }
+    }
+
+    func handleDidBecomeActive() {
+        guard state == .disconnected else { return }
+        let action = resumeAfterBackground
+        resumeAfterBackground = .none
+        switch action {
+        case .none:
+            break
+        case .discover:
+            startDiscovery()
+        case .reconnect(let host):
+            requestDirectConnect(to: host)
+        }
     }
 
     func requestKeyframe() {
@@ -334,6 +574,97 @@ final class SimulatorModel {
         guard viewerMode == .stereoView else { return }
         arTracking.resetPose()
         #endif
+    }
+
+    @MainActor
+    func handleServerDisconnect(generation: UInt64) {
+        guard generation == connectionGeneration,
+              state == .streaming || state == .connecting else { return }
+        disconnect(sendGoodbye: false, statusText: "The server ended the session")
+    }
+
+    /// Evaluates control replies and packet/decode progress for the active stream, updating
+    /// user-facing status fields and returning whether to resend ClientConnect, request a
+    /// recovery keyframe, or tear down a dead session.
+    @MainActor
+    func evaluateStreamHealth(
+        nowNs: Int64,
+        packetsReceived: UInt32,
+        framesDelivered: UInt32,
+        lastFrameDeliveryTimeNs: Int64,
+        framesDecoded: UInt64,
+        replies: ServerReplies
+    ) -> StreamHealthAction {
+        if packetsReceived != lastPacketsReceived {
+            lastPacketsReceived = packetsReceived
+            lastPacketProgressNs = nowNs
+        }
+
+        let linkAlive = (lastPacketProgressNs != 0 && nowNs - lastPacketProgressNs < 2_000_000_000) ||
+            replies.answered(withinNs: 2_000_000_000, nowNs: nowNs)
+
+        var shouldResendConnect = false
+        if pendingClientConnect != nil {
+            if packetsReceived != 0 {
+                pendingClientConnect = nil
+            } else if replies.shouldResendClientConnect(
+                lastSentNs: lastClientConnectSentNs,
+                nowNs: nowNs
+            ) {
+                shouldResendConnect = true
+                lastClientConnectSentNs = nowNs
+            }
+        }
+
+        if framesDecoded != lastDecodedFrames {
+            if !rememberedConnectedServer, !connectedServerAddress.isEmpty {
+                rememberedConnectedServer = true
+                userDefaults.set(connectedServerAddress, forKey: Self.lastStreamingServerPreferenceKey)
+            }
+            lastDecodedFrames = framesDecoded
+            lastDecodeProgressNs = nowNs
+        }
+
+        var requestRecoveryKeyframe = false
+        if framesDelivered == 0 {
+            if connectedAtNs != 0,
+               nowNs - connectedAtNs > 10_000_000_000,
+               !linkAlive,
+               !replies.answered(withinNs: 10_000_000_000, nowNs: nowNs) {
+                return .disconnect(reason: "No video from the server")
+            }
+        } else if lastFrameDeliveryTimeNs != 0, nowNs - lastFrameDeliveryTimeNs > 2_000_000_000 {
+            guard linkAlive else {
+                return .disconnect(reason: "Server stopped streaming")
+            }
+            if !replies.isWaitingForApp(nowNs: nowNs) {
+                requestRecoveryKeyframe = true
+            }
+        } else if framesDecoded > 0,
+                  lastDecodeProgressNs != 0,
+                  nowNs - lastDecodeProgressNs > 5_000_000_000 {
+            return .disconnect(reason: "Video stopped decoding")
+        }
+
+        let hasDecodedVideo = framesDecoded > 0
+        let stalled = hasDecodedVideo && (nowNs - lastDecodeProgressNs > 500_000_000)
+        let serverName = connectedServerName.isEmpty ? "server" : connectedServerName
+        let computedStatus = replies.streamStatusText(
+            serverName: serverName,
+            nowNs: nowNs,
+            hasDecodedVideo: hasDecodedVideo,
+            videoStalled: stalled,
+            streamingStatus: "Streaming"
+        )
+        statusText = computedStatus
+        isWaitingForApp = replies.isWaitingForApp(nowNs: nowNs)
+        isServerRefused = replies.isRefused && !hasDecodedVideo
+        streamNotice = (hasDecodedVideo && !stalled) ? nil : computedStatus
+
+        return .keepAlive(
+            resendClientConnect: shouldResendConnect,
+            requestRecoveryKeyframe: requestRecoveryKeyframe
+        )
     }
 
     private func reconfigureTracking() {
@@ -459,6 +790,7 @@ final class SimulatorModel {
     private func stopTracking() {
         trackingSource?.cancel()
         trackingSource = nil
+        inputManager.resetJoysticks()
         #if os(iOS)
         arTracking.stop()
         #endif
@@ -491,6 +823,7 @@ final class SimulatorModel {
     }
 
     private func startStatsTimer() {
+        stopStatsTimer()
         lastStatsTime = VideoReceiver.monotonicNs()
         lastStatsFramesDelivered = 0
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
@@ -506,15 +839,48 @@ final class SimulatorModel {
     }
 
     @MainActor
-    private func updateStats() {
+    func updateStats() {
+        guard state == .streaming else { return }
         let now = VideoReceiver.monotonicNs()
+
+        let packets = videoReceiver.packetsReceived
+        let delivered = videoReceiver.framesDelivered
+        let action = evaluateStreamHealth(
+            nowNs: now,
+            packetsReceived: packets,
+            framesDelivered: delivered,
+            lastFrameDeliveryTimeNs: videoReceiver.lastFrameDeliveryTimeNs,
+            framesDecoded: framesDecoded,
+            replies: controlChannel.serverReplies()
+        )
+
+        switch action {
+        case .disconnect(let reason):
+            disconnect(sendGoodbye: true, statusText: reason)
+            return
+        case .keepAlive(let resendClientConnect, let requestRecoveryKeyframe):
+            if resendClientConnect, let clientConnect = pendingClientConnect {
+                controlChannel.sendClientConnect(clientConnect)
+            }
+            if requestRecoveryKeyframe {
+                let nowMono = UInt64(max(0, now))
+                if keyframeRecoveryState.shouldRequestKeyframeNow(
+                    now: nowMono,
+                    cooldownNs: keyframeRequestCooldownNs
+                ) {
+                    controlChannel.requestKeyframe(
+                        reason: KeyframeReason.streamRecovery.rawValue
+                    )
+                }
+            }
+        }
+
         let dtSec = Double(now - lastStatsTime) / 1_000_000_000.0
         guard dtSec > 0 else { return }
 
-        let delivered = videoReceiver.framesDelivered
         let deltaDelivered = delivered - lastStatsFramesDelivered
 
-        stats.packetsReceived = videoReceiver.packetsReceived
+        stats.packetsReceived = packets
         stats.framesDelivered = delivered
         stats.framesDropped = videoReceiver.framesDropped
         stats.totalFramesSeen = videoReceiver.totalFramesSeen
@@ -527,37 +893,5 @@ final class SimulatorModel {
 
         lastStatsTime = now
         lastStatsFramesDelivered = delivered
-
-        let currentDropped = videoReceiver.framesDropped
-        if currentDropped > lastObservedDroppedFrames {
-            let nowMono = UInt64(max(0, now))
-            if keyframeRecoveryState.shouldRequestKeyframeNow(
-                now: nowMono,
-                cooldownNs: keyframeRequestCooldownNs
-            ) {
-                controlChannel.requestKeyframe(
-                    reason: KeyframeReason.frameLoss.rawValue,
-                    detail: UInt32(currentDropped - lastObservedDroppedFrames)
-                )
-            }
-        }
-        lastObservedDroppedFrames = currentDropped
-
-        let lastPacket = videoReceiver.lastPacketReceivedTimeNs
-        if lastPacket > 0 && framesDecoded > 0 {
-            let stallMs = Double(now - lastPacket) / 1_000_000.0
-            if stallMs > 2000.0 {
-                let nowMono = UInt64(max(0, now))
-                if keyframeRecoveryState.shouldRequestKeyframeNow(
-                    now: nowMono,
-                    cooldownNs: keyframeRequestCooldownNs
-                ) {
-                    controlChannel.requestKeyframe(
-                        reason: KeyframeReason.decodeStall.rawValue,
-                        detail: UInt32(stallMs)
-                    )
-                }
-            }
-        }
     }
 }

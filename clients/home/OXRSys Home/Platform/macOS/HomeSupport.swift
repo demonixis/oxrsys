@@ -2535,7 +2535,7 @@ enum QuestUsbBridge {
         }
 
         if includeShellLookup,
-           let shellPath = try? Shell.run("/bin/zsh", ["-lc", "command -v adb"]),
+           let shellPath = try? Shell.run("/bin/zsh", ["-lc", "command -v adb"], timeout: 5),
            !shellPath.isEmpty,
            fileManager.isExecutableFile(atPath: shellPath) {
             return shellPath
@@ -2573,7 +2573,7 @@ enum QuestUsbBridge {
 
     nonisolated static func validateAdbExecutable(at path: String) -> Bool {
         FileManager.default.isExecutableFile(atPath: path) &&
-            ((try? Shell.run(path, ["version"])) != nil)
+            ((try? Shell.run(path, ["version"], timeout: 5)) != nil)
     }
 
     nonisolated private static func cleanedCustomAdbPath(_ path: String?) -> String? {
@@ -2633,33 +2633,111 @@ enum QuestUsbBridgeError: LocalizedError {
 
 enum ShellCommandError: LocalizedError {
     case commandFailed(command: String, stderr: String, exitCode: Int32)
+    case timedOut(command: String, timeoutSeconds: TimeInterval)
 
     var errorDescription: String? {
         switch self {
         case let .commandFailed(command, stderr, exitCode):
             let detail = stderr.isEmpty ? "command failed" : stderr
             return "\(command) exited with code \(exitCode): \(detail)"
+        case let .timedOut(command, timeoutSeconds):
+            return "\(command) timed out after \(String(format: "%.1f", timeoutSeconds)) s"
         }
     }
 }
 
 enum Shell {
+    private nonisolated final class PipeBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func set(_ newData: Data) {
+            lock.lock()
+            data = newData
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+
     @discardableResult
-    nonisolated static func run(_ launchPath: String, _ arguments: [String]) throws -> String {
+    nonisolated static func run(
+        _ launchPath: String,
+        _ arguments: [String],
+        timeout: TimeInterval? = nil
+    ) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
         process.standardOutput = outputPipe
         process.standardError = errorPipe
 
-        try process.run()
-        process.waitUntilExit()
+        let exitSemaphore = timeout != nil ? DispatchSemaphore(value: 0) : nil
+        if let exitSemaphore {
+            process.terminationHandler = { _ in
+                exitSemaphore.signal()
+            }
+        }
 
-        let output = String(data: outputPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let error = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        try process.run()
+
+        // Drain stdout and stderr concurrently while the process runs so emitting >64 KB
+        // on either pipe cannot fill the kernel buffer and deadlock waitUntilExit().
+        let outputHandle = outputPipe.fileHandleForReading
+        let errorHandle = errorPipe.fileHandleForReading
+        let outputBuffer = PipeBuffer()
+        let errorBuffer = PipeBuffer()
+        let drainGroup = DispatchGroup()
+        let stdoutQueue = DispatchQueue(label: "net.demonixis.oxrsys-home.shell.stdout", qos: .userInitiated)
+        let stderrQueue = DispatchQueue(label: "net.demonixis.oxrsys-home.shell.stderr", qos: .userInitiated)
+
+        drainGroup.enter()
+        stdoutQueue.async {
+            outputBuffer.set((try? outputHandle.readToEnd()) ?? Data())
+            drainGroup.leave()
+        }
+
+        drainGroup.enter()
+        stderrQueue.async {
+            errorBuffer.set((try? errorHandle.readToEnd()) ?? Data())
+            drainGroup.leave()
+        }
+
+        if let timeout, let exitSemaphore {
+            let clampedTimeout = max(0, timeout)
+            if exitSemaphore.wait(timeout: .now() + clampedTimeout) == .timedOut {
+                if process.isRunning {
+                    process.terminate()
+                    if exitSemaphore.wait(timeout: .now() + .milliseconds(250)) == .timedOut,
+                       process.isRunning {
+                        let pid = process.processIdentifier
+                        if pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
+                        _ = exitSemaphore.wait(timeout: .now() + .milliseconds(250))
+                    }
+                }
+                _ = drainGroup.wait(timeout: .now() + .milliseconds(100))
+                throw ShellCommandError.timedOut(
+                    command: ([launchPath] + arguments).joined(separator: " "),
+                    timeoutSeconds: clampedTimeout
+                )
+            }
+        }
+
+        process.waitUntilExit()
+        drainGroup.wait()
+
+        let output = String(decoding: outputBuffer.get(), as: UTF8.self)
+        let error = String(decoding: errorBuffer.get(), as: UTF8.self)
         guard process.terminationStatus == 0 else {
             throw ShellCommandError.commandFailed(
                 command: ([launchPath] + arguments).joined(separator: " "),

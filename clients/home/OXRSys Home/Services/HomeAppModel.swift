@@ -2893,30 +2893,30 @@ final class HomeAppModel: ObservableObject {
             withIntermediateDirectories: true,
             attributes: nil
         )
-        let launchAgent = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>net.demonixis.oxrsys.runtime-env</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>/bin/launchctl</string>
-                <string>setenv</string>
-                <string>XR_RUNTIME_JSON</string>
-                <string>\(manifestPath)</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-        </dict>
-        </plist>
-        """
-        try launchAgent.write(toFile: HomePaths.launchAgentPath, atomically: true, encoding: .utf8)
+        let launchAgentData = try Self.launchAgentPlistData(manifestPath: manifestPath)
+        try launchAgentData.write(to: URL(fileURLWithPath: HomePaths.launchAgentPath), options: .atomic)
 
         _ = try? Shell.run("/bin/launchctl", ["unload", HomePaths.launchAgentPath])
         _ = try Shell.run("/bin/launchctl", ["load", HomePaths.launchAgentPath])
         _ = try Shell.run("/bin/launchctl", ["setenv", "XR_RUNTIME_JSON", manifestPath])
+    }
+
+    nonisolated static func launchAgentPlistData(manifestPath: String) throws -> Data {
+        let propertyList: [String: Any] = [
+            "Label": "net.demonixis.oxrsys.runtime-env",
+            "ProgramArguments": [
+                "/bin/launchctl",
+                "setenv",
+                "XR_RUNTIME_JSON",
+                manifestPath,
+            ],
+            "RunAtLoad": true,
+        ]
+        return try PropertyListSerialization.data(
+            fromPropertyList: propertyList,
+            format: .xml,
+            options: 0
+        )
     }
 
     private func runtimeManifestForLaunch() throws -> String {
@@ -2927,13 +2927,14 @@ final class HomeAppModel: ObservableObject {
         return normalizedPath(path)
     }
 
-    private nonisolated func logHandler(for appID: String) -> @Sendable (FileHandle) -> Void {
+    nonisolated func logHandler(for appID: String) -> @Sendable (FileHandle) -> Void {
         { @Sendable [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty,
-                  let text = String(data: data, encoding: .utf8) else {
+            if data.isEmpty {
+                handle.readabilityHandler = nil
                 return
             }
+            let text = String(decoding: data, as: UTF8.self)
             Task { @MainActor [weak self] in
                 self?.appendLog(text, for: appID)
             }

@@ -29,10 +29,15 @@ final class ARTrackingManager: NSObject, @unchecked Sendable {
     private nonisolated(unsafe) var pendingReset = false
 
     func resetPose() {
-        pendingReset = true
+        queue.async { [self] in
+            pendingReset = true
+        }
     }
 
     func start() {
+        Task { @MainActor [handTracker] in
+            handTracker.refreshOrientation()
+        }
         queue.async { [self] in
             guard !running else { return }
 
@@ -49,6 +54,7 @@ final class ARTrackingManager: NSObject, @unchecked Sendable {
     }
 
     func stop() {
+        handTracker.reset()
         queue.async { [self] in
             guard running else { return }
             session.pause()
@@ -113,7 +119,7 @@ extension ARTrackingManager: ARSessionDelegate {
     }
 
     private func stabilized(_ orientation: simd_quatf, previous: simd_quatf?) -> simd_quatf {
-        let normalized = simd_normalize(orientation)
+        let normalized = HandPoseMath.safeNormalize(orientation)
         guard let previous else { return normalized }
         return simd_dot(previous.vector, normalized.vector) < 0 ? simd_quatf(vector: -normalized.vector) : normalized
     }

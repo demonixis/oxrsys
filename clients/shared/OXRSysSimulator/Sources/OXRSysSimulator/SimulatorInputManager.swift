@@ -48,9 +48,9 @@ final class SimulatorInputManager {
 
     // Mobile joystick state (written from UI thread, read in update on timer thread — same lock)
     private var joystickMoveX: Float = 0  // right = +1
-    private var joystickMoveY: Float = 0  // forward = +1
+    private var joystickMoveY: Float = 0  // up/forward = +1
     private var joystickLookX: Float = 0  // right = +1
-    private var joystickLookY: Float = 0  // down = +1
+    private var joystickLookY: Float = 0  // up = +1
 
     // Constants
     private let mouseSensitivity: Float = 0.003
@@ -68,17 +68,60 @@ final class SimulatorInputManager {
 
     // MARK: - Mobile joystick (iOS/iPadOS)
 
+    /// Converts a SwiftUI drag translation (+X right, +Y down) into normalized joystick axes
+    /// clamped to the unit circle (+X right, +Y up).
+    static func joystickAxes(
+        translationX: Float,
+        translationY: Float,
+        radius: Float
+    ) -> (x: Float, y: Float) {
+        guard radius.isFinite, radius > 0,
+              translationX.isFinite, translationY.isFinite else {
+            return (0, 0)
+        }
+        let len = hypot(translationX, translationY)
+        let clampedX: Float
+        let clampedY: Float
+        if len > radius, len.isFinite, len > 0 {
+            let scale = radius / len
+            clampedX = translationX * scale
+            clampedY = translationY * scale
+        } else {
+            clampedX = translationX
+            clampedY = translationY
+        }
+        return (clampedX / radius, -clampedY / radius)
+    }
+
+    private static func clampedAxis(_ value: Float) -> Float {
+        guard value.isFinite else { return 0 }
+        return max(-1, min(1, value))
+    }
+
     func setMoveJoystick(_ x: Float, _ y: Float) {
+        let clampedX = Self.clampedAxis(x)
+        let clampedY = Self.clampedAxis(y)
         os_unfair_lock_lock(&mouseLock)
-        joystickMoveX = x
-        joystickMoveY = y
+        joystickMoveX = clampedX
+        joystickMoveY = clampedY
         os_unfair_lock_unlock(&mouseLock)
     }
 
     func setLookJoystick(_ x: Float, _ y: Float) {
+        let clampedX = Self.clampedAxis(x)
+        let clampedY = Self.clampedAxis(y)
         os_unfair_lock_lock(&mouseLock)
-        joystickLookX = x
-        joystickLookY = y
+        joystickLookX = clampedX
+        joystickLookY = clampedY
+        os_unfair_lock_unlock(&mouseLock)
+    }
+
+    func resetJoysticks() {
+        os_unfair_lock_lock(&mouseLock)
+        joystickMoveX = 0
+        joystickMoveY = 0
+        joystickLookX = 0
+        joystickLookY = 0
         os_unfair_lock_unlock(&mouseLock)
     }
 
