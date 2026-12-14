@@ -3623,7 +3623,14 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateVulkanInstanceKHR(
     VkInstance* vulkanInstance, VkResult* vulkanResult)
 {
     auto* inst = GetInstance(instance);
-    if (!inst || createInfo == nullptr || vulkanInstance == nullptr || vulkanResult == nullptr)
+    if (!inst || createInfo == nullptr || createInfo->vulkanCreateInfo == nullptr ||
+        vulkanInstance == nullptr || vulkanResult == nullptr)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
+
+    const VkInstanceCreateInfo* appCreateInfo = createInfo->vulkanCreateInfo;
+    if (appCreateInfo->enabledExtensionCount > 0 && appCreateInfo->ppEnabledExtensionNames == nullptr)
     {
         return XR_ERROR_VALIDATION_FAILURE;
     }
@@ -3642,7 +3649,6 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateVulkanInstanceKHR(
         return XR_ERROR_RUNTIME_FAILURE;
     }
 
-    const VkInstanceCreateInfo* appCreateInfo = createInfo->vulkanCreateInfo;
     VkInstanceCreateInfo modifiedCreateInfo = *appCreateInfo;
 
     std::vector<const char*> extensions(appCreateInfo->ppEnabledExtensionNames,
@@ -3720,13 +3726,18 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateVulkanDeviceKHR(
     VkDevice* vulkanDevice, VkResult* vulkanResult)
 {
     auto* inst = GetInstance(instance);
-    if (!inst || createInfo == nullptr || vulkanDevice == nullptr || vulkanResult == nullptr)
+    if (!inst || createInfo == nullptr || createInfo->vulkanCreateInfo == nullptr ||
+        vulkanDevice == nullptr || vulkanResult == nullptr)
     {
         return XR_ERROR_VALIDATION_FAILURE;
     }
 
     // Call vkCreateDevice using the app's provided creation info.
     const VkDeviceCreateInfo* appDeviceInfo = createInfo->vulkanCreateInfo;
+    if (appDeviceInfo->enabledExtensionCount > 0 && appDeviceInfo->ppEnabledExtensionNames == nullptr)
+    {
+        return XR_ERROR_VALIDATION_FAILURE;
+    }
     VkDeviceCreateInfo modifiedDeviceInfo = *appDeviceInfo;
 
     std::vector<const char*> deviceExts(appDeviceInfo->ppEnabledExtensionNames,

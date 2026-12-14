@@ -354,20 +354,36 @@ void EmitSampleNalUnits(CMSampleBufferRef sb, bool key, uint64_t cookie, int64_t
 
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
     if (bb == nullptr) return;
+    size_t lengthAtOffset = 0;
     size_t total = 0;
     char* ptr = nullptr;
-    if (CMBlockBufferGetDataPointer(bb, 0, nullptr, &total, &ptr) != noErr || ptr == nullptr)
-        return;
+    const OSStatus ptrStatus = CMBlockBufferGetDataPointer(bb, 0, &lengthAtOffset, &total, &ptr);
+
+    std::vector<uint8_t> contiguous;
+    const uint8_t* sampleBytes = nullptr;
+    if (ptrStatus == kCMBlockBufferNoErr && ptr != nullptr && total > 0 && lengthAtOffset >= total)
+    {
+        sampleBytes = reinterpret_cast<const uint8_t*>(ptr);
+    }
+    else
+    {
+        total = CMBlockBufferGetDataLength(bb);
+        if (total == 0) return;
+        contiguous.resize(total);
+        if (CMBlockBufferCopyDataBytes(bb, 0, total, contiguous.data()) != kCMBlockBufferNoErr)
+            return;
+        sampleBytes = contiguous.data();
+    }
 
     size_t off = 0;
     while (off + 4 <= total)
     {
         uint32_t naluLen = 0;
-        memcpy(&naluLen, ptr + off, 4);
+        memcpy(&naluLen, sampleBytes + off, 4);
         naluLen = CFSwapInt32BigToHost(naluLen);
         off += 4;
-        if (naluLen == 0 || off + naluLen > total) break;
-        SendNal(cookie, ptsNs, (const uint8_t*)(ptr + off), naluLen, key);
+        if (naluLen == 0 || naluLen > total - off) break;
+        SendNal(cookie, ptsNs, sampleBytes + off, naluLen, key);
         off += naluLen;
     }
 }
@@ -433,6 +449,8 @@ CFStringRef ProfileLevel(CodecCode codec, ProfileCode profile)
 
 InitStatus CreateSession()
 {
+    @autoreleasepool
+    {
     NSDictionary* spec = @{
         (NSString*)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder : @YES,
         (NSString*)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder : @YES,
@@ -515,6 +533,7 @@ InitStatus CreateSession()
          g.profile == ProfileCode::Main10 ? "Main10" : "Main", g.width, g.height, g.fps,
          g.bitrateMbps, usingHardware ? "YES" : "NO");
     return usingHardware ? InitStatus::Ok : InitStatus::HardwareUnavailable;
+    }
 }
 
 void HandleEncode(Reader& r)
@@ -664,17 +683,20 @@ int main(int argc, char** argv)
             break;
         case MsgType::SetBitrate:
         {
-            uint32_t mbps = r.U32();
-            if (r.ok() && mbps > 0 && g.session != nullptr)
+            @autoreleasepool
             {
-                SetNumberProp(g.session, kVTCompressionPropertyKey_AverageBitRate,
-                              (int32_t)(mbps * 1000000u));
-                double peak = (double)(mbps * 1000000u) * 1.5 / 8.0;
-                NSArray* limits = @[ @(peak), @(1.0) ];
-                VTSessionSetProperty(g.session, kVTCompressionPropertyKey_DataRateLimits,
-                                     (__bridge CFArrayRef)limits);
-                g.bitrateMbps = mbps;
-                LOGI("bitrate -> %uMbps", mbps);
+                uint32_t mbps = r.U32();
+                if (r.ok() && mbps > 0 && g.session != nullptr)
+                {
+                    SetNumberProp(g.session, kVTCompressionPropertyKey_AverageBitRate,
+                                  (int32_t)(mbps * 1000000u));
+                    double peak = (double)(mbps * 1000000u) * 1.5 / 8.0;
+                    NSArray* limits = @[ @(peak), @(1.0) ];
+                    VTSessionSetProperty(g.session, kVTCompressionPropertyKey_DataRateLimits,
+                                         (__bridge CFArrayRef)limits);
+                    g.bitrateMbps = mbps;
+                    LOGI("bitrate -> %uMbps", mbps);
+                }
             }
             break;
         }

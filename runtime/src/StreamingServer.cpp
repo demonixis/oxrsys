@@ -3132,6 +3132,21 @@ void StreamingServer::HandleClientDisconnect(const std::string& reason)
 
 void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& report)
 {
+    float smoothed = clientPipelineLatencyMs_.load();
+    if (!oxrsys::streaming_latency::UpdateClientPipelineLatencyEwma(smoothed, report))
+    {
+        static std::atomic<int64_t> lastRejectLogNs{0};
+        const int64_t nowNs = SteadyClockNowNs();
+        int64_t previousLogNs = lastRejectLogNs.load(std::memory_order_relaxed);
+        if (nowNs - previousLogNs >= 5'000'000'000LL &&
+            lastRejectLogNs.compare_exchange_strong(
+                previousLogNs, nowNs, std::memory_order_relaxed))
+        {
+            spdlog::warn("StreamingServer: rejecting LatencyReport with non-finite fields");
+        }
+        return;
+    }
+
     clientReceiveToSubmitMs_.store(report.receiveToDecoderSubmitMs);
     clientDecodeLatencyMs_.store(report.decodeLatencyMs);
     clientCompositorLatencyMs_.store(report.compositorLatencyMs);
@@ -3141,8 +3156,6 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
     clientRenderPoseFallbacksDelta_.store(report.renderPoseFallbacks);
     clientReprojectionMode_.store(report.reprojectionMode);
 
-    float previous = clientPipelineLatencyMs_.load();
-    float smoothed = previous * 0.8f + report.totalClientLatencyMs * 0.2f;
     clientPipelineLatencyMs_.store(smoothed);
     UpdatePredictionHorizon();
 
@@ -3616,26 +3629,32 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
         size >= oxr::protocol::LATENCY_REPORT_BASE_SIZE)
     {
         oxr::protocol::LatencyReport report = {};
-        memcpy(&report, data, std::min(size, sizeof(report)));
+        std::memcpy(&report, data, std::min(size, sizeof(report)));
         HandleLatencyReport(report);
     }
     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::RequestKeyframe) &&
              size >= sizeof(oxr::protocol::RequestKeyframe))
     {
-        HandleKeyframeRequest(*reinterpret_cast<const oxr::protocol::RequestKeyframe*>(data));
+        oxr::protocol::RequestKeyframe request = {};
+        std::memcpy(&request, data, sizeof(request));
+        HandleKeyframeRequest(request);
     }
     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::NackRequest) &&
              size >= sizeof(oxr::protocol::NackRequest))
     {
         if (!clientUsesUsbAdb_.load())
         {
-            HandleNackRequest(*reinterpret_cast<const oxr::protocol::NackRequest*>(data));
+            oxr::protocol::NackRequest request = {};
+            std::memcpy(&request, data, sizeof(request));
+            HandleNackRequest(request);
         }
     }
     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::StreamConfigAck) &&
              size >= sizeof(oxr::protocol::StreamConfigAck))
     {
-        HandleStreamConfigAck(*reinterpret_cast<const oxr::protocol::StreamConfigAck*>(data));
+        oxr::protocol::StreamConfigAck ack = {};
+        std::memcpy(&ack, data, sizeof(ack));
+        HandleStreamConfigAck(ack);
     }
 }
 
@@ -3646,8 +3665,8 @@ void StreamingServer::UpdatePredictionHorizon()
         return;
     }
 
-    float horizonMs = serverPipelineLatencyMs_.load() + clientPipelineLatencyMs_.load();
-    horizonMs = std::clamp(horizonMs, 0.0f, 80.0f);
+    const float horizonMs = oxrsys::streaming_latency::ComputePredictionHorizonMs(
+        serverPipelineLatencyMs_.load(), clientPipelineLatencyMs_.load());
     trackingReceiver_->SetPredictionHorizonMs(horizonMs);
 }
 

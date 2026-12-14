@@ -356,27 +356,30 @@ void Swapchain::SnapshotMetalReleasedImage(bool requested)
 
         if (stagingIndex < stagingSlots_.size())
         {
-            StagingSlot& stagingSlot = stagingSlots_[stagingIndex];
-            std::shared_ptr<void> lease = MakeStagingLease(stagingSlot.state);
-            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metalCommandQueue_;
-            id<MTLTexture> src = (__bridge id<MTLTexture>)textures_[lastReleasedIndex_];
-            id<MTLTexture> dst = (__bridge id<MTLTexture>)stagingSlot.texture;
-            id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)snapshotEvent_;
-            id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
-            id<MTLBlitCommandEncoder> blit = commandBuffer != nil ? [commandBuffer blitCommandEncoder] : nil;
-            if (lease && commandBuffer != nil && blit != nil && src != nil && dst != nil && event != nil)
+            @autoreleasepool
             {
-                const uint64_t signalValue = gMetalSnapshotValue.fetch_add(1, std::memory_order_relaxed) + 1;
-                [blit copyFromTexture:src toTexture:dst];
-                [blit endEncoding];
-                [commandBuffer encodeSignalEvent:event value:signalValue];
-                [commandBuffer commit];
+                StagingSlot& stagingSlot = stagingSlots_[stagingIndex];
+                std::shared_ptr<void> lease = MakeStagingLease(stagingSlot.state);
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)metalCommandQueue_;
+                id<MTLTexture> src = (__bridge id<MTLTexture>)textures_[lastReleasedIndex_];
+                id<MTLTexture> dst = (__bridge id<MTLTexture>)stagingSlot.texture;
+                id<MTLSharedEvent> event = (__bridge id<MTLSharedEvent>)snapshotEvent_;
+                id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = commandBuffer != nil ? [commandBuffer blitCommandEncoder] : nil;
+                if (lease && commandBuffer != nil && blit != nil && src != nil && dst != nil && event != nil)
+                {
+                    const uint64_t signalValue = gMetalSnapshotValue.fetch_add(1, std::memory_order_relaxed) + 1;
+                    [blit copyFromTexture:src toTexture:dst];
+                    [blit endEncoding];
+                    [commandBuffer encodeSignalEvent:event value:signalValue];
+                    [commandBuffer commit];
 
-                lastSnapshotIndex_ = stagingIndex;
-                lastSnapshotValue_ = signalValue;
-                lastSnapshotLease_ = std::move(lease);
-                hasSnapshot_ = true;
-                nextStagingIndex_ = (stagingIndex + 1) % static_cast<uint32_t>(stagingSlots_.size());
+                    lastSnapshotIndex_ = stagingIndex;
+                    lastSnapshotValue_ = signalValue;
+                    lastSnapshotLease_ = std::move(lease);
+                    hasSnapshot_ = true;
+                    nextStagingIndex_ = (stagingIndex + 1) % static_cast<uint32_t>(stagingSlots_.size());
+                }
             }
         }
         else

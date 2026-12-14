@@ -8,6 +8,9 @@
 #include "StreamingServer.h"
 #include "StreamingTransportPolicy.h"
 
+#include <cmath>
+#include <limits>
+
 using namespace oxrsys::streaming_reconfigure;
 using Catch::Matchers::WithinAbs;
 
@@ -420,4 +423,61 @@ TEST_CASE("Stream layout resets cleanly across disconnect/reconnect and validate
     CHECK_THAT(reconnectSession.resolutionScale, WithinAbs(0.60f, 0.001f));
     CHECK_THAT(reconnectSession.dynamicResolutionMinScale, WithinAbs(0.60f, 0.001f));
     CHECK_FALSE(reconnectSession.liveReconfigureAllowed); // WiFi cannot live-reconfigure.
+}
+
+TEST_CASE("LatencyReport rejects NaN and Inf without poisoning pipeline EWMA or prediction horizon",
+          "[streaming][latency]")
+{
+    using namespace oxrsys::streaming_latency;
+
+    oxr::protocol::LatencyReport valid = {};
+    valid.receiveToDecoderSubmitMs = 1.5f;
+    valid.decodeLatencyMs = 6.5f;
+    valid.compositorLatencyMs = 10.0f;
+    valid.totalClientLatencyMs = 28.0f;
+    valid.displayedFrameAgeMs = 24.0f;
+
+    float pipelineMs = 18.0f;
+    REQUIRE(HasFiniteFields(valid));
+    REQUIRE(UpdateClientPipelineLatencyEwma(pipelineMs, valid));
+    CHECK_THAT(pipelineMs, WithinAbs(20.0f, 0.001f));
+
+    const float badValues[] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    float oxr::protocol::LatencyReport::* const floatFields[] = {
+        &oxr::protocol::LatencyReport::receiveToDecoderSubmitMs,
+        &oxr::protocol::LatencyReport::decodeLatencyMs,
+        &oxr::protocol::LatencyReport::compositorLatencyMs,
+        &oxr::protocol::LatencyReport::totalClientLatencyMs,
+        &oxr::protocol::LatencyReport::displayedFrameAgeMs,
+    };
+
+    for (float bad : badValues)
+    {
+        for (auto field : floatFields)
+        {
+            oxr::protocol::LatencyReport poisoned = valid;
+            poisoned.*field = bad;
+            CHECK_FALSE(HasFiniteFields(poisoned));
+            CHECK_FALSE(UpdateClientPipelineLatencyEwma(pipelineMs, poisoned));
+            CHECK(std::isfinite(pipelineMs));
+            CHECK_THAT(pipelineMs, WithinAbs(20.0f, 0.001f));
+        }
+    }
+
+    CHECK_THAT(ComputePredictionHorizonMs(10.0f, pipelineMs), WithinAbs(30.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(50.0f, 60.0f), WithinAbs(80.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(-5.0f, -5.0f), WithinAbs(0.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(std::numeric_limits<float>::quiet_NaN(), 20.0f),
+               WithinAbs(0.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(10.0f, std::numeric_limits<float>::infinity()),
+               WithinAbs(0.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(10.0f, -std::numeric_limits<float>::infinity()),
+               WithinAbs(0.0f, 0.001f));
+    CHECK_THAT(ComputePredictionHorizonMs(std::numeric_limits<float>::max(),
+                                          std::numeric_limits<float>::max()),
+               WithinAbs(80.0f, 0.001f));
 }

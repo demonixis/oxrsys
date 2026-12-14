@@ -543,6 +543,7 @@ struct NackRequest
     uint32_t frameIndex = 0;
     uint16_t packetIndexStart = 0;  // First packet index this bitmask covers
     uint16_t totalPackets = 0;      // Total packets in the frame (for validation)
+    uint32_t reserved2 = 0;         // Explicit padding before 8-byte aligned missingBitmask
     uint64_t missingBitmask = 0;    // Bit i = packet (packetIndexStart + i) is missing
 };
 

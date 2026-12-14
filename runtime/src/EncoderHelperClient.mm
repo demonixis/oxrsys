@@ -17,6 +17,7 @@
 #include <random>
 #include <spawn.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -217,13 +218,17 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
     spdlog::info("EncoderHelper: spawned pid={} path={} rendezvous={}", pid, config.helperPath,
                  rendezvous);
 
-    // Forward the helper's stderr into the runtime log.
-    stderrThread_ = std::thread([this]() {
+    // Forward the helper's stderr into the runtime log. Capture the fd by value;
+    // Stop() terminates and reaps the child before joining this thread and closing
+    // stderrReadFd_, so read() observes clean EOF without a close-while-reading race.
+    const int stderrFd = stderrReadFd_;
+    stderrThread_ = std::thread([stderrFd]() {
         char line[1024];
         std::string acc;
         for (;;)
         {
-            ssize_t n = ::read(stderrReadFd_, line, sizeof(line));
+            ssize_t n = ::read(stderrFd, line, sizeof(line));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             acc.append(line, (size_t)n);
             size_t nl;
@@ -329,13 +334,30 @@ bool EncoderHelperClient::Start(const Config& config, void* const* iosurfaces, s
         return false;
     }
 
-    // 4. Await InitAck.
+    // 4. Await InitAck with a bounded socket receive timeout so a stalled helper
+    // cannot hang encoder initialization indefinitely.
     {
+        timeval initTimeout = {};
+        initTimeout.tv_sec = 5;
+        initTimeout.tv_usec = 0;
+        if (setsockopt(sockFd_, SOL_SOCKET, SO_RCVTIMEO, &initTimeout, sizeof(initTimeout)) != 0)
+        {
+            spdlog::warn("EncoderHelper: failed to set init SO_RCVTIMEO: {}", strerror(errno));
+        }
+
         MsgType type;
         std::vector<uint8_t> payload;
-        if (!RecvFramed(sockFd_, type, payload) || type != MsgType::InitAck)
+        const bool gotAck = RecvFramed(sockFd_, type, payload);
+
+        timeval clearTimeout = {};
+        if (setsockopt(sockFd_, SOL_SOCKET, SO_RCVTIMEO, &clearTimeout, sizeof(clearTimeout)) != 0)
         {
-            spdlog::error("EncoderHelper: no InitAck (helper likely died during init)");
+            spdlog::warn("EncoderHelper: failed to clear SO_RCVTIMEO: {}", strerror(errno));
+        }
+
+        if (!gotAck || type != MsgType::InitAck)
+        {
+            spdlog::error("EncoderHelper: no InitAck (helper likely died or timed out during init)");
             MarkDead("no init ack");
             return false;
         }
@@ -497,12 +519,12 @@ void EncoderHelperClient::Stop()
         if (sockFd_ >= 0) { ::close(sockFd_); sockFd_ = -1; }
     }
 
-    if (stderrReadFd_ >= 0) { ::close(stderrReadFd_); stderrReadFd_ = -1; }
-    if (stderrThread_.joinable()) stderrThread_.join();
-
     if (childPid_ > 0)
     {
-        // Give the child a moment to exit cleanly, then reap (kill if needed).
+        // Give the child a moment to exit cleanly after Shutdown/EOF, then
+        // escalate to SIGTERM and finally SIGKILL before reaping. Doing this
+        // before joining stderrThread_ closes the child's write end of the
+        // stderr pipe so stderrThread_ hits clean EOF without racing close().
         for (int i = 0; i < 100; ++i)
         {
             int st = 0;
@@ -513,10 +535,30 @@ void EncoderHelperClient::Stop()
         }
         if (childPid_ > 0)
         {
+            kill(childPid_, SIGTERM);
+            for (int i = 0; i < 50; ++i)
+            {
+                int st = 0;
+                pid_t r = waitpid(childPid_, &st, WNOHANG);
+                if (r == childPid_) { childExitStatus_ = st; childPid_ = -1; break; }
+                if (r < 0 && errno == ECHILD) { childPid_ = -1; break; }
+                usleep(2000);
+            }
+        }
+        if (childPid_ > 0)
+        {
             kill(childPid_, SIGKILL);
             int st = 0;
-            if (waitpid(childPid_, &st, 0) == childPid_) childExitStatus_ = st;
+            pid_t r = -1;
+            do
+            {
+                r = waitpid(childPid_, &st, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r == childPid_) childExitStatus_ = st;
             childPid_ = -1;
         }
     }
+
+    if (stderrThread_.joinable()) stderrThread_.join();
+    if (stderrReadFd_ >= 0) { ::close(stderrReadFd_); stderrReadFd_ = -1; }
 }

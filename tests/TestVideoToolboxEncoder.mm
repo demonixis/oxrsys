@@ -1192,3 +1192,175 @@ TEST_CASE("Bicubic downscale kernel preserves sRGB eye colors when resolution_sc
     [queue release];
     [device release];
 }
+
+TEST_CASE("In-process VideoToolbox encodes rapid consecutive frames with race-free metrics",
+          "[video][encoder][videotoolbox]")
+{
+    const bool forceSoftware = GENERATE(false, true);
+    INFO("forceSoftware=" << forceSoftware);
+
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    constexpr size_t kFrameCount = 16;
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<VideoEncoder::FrameMetrics> completedMetrics;
+    std::set<uint64_t> seenFrameNumbers;
+    size_t nalCount = 0;
+
+    VideoEncoder encoder;
+    encoder.SetForceSoftwareEncoderForTesting(forceSoftware);
+    REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+    REQUIRE(encoder.EncoderHelperPid() == -1);
+
+    const auto submitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (size_t i = 0; i < kFrameCount; ++i)
+    {
+        if (i == 0)
+        {
+            encoder.ForceKeyframe();
+        }
+        const uint32_t pixel = 0xff101010u + static_cast<uint32_t>(i * 0x00080402u);
+        const int64_t timestampNs = static_cast<int64_t>(i + 1) * 16'666'667;
+
+        // Wait for a free slot before submitting so slot exhaustion does not
+        // emit synchronous pre-encode drops; a software VideoToolbox session
+        // holds its 3-frame batch until flushed.
+        while (encoder.GetInFlightFrameCount() >= 3 &&
+               std::chrono::steady_clock::now() < submitDeadline)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const size_t before = completedMetrics.size();
+            const bool progressed = ready.wait_for(
+                lock, std::chrono::milliseconds(50),
+                [&] { return completedMetrics.size() > before; });
+            lock.unlock();
+            if (!progressed)
+            {
+                encoder.FlushPendingFrames();
+            }
+        }
+
+        FrameSource frame = {};
+        frame.left = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, pixel);
+        frame.right = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, pixel);
+        const bool submitted = encoder.EncodeStereo(
+            std::move(frame),
+            timestampNs,
+            [&](const uint8_t* data, size_t size, bool /*keyframe*/, int64_t /*ts*/) {
+                if (data != nullptr && size >= 4)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++nalCount;
+                }
+            },
+            [&](const VideoEncoder::FrameMetrics& metrics) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    completedMetrics.push_back(metrics);
+                    seenFrameNumbers.insert(metrics.frameNumber);
+                }
+                ready.notify_all();
+            });
+        REQUIRE(submitted);
+    }
+
+    encoder.FlushPendingFrames();
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!ready.wait_for(lock, std::chrono::seconds(3),
+                            [&] { return completedMetrics.size() >= kFrameCount; }))
+        {
+            lock.unlock();
+            REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+            lock.lock();
+        }
+    }
+    REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+
+    CHECK(encoder.GetInFlightFrameCount() == 0);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        REQUIRE(completedMetrics.size() == kFrameCount);
+        CHECK(seenFrameNumbers.size() == kFrameCount);
+        CHECK(nalCount > 0);
+        for (const VideoEncoder::FrameMetrics& metrics : completedMetrics)
+        {
+            CHECK_FALSE(metrics.frameDropped);
+            CHECK(std::isfinite(metrics.gpuCopyMs));
+            CHECK(metrics.gpuCopyMs >= 0.0);
+            CHECK(std::isfinite(metrics.encodeSubmitMs));
+            CHECK(metrics.encodeSubmitMs >= 0.0);
+            CHECK(std::isfinite(metrics.callbackLatencyMs));
+            CHECK(metrics.callbackLatencyMs >= 0.0);
+            CHECK(std::isfinite(metrics.totalLatencyMs));
+            CHECK(metrics.totalLatencyMs >= metrics.callbackLatencyMs);
+        }
+    }
+
+    [queue release];
+    [device release];
+}
+
+TEST_CASE("In-process VideoToolbox shutdown drains rapid in-flight frames exactly once",
+          "[video][encoder][videotoolbox]")
+{
+    const bool forceSoftware = GENERATE(false, true);
+    INFO("forceSoftware=" << forceSoftware);
+
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    REQUIRE(device != nil);
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    REQUIRE(queue != nil);
+    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
+                                                       (__bridge void*)queue);
+
+    for (int iteration = 0; iteration < 5; ++iteration)
+    {
+        std::mutex mutex;
+        size_t completedCount = 0;
+        std::set<uint64_t> seenFrameNumbers;
+
+        VideoEncoder encoder;
+        encoder.SetForceSoftwareEncoderForTesting(forceSoftware);
+        REQUIRE(encoder.Initialize(128, 64, 60, 8, graphics, oxr::protocol::VideoCodec::H264));
+        REQUIRE(encoder.EncoderHelperPid() == -1);
+
+        size_t submittedCount = 0;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            FrameSource frame = {};
+            frame.left = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, 0xff204060u);
+            frame.right = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm, 0xff604020u);
+            const bool submitted = encoder.EncodeStereo(
+                std::move(frame),
+                static_cast<int64_t>(i + 1) * 16'666'667,
+                [](const uint8_t*, size_t, bool, int64_t) {},
+                [&](const VideoEncoder::FrameMetrics& metrics) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ++completedCount;
+                    seenFrameNumbers.insert(metrics.frameNumber);
+                });
+            if (submitted)
+            {
+                ++submittedCount;
+            }
+        }
+        REQUIRE(submittedCount > 0);
+        REQUIRE(encoder.Shutdown(std::chrono::seconds(5)));
+        CHECK(encoder.GetInFlightFrameCount() == 0);
+
+        std::lock_guard<std::mutex> lock(mutex);
+        CHECK(completedCount == submittedCount);
+        CHECK(seenFrameNumbers.size() == submittedCount);
+    }
+
+    [queue release];
+    [device release];
+}

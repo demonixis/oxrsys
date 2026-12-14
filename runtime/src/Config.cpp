@@ -691,13 +691,15 @@ bool Config::ResolveConfigFilePath(std::string& resolvedPath, bool& fileExists) 
 {
     const std::string preferredConfigPath = appSupportDir + "/oxrsys-runtime.toml";
     const std::string legacyConfigPath = dylibDir + "/oxrsys-runtime.toml";
-    if (std::filesystem::exists(preferredConfigPath))
+    std::error_code ec;
+    if (std::filesystem::exists(preferredConfigPath, ec) && !ec)
     {
         resolvedPath = preferredConfigPath;
         fileExists = true;
         return true;
     }
-    if (std::filesystem::exists(legacyConfigPath))
+    ec.clear();
+    if (std::filesystem::exists(legacyConfigPath, ec) && !ec)
     {
         resolvedPath = legacyConfigPath;
         fileExists = true;
@@ -904,19 +906,32 @@ void Config::SetupLogging()
     // File sink — optional, rotating 5MB with 2 backups
     if (values_.fileLogging)
     {
-        try
+        std::error_code ec;
+        const std::filesystem::path logDir = std::filesystem::path(logFilePath).parent_path();
+        if (!logDir.empty())
         {
-            std::filesystem::create_directories(std::filesystem::path(logFilePath).parent_path());
-            auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                logFilePath, 5 * 1024 * 1024, 2);
-            fileSink->set_level(spdlog::level::debug);
-            sinks.push_back(fileSink);
+            std::filesystem::create_directories(logDir, ec);
         }
-        catch (const spdlog::spdlog_ex& ex)
+        if (ec)
         {
-            // Can't log yet, just skip file logging
-            fprintf(stderr, "OXRSys: Failed to create log file %s: %s\n",
-                    logFilePath.c_str(), ex.what());
+            fprintf(stderr, "OXRSys: Failed to create log directory %s: %s\n",
+                    logDir.c_str(), ec.message().c_str());
+        }
+        else
+        {
+            try
+            {
+                auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                    logFilePath, 5 * 1024 * 1024, 2);
+                fileSink->set_level(spdlog::level::debug);
+                sinks.push_back(fileSink);
+            }
+            catch (const spdlog::spdlog_ex& ex)
+            {
+                // Can't log yet, just skip file logging
+                fprintf(stderr, "OXRSys: Failed to create log file %s: %s\n",
+                        logFilePath.c_str(), ex.what());
+            }
         }
     }
 
@@ -1020,7 +1035,23 @@ void Config::StartLogcatCapture()
         return;
     }
 
-    std::filesystem::create_directories(std::filesystem::path(questLogFilePath).parent_path());
+    std::error_code ec;
+    const std::filesystem::path questLogDir =
+        std::filesystem::path(questLogFilePath).parent_path();
+    if (!questLogDir.empty())
+    {
+        std::filesystem::create_directories(questLogDir, ec);
+    }
+    if (ec)
+    {
+        spdlog::warn("Failed to create directory {} for quest log: {}",
+                     questLogDir.string(), ec.message());
+        fclose(logcatPipe_);
+        logcatPipe_ = nullptr;
+        kill(pid, SIGTERM);
+        WaitForLogcatProcessExit(static_cast<int>(pid));
+        return;
+    }
     logcatFile_ = fopen(questLogFilePath.c_str(), "w");
     if (logcatFile_ == nullptr)
     {

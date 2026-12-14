@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -155,6 +156,11 @@ int64_t UnixTimeMilliseconds()
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+double JsonFiniteDouble(double value)
+{
+    return std::isfinite(value) ? value : 0.0;
+}
+
 void WriteStreamingStats(std::ofstream& file, const RuntimeStatus::StreamingStats& stats)
 {
     file << "  \"streaming_stats\": {\n";
@@ -180,8 +186,8 @@ void WriteStreamingStats(std::ofstream& file, const RuntimeStatus::StreamingStat
     file << "    \"abr_mode\": \"" << JsonEscape(stats.abrMode) << "\",\n";
     file << "    \"abr_state\": \"" << JsonEscape(stats.abrState) << "\",\n";
     file << "    \"abr_profile\": \"" << JsonEscape(stats.abrProfile) << "\",\n";
-    file << "    \"resolution_scale\": " << stats.resolutionScale << ",\n";
-    file << "    \"dynamic_resolution_min_scale\": " << stats.dynamicResolutionMinScale << ",\n";
+    file << "    \"resolution_scale\": " << JsonFiniteDouble(stats.resolutionScale) << ",\n";
+    file << "    \"dynamic_resolution_min_scale\": " << JsonFiniteDouble(stats.dynamicResolutionMinScale) << ",\n";
     file << "    \"stream_reconfigure\": " << (stats.streamReconfigure ? "true" : "false") << ",\n";
     file << "    \"stream_config_sequence\": " << stats.streamConfigSequence << ",\n";
     file << "    \"passthrough_enabled\": " << (stats.passthroughEnabled ? "true" : "false") << ",\n";
@@ -191,25 +197,25 @@ void WriteStreamingStats(std::ofstream& file, const RuntimeStatus::StreamingStat
     file << "    \"spatial_enabled\": " << (stats.spatialEnabled ? "true" : "false") << ",\n";
     file << "    \"headset_audio\": " << (stats.headsetAudio ? "true" : "false") << ",\n";
     file << "    \"latency_ms\": {\n";
-    file << "      \"server_pipeline\": " << stats.serverPipelineLatencyMs << ",\n";
-    file << "      \"client_pipeline\": " << stats.clientPipelineLatencyMs << ",\n";
-    file << "      \"client_receive_to_submit\": " << stats.clientReceiveToSubmitMs << ",\n";
-    file << "      \"client_decode\": " << stats.clientDecodeMs << ",\n";
-    file << "      \"client_compositor\": " << stats.clientCompositorMs << ",\n";
-    file << "      \"prediction_horizon\": " << stats.predictionHorizonMs << ",\n";
-    file << "      \"displayed_frame_age\": " << stats.displayedFrameAgeMs << "\n";
+    file << "      \"server_pipeline\": " << JsonFiniteDouble(stats.serverPipelineLatencyMs) << ",\n";
+    file << "      \"client_pipeline\": " << JsonFiniteDouble(stats.clientPipelineLatencyMs) << ",\n";
+    file << "      \"client_receive_to_submit\": " << JsonFiniteDouble(stats.clientReceiveToSubmitMs) << ",\n";
+    file << "      \"client_decode\": " << JsonFiniteDouble(stats.clientDecodeMs) << ",\n";
+    file << "      \"client_compositor\": " << JsonFiniteDouble(stats.clientCompositorMs) << ",\n";
+    file << "      \"prediction_horizon\": " << JsonFiniteDouble(stats.predictionHorizonMs) << ",\n";
+    file << "      \"displayed_frame_age\": " << JsonFiniteDouble(stats.displayedFrameAgeMs) << "\n";
     file << "    },\n";
     file << "    \"encode_ms\": {\n";
-    file << "      \"queue_avg\": " << stats.encodeQueueAverageMs << ",\n";
-    file << "      \"queue_p95\": " << stats.encodeQueueP95Ms << ",\n";
-    file << "      \"gpu_avg\": " << stats.encodeGpuAverageMs << ",\n";
-    file << "      \"gpu_p95\": " << stats.encodeGpuP95Ms << ",\n";
-    file << "      \"submit_avg\": " << stats.encodeSubmitAverageMs << ",\n";
-    file << "      \"submit_p95\": " << stats.encodeSubmitP95Ms << ",\n";
-    file << "      \"callback_avg\": " << stats.encodeCallbackAverageMs << ",\n";
-    file << "      \"callback_p95\": " << stats.encodeCallbackP95Ms << ",\n";
-    file << "      \"total_avg\": " << stats.encodeTotalAverageMs << ",\n";
-    file << "      \"total_p95\": " << stats.encodeTotalP95Ms << "\n";
+    file << "      \"queue_avg\": " << JsonFiniteDouble(stats.encodeQueueAverageMs) << ",\n";
+    file << "      \"queue_p95\": " << JsonFiniteDouble(stats.encodeQueueP95Ms) << ",\n";
+    file << "      \"gpu_avg\": " << JsonFiniteDouble(stats.encodeGpuAverageMs) << ",\n";
+    file << "      \"gpu_p95\": " << JsonFiniteDouble(stats.encodeGpuP95Ms) << ",\n";
+    file << "      \"submit_avg\": " << JsonFiniteDouble(stats.encodeSubmitAverageMs) << ",\n";
+    file << "      \"submit_p95\": " << JsonFiniteDouble(stats.encodeSubmitP95Ms) << ",\n";
+    file << "      \"callback_avg\": " << JsonFiniteDouble(stats.encodeCallbackAverageMs) << ",\n";
+    file << "      \"callback_p95\": " << JsonFiniteDouble(stats.encodeCallbackP95Ms) << ",\n";
+    file << "      \"total_avg\": " << JsonFiniteDouble(stats.encodeTotalAverageMs) << ",\n";
+    file << "      \"total_p95\": " << JsonFiniteDouble(stats.encodeTotalP95Ms) << "\n";
     file << "    },\n";
     file << "    \"counters\": {\n";
     file << "      \"encoded_frames_total\": " << stats.encodedFramesTotal << ",\n";

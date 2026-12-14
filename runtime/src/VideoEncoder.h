@@ -228,6 +228,10 @@ private:
     // in-process fallback is not starved of slots.
     void OnHelperDied();
 
+    struct CompressionCallbackBridge;
+    void* TakeInProcessContext(uint64_t cookie);
+    void ReclaimInProcessFrames(const char* reason);
+
     struct VideoToolboxState
     {
         void* session = nullptr;          // VTCompressionSessionRef
@@ -293,6 +297,15 @@ private:
     // Source of helper cookies: unique for the encoder's lifetime, unlike a
     // context address, which the allocator may hand to the next frame.
     std::atomic<uint64_t> nextHelperCookie_{0};
+    // In-process VideoToolbox contexts indexed by monotonic cookie rather than
+    // raw pointer, mirroring helperContexts_. VTCompressionSessionEncodeFrame
+    // may invoke the output callback synchronously before returning or
+    // concurrently on another thread, so publishing before the call and
+    // reclaiming by cookie on submit failure guarantees the context is never
+    // dereferenced after ownership transfers and never double-freed.
+    std::mutex inProcessContextMutex_;
+    std::unordered_map<uint64_t, void*> inProcessContexts_; // cookie -> EncodeFrameContext*
+    std::atomic<uint64_t> nextInProcessCookie_{0};
     std::atomic_bool initialized_{false};
     uint32_t frameCount_ = 0;
     std::atomic<bool> forceKeyframe_{false};

@@ -60,6 +60,12 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(sizeof(RequestKeyframe) == 12);
     STATIC_REQUIRE(sizeof(HapticsCommand) == 16);
     STATIC_REQUIRE(sizeof(NackRequest) == 24);
+    STATIC_REQUIRE(offsetof(NackRequest, frameIndex) == 4);
+    STATIC_REQUIRE(offsetof(NackRequest, packetIndexStart) == 8);
+    STATIC_REQUIRE(offsetof(NackRequest, totalPackets) == 10);
+    STATIC_REQUIRE(offsetof(NackRequest, reserved2) == 12);
+    STATIC_REQUIRE(offsetof(NackRequest, missingBitmask) == 16);
+    static_assert(offsetof(NackRequest, missingBitmask) == 16);
     STATIC_REQUIRE(sizeof(StreamConfigUpdate) == 68);
     STATIC_REQUIRE(sizeof(StreamConfigAck) == 16);
     STATIC_REQUIRE(SERVER_FEATURE_STREAM_RECONFIGURE == 0x00000010);

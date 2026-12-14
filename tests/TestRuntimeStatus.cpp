@@ -5,10 +5,12 @@
 #include "Config.h"
 #include "RuntimeStatus.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 
@@ -294,6 +296,83 @@ TEST_CASE("RuntimeStatus writes connection diagnostics", "[runtime-status]")
     RuntimeStatus::SetPeerToPeerLink("off");
     CHECK(Contains(ReadFile(statusPath), "\"peer_to_peer_link\": \"off\""));
 
+    std::error_code ec;
+    std::filesystem::remove(statusPath, ec);
+    std::filesystem::remove_all(home, ec);
+}
+
+TEST_CASE("RuntimeStatus replaces non-finite streaming stats with finite JSON numbers",
+          "[runtime-status]")
+{
+    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path home =
+        std::filesystem::temp_directory_path() /
+        ("openxr-runtime-status-finite-test-" + std::to_string(suffix));
+    std::filesystem::create_directories(home);
+    setenv("HOME", home.string().c_str(), 1);
+    const std::filesystem::path statusPath = Config::Get().runtimeStatusPath;
+    REQUIRE(statusPath.string().rfind(std::filesystem::temp_directory_path().string(), 0) == 0);
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double posInf = std::numeric_limits<double>::infinity();
+    const double negInf = -std::numeric_limits<double>::infinity();
+
+    RuntimeStatus::SetApplicationName("Finite JSON Test");
+    RuntimeStatus::SetStreaming("wifi", "Quest 3");
+
+    RuntimeStatus::StreamingStats stats = {};
+    stats.sampleUnixMilliseconds = 1800000000123;
+    stats.resolutionScale = nan;
+    stats.dynamicResolutionMinScale = posInf;
+    stats.serverPipelineLatencyMs = nan;
+    stats.clientPipelineLatencyMs = posInf;
+    stats.clientReceiveToSubmitMs = negInf;
+    stats.clientDecodeMs = nan;
+    stats.clientCompositorMs = posInf;
+    stats.predictionHorizonMs = negInf;
+    stats.displayedFrameAgeMs = nan;
+    stats.encodeQueueAverageMs = nan;
+    stats.encodeQueueP95Ms = posInf;
+    stats.encodeGpuAverageMs = negInf;
+    stats.encodeGpuP95Ms = 3.25;
+    stats.encodeSubmitAverageMs = nan;
+    stats.encodeSubmitP95Ms = posInf;
+    stats.encodeCallbackAverageMs = negInf;
+    stats.encodeCallbackP95Ms = nan;
+    stats.encodeTotalAverageMs = posInf;
+    stats.encodeTotalP95Ms = 8.5;
+    RuntimeStatus::SetStreamingStats(stats);
+
+    const std::string json = ReadFile(statusPath);
+    CHECK(Contains(json, "\"resolution_scale\": 0"));
+    CHECK(Contains(json, "\"dynamic_resolution_min_scale\": 0"));
+    CHECK(Contains(json, "\"server_pipeline\": 0"));
+    CHECK(Contains(json, "\"client_pipeline\": 0"));
+    CHECK(Contains(json, "\"client_receive_to_submit\": 0"));
+    CHECK(Contains(json, "\"client_decode\": 0"));
+    CHECK(Contains(json, "\"client_compositor\": 0"));
+    CHECK(Contains(json, "\"prediction_horizon\": 0"));
+    CHECK(Contains(json, "\"displayed_frame_age\": 0"));
+    CHECK(Contains(json, "\"queue_avg\": 0"));
+    CHECK(Contains(json, "\"queue_p95\": 0"));
+    CHECK(Contains(json, "\"gpu_avg\": 0"));
+    CHECK(Contains(json, "\"gpu_p95\": 3.25"));
+    CHECK(Contains(json, "\"submit_avg\": 0"));
+    CHECK(Contains(json, "\"submit_p95\": 0"));
+    CHECK(Contains(json, "\"callback_avg\": 0"));
+    CHECK(Contains(json, "\"callback_p95\": 0"));
+    CHECK(Contains(json, "\"total_avg\": 0"));
+    CHECK(Contains(json, "\"total_p95\": 8.5"));
+
+    std::string lowered = json;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    CHECK_FALSE(Contains(lowered, ": nan"));
+    CHECK_FALSE(Contains(lowered, ": -nan"));
+    CHECK_FALSE(Contains(lowered, ": inf"));
+    CHECK_FALSE(Contains(lowered, ": -inf"));
+
+    RuntimeStatus::SetIdle();
     std::error_code ec;
     std::filesystem::remove(statusPath, ec);
     std::filesystem::remove_all(home, ec);

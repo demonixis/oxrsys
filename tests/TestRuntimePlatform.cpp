@@ -5,6 +5,7 @@
 #include "RuntimePlatform.h"
 #include "RuntimeSockets.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <string>
 #include <thread>
@@ -14,6 +15,8 @@
 #include <pthread/qos.h>
 #include <spawn.h>
 #include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -191,4 +194,140 @@ TEST_CASE("SetCurrentThreadTimeSensitive raises the calling thread's priority",
     worker.join();
     CHECK(queried);
     CHECK(stateOk);
+}
+
+TEST_CASE("RuntimeSockets SelectOneReadable reports timeout, readability, EOF, and errors",
+          "[runtime-sockets]")
+{
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(
+              oxrsys::runtime_socket::InvalidSocket, 0, 0) == -1);
+    CHECK(errno == EBADF);
+
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(-2, 0, 0) == -1);
+    CHECK(errno == EBADF);
+
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    REQUIRE(oxrsys::runtime_socket::SetCloseOnExec(fds[0]));
+    REQUIRE(oxrsys::runtime_socket::SetCloseOnExec(fds[1]));
+
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], -1, 0) == -1);
+    CHECK(errno == EINVAL);
+
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, -1) == -1);
+    CHECK(errno == EINVAL);
+
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, 0) == 0);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, 500) == 0);
+
+    const char byte = 'x';
+    REQUIRE(write(fds[1], &byte, 1) == 1);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, 100000) == 1);
+
+    char received = 0;
+    REQUIRE(read(fds[0], &received, 1) == 1);
+    CHECK(received == byte);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, 0) == 0);
+
+    // Peer EOF must report readable so callers observe recv() == 0, matching select().
+    close(fds[1]);
+    fds[1] = -1;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(fds[0], 0, 100000) == 1);
+
+    // A closed descriptor must fail with EBADF rather than returning poll()'s POLLNVAL as ready.
+    const int closedFd = fds[0];
+    close(fds[0]);
+    fds[0] = -1;
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(closedFd, 0, 0) == -1);
+    CHECK(errno == EBADF);
+}
+
+TEST_CASE("RuntimeSockets SelectOneReadable handles descriptors at or above FD_SETSIZE",
+          "[runtime-sockets]")
+{
+    constexpr int kHighFdBase = FD_SETSIZE >= 1024 ? FD_SETSIZE + 26 : 1050;
+    static_assert(kHighFdBase >= 1024);
+    static_assert(kHighFdBase >= FD_SETSIZE);
+
+    rlimit original = {};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &original) == 0);
+
+    struct ScopedRlimitRestore
+    {
+        rlimit saved;
+        bool active = false;
+        ~ScopedRlimitRestore()
+        {
+            if (active)
+            {
+                (void)setrlimit(RLIMIT_NOFILE, &saved);
+            }
+        }
+    } restoreGuard{original, false};
+
+    if (original.rlim_cur <= static_cast<rlim_t>(kHighFdBase))
+    {
+        const rlim_t targetLimit = static_cast<rlim_t>(kHighFdBase + 16);
+        if (original.rlim_max != RLIM_INFINITY && original.rlim_max < targetLimit)
+        {
+            SKIP("RLIMIT_NOFILE hard limit is below FD_SETSIZE + 26 in this environment");
+        }
+        rlimit raised = original;
+        raised.rlim_cur = targetLimit;
+        if (setrlimit(RLIMIT_NOFILE, &raised) != 0)
+        {
+            SKIP("RLIMIT_NOFILE could not be raised above FD_SETSIZE in this environment");
+        }
+        restoreGuard.active = true;
+    }
+
+    int fds[2] = {-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    REQUIRE(oxrsys::runtime_socket::SetCloseOnExec(fds[0]));
+    REQUIRE(oxrsys::runtime_socket::SetCloseOnExec(fds[1]));
+
+    int highFd = fcntl(fds[0], F_DUPFD_CLOEXEC, kHighFdBase);
+    if (highFd < 0 && errno == EINVAL)
+    {
+        highFd = fcntl(fds[0], F_DUPFD, kHighFdBase);
+        if (highFd >= 0)
+        {
+            (void)oxrsys::runtime_socket::SetCloseOnExec(highFd);
+        }
+    }
+    if (highFd < 0)
+    {
+        close(fds[0]);
+        close(fds[1]);
+        SKIP("fcntl(F_DUPFD) could not allocate a descriptor >= FD_SETSIZE");
+    }
+
+    REQUIRE(highFd >= FD_SETSIZE);
+    REQUIRE(highFd >= 1024);
+
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(highFd, 0, 0) == 0);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(highFd, 0, 1000) == 0);
+
+    const char byte = 'z';
+    REQUIRE(write(fds[1], &byte, 1) == 1);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(highFd, 0, 100000) == 1);
+
+    char received = 0;
+    REQUIRE(read(highFd, &received, 1) == 1);
+    CHECK(received == byte);
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(highFd, 0, 0) == 0);
+
+    const int closedHighFd = highFd;
+    close(highFd);
+    errno = 0;
+    CHECK(oxrsys::runtime_socket::SelectOneReadable(closedHighFd, 0, 0) == -1);
+    CHECK(errno == EBADF);
+
+    close(fds[0]);
+    close(fds[1]);
 }

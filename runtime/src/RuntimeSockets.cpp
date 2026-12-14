@@ -3,11 +3,13 @@
 #include "RuntimeSockets.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
-#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 
 namespace oxrsys::runtime_socket
@@ -191,19 +193,49 @@ bool SetNonBlocking(SocketHandle socket, bool enabled)
 
 int SelectOneReadable(SocketHandle socket, long seconds, long microseconds)
 {
-    if (!IsValid(socket))
+    if (!IsValid(socket) || socket < 0)
     {
+        errno = EBADF;
+        return -1;
+    }
+    if (seconds < 0 || microseconds < 0)
+    {
+        errno = EINVAL;
         return -1;
     }
 
-    fd_set readSet;
-    FD_ZERO(&readSet);
-    FD_SET(socket, &readSet);
-    timeval timeout = {};
-    timeout.tv_sec = seconds;
-    timeout.tv_usec = microseconds;
+    constexpr int64_t kMaxTimeoutMs = std::numeric_limits<int>::max();
+    const int64_t sec = static_cast<int64_t>(seconds);
+    const int64_t usec = static_cast<int64_t>(microseconds);
+    const int64_t extraMs = usec / 1000 + (usec % 1000 != 0 ? 1 : 0);
+    int timeoutMs = 0;
+    if (sec > kMaxTimeoutMs / 1000)
+    {
+        timeoutMs = std::numeric_limits<int>::max();
+    }
+    else
+    {
+        const int64_t secMs = sec * 1000;
+        timeoutMs = (extraMs > kMaxTimeoutMs - secMs)
+                        ? std::numeric_limits<int>::max()
+                        : static_cast<int>(secMs + extraMs);
+    }
 
-    return select(socket + 1, &readSet, nullptr, nullptr, &timeout);
+    pollfd descriptor = {};
+    descriptor.fd = socket;
+    descriptor.events = POLLIN;
+
+    const int result = poll(&descriptor, 1, timeoutMs);
+    if (result <= 0)
+    {
+        return result;
+    }
+    if ((descriptor.revents & POLLNVAL) != 0)
+    {
+        errno = EBADF;
+        return -1;
+    }
+    return (descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0 ? 1 : 0;
 }
 
 int Send(SocketHandle socket, const void* data, size_t size, int flags)

@@ -281,6 +281,56 @@ inline SessionConfigSnapshot BuildSessionSnapshot(
 
 } // namespace oxrsys::streaming_layout
 
+namespace oxrsys::streaming_latency
+{
+
+inline bool HasFiniteFields(const oxr::protocol::LatencyReport& report)
+{
+    return std::isfinite(report.receiveToDecoderSubmitMs) &&
+           std::isfinite(report.decodeLatencyMs) &&
+           std::isfinite(report.compositorLatencyMs) &&
+           std::isfinite(report.totalClientLatencyMs) &&
+           std::isfinite(report.displayedFrameAgeMs);
+}
+
+inline bool UpdateClientPipelineLatencyEwma(float& pipelineLatencyMs,
+                                            const oxr::protocol::LatencyReport& report)
+{
+    if (!HasFiniteFields(report))
+    {
+        return false;
+    }
+
+    const float previous = std::isfinite(pipelineLatencyMs) ? pipelineLatencyMs : 0.0f;
+    const float smoothed = previous * 0.8f + report.totalClientLatencyMs * 0.2f;
+    if (!std::isfinite(smoothed))
+    {
+        return false;
+    }
+
+    pipelineLatencyMs = smoothed;
+    return true;
+}
+
+inline float ComputePredictionHorizonMs(float serverPipelineLatencyMs,
+                                        float clientPipelineLatencyMs)
+{
+    if (!std::isfinite(serverPipelineLatencyMs) || !std::isfinite(clientPipelineLatencyMs))
+    {
+        return 0.0f;
+    }
+
+    const float horizonMs = serverPipelineLatencyMs + clientPipelineLatencyMs;
+    if (!std::isfinite(horizonMs))
+    {
+        return std::signbit(horizonMs) ? 0.0f : 80.0f;
+    }
+
+    return std::clamp(horizonMs, 0.0f, 80.0f);
+}
+
+} // namespace oxrsys::streaming_latency
+
 /**
  * Streaming server that broadcasts its presence and streams VR content
  * to a connected headset client (Quest, Pico, etc.).

@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <utility>
@@ -612,23 +613,44 @@ void EmitSampleNalUnits(CMSampleBufferRef sampleBuffer, bool isKeyframe,
         return;
     }
 
+    size_t lengthAtOffset = 0;
     size_t totalLength = 0;
     char* dataPointer = nullptr;
-    if (CMBlockBufferGetDataPointer(dataBuffer, 0, nullptr, &totalLength, &dataPointer) != noErr ||
-        dataPointer == nullptr || totalLength == 0)
+    const OSStatus ptrStatus = CMBlockBufferGetDataPointer(
+        dataBuffer, 0, &lengthAtOffset, &totalLength, &dataPointer);
+
+    std::vector<uint8_t> contiguousData;
+    const uint8_t* sampleBytes = nullptr;
+    if (ptrStatus == kCMBlockBufferNoErr && dataPointer != nullptr &&
+        totalLength > 0 && lengthAtOffset >= totalLength)
     {
-        return;
+        sampleBytes = reinterpret_cast<const uint8_t*>(dataPointer);
+    }
+    else
+    {
+        totalLength = CMBlockBufferGetDataLength(dataBuffer);
+        if (totalLength == 0)
+        {
+            return;
+        }
+        contiguousData.resize(totalLength);
+        if (CMBlockBufferCopyDataBytes(dataBuffer, 0, totalLength, contiguousData.data()) !=
+            kCMBlockBufferNoErr)
+        {
+            return;
+        }
+        sampleBytes = contiguousData.data();
     }
 
     size_t offset = 0;
     while (offset + 4 <= totalLength)
     {
         uint32_t naluLength = 0;
-        memcpy(&naluLength, dataPointer + offset, 4);
+        memcpy(&naluLength, sampleBytes + offset, 4);
         naluLength = CFSwapInt32BigToHost(naluLength);
         offset += 4;
 
-        if (naluLength == 0 || offset + naluLength > totalLength)
+        if (naluLength == 0 || naluLength > totalLength - offset)
         {
             break;
         }
@@ -638,7 +660,7 @@ void EmitSampleNalUnits(CMSampleBufferRef sampleBuffer, bool isKeyframe,
         nalUnit[1] = 0x00;
         nalUnit[2] = 0x00;
         nalUnit[3] = 0x01;
-        memcpy(nalUnit.data() + 4, dataPointer + offset, naluLength);
+        memcpy(nalUnit.data() + 4, sampleBytes + offset, naluLength);
 
         callback(nalUnit.data(), nalUnit.size(), isKeyframe, timestampNs);
         offset += naluLength;
@@ -845,44 +867,54 @@ bool EncodeVideoTextureCopy(id<MTLCommandBuffer> commandBuffer,
 
 } // namespace
 
-static void CompressionOutputCallback(void* /*outputCallbackRefCon*/,
-                                       void* sourceFrameRefCon,
-                                       OSStatus status,
-                                       VTEncodeInfoFlags infoFlags,
-                                       CMSampleBufferRef sampleBuffer)
+struct VideoEncoder::CompressionCallbackBridge
 {
-    auto* context = static_cast<EncodeFrameContext*>(sourceFrameRefCon);
-    if (context == nullptr)
+    static void Callback(void* outputCallbackRefCon,
+                         void* sourceFrameRefCon,
+                         OSStatus status,
+                         VTEncodeInfoFlags infoFlags,
+                         CMSampleBufferRef sampleBuffer)
     {
-        return;
-    }
+        auto* encoder = static_cast<VideoEncoder*>(outputCallbackRefCon);
+        if (encoder == nullptr)
+        {
+            return;
+        }
+        const uint64_t cookie =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sourceFrameRefCon));
+        auto* context = static_cast<EncodeFrameContext*>(encoder->TakeInProcessContext(cookie));
+        if (context == nullptr)
+        {
+            return;
+        }
 
-    if (status != noErr || sampleBuffer == nullptr || (infoFlags & kVTEncodeInfo_FrameDropped))
-    {
-        FinalizeEncodeFrame(context, true);
-        return;
-    }
+        if (status != noErr || sampleBuffer == nullptr || (infoFlags & kVTEncodeInfo_FrameDropped))
+        {
+            FinalizeEncodeFrame(context, true);
+            return;
+        }
 
-    bool isKeyframe = IsKeyframeSample(sampleBuffer);
-    context->metrics.keyframe = isKeyframe;
-    try
-    {
-        EmitSampleNalUnits(sampleBuffer, isKeyframe, context->codec, context->nalCallback);
+        bool isKeyframe = IsKeyframeSample(sampleBuffer);
+        context->metrics.keyframe = isKeyframe;
+        try
+        {
+            EmitSampleNalUnits(sampleBuffer, isKeyframe, context->codec, context->nalCallback);
+        }
+        catch (const std::exception& error)
+        {
+            spdlog::warn("VideoEncoder: NAL callback threw: {}", error.what());
+            FinalizeEncodeFrame(context, true);
+            return;
+        }
+        catch (...)
+        {
+            spdlog::warn("VideoEncoder: NAL callback threw an unknown exception");
+            FinalizeEncodeFrame(context, true);
+            return;
+        }
+        FinalizeEncodeFrame(context, false);
     }
-    catch (const std::exception& error)
-    {
-        spdlog::warn("VideoEncoder: NAL callback threw: {}", error.what());
-        FinalizeEncodeFrame(context, true);
-        return;
-    }
-    catch (...)
-    {
-        spdlog::warn("VideoEncoder: NAL callback threw an unknown exception");
-        FinalizeEncodeFrame(context, true);
-        return;
-    }
-    FinalizeEncodeFrame(context, false);
-}
+};
 
 VideoEncoder::VideoEncoder() = default;
 
@@ -936,6 +968,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                                uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
                                oxr::protocol::VideoCodec codec)
 {
+    @autoreleasepool
+    {
     if (!Shutdown())
     {
         spdlog::error("VideoEncoder: Previous encoder generation did not drain");
@@ -1176,8 +1210,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         (__bridge CFDictionaryRef)encoderSpec,
         nullptr,
         kCFAllocatorDefault,
-        CompressionOutputCallback,
-        nullptr,
+        &VideoEncoder::CompressionCallbackBridge::Callback,
+        this,
         &compressionSession);
     if (status != noErr && hardwareInProcess)
     {
@@ -1195,7 +1229,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         status = VTCompressionSessionCreate(
             kCFAllocatorDefault, width, frameHeight_, VideoToolboxCodecType(codec_),
             (__bridge CFDictionaryRef)relaxedSpec, nullptr, kCFAllocatorDefault,
-            CompressionOutputCallback, nullptr, &compressionSession);
+            &VideoEncoder::CompressionCallbackBridge::Callback, this, &compressionSession);
     }
     if (status != noErr)
     {
@@ -1427,6 +1461,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={})",
                   VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset);
     return true;
+    }
 }
 
 bool VideoEncoder::CreateVideoRangeConversion(uint32_t width, uint32_t height)
@@ -1721,6 +1756,42 @@ void VideoEncoder::OnHelperDied()
     ReclaimHelperFrames("encoder helper died");
 }
 
+void* VideoEncoder::TakeInProcessContext(uint64_t cookie)
+{
+    std::lock_guard<std::mutex> lock(inProcessContextMutex_);
+    auto it = inProcessContexts_.find(cookie);
+    if (it == inProcessContexts_.end())
+    {
+        return nullptr;
+    }
+    void* context = it->second;
+    inProcessContexts_.erase(it);
+    return context;
+}
+
+void VideoEncoder::ReclaimInProcessFrames(const char* reason)
+{
+    std::vector<EncodeFrameContext*> pending;
+    {
+        std::lock_guard<std::mutex> lock(inProcessContextMutex_);
+        pending.reserve(inProcessContexts_.size());
+        for (const auto& entry : inProcessContexts_)
+        {
+            pending.push_back(static_cast<EncodeFrameContext*>(entry.second));
+        }
+        inProcessContexts_.clear();
+    }
+    if (!pending.empty() && reason != nullptr)
+    {
+        spdlog::warn("VideoEncoder: {} with {} frame(s) in flight - reclaiming their slots",
+                     reason, pending.size());
+    }
+    for (EncodeFrameContext* context : pending)
+    {
+        FinalizeEncodeFrame(context, true);
+    }
+}
+
 bool VideoEncoder::EncodeAlphaPack(void* commandBuffer, void* leftTexture, void* rightTexture, void* outputTexture,
                                    bool stereo, bool eyesSideBySide)
 {
@@ -1813,6 +1884,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                     VTCompressionSessionInvalidate(compressionSession);
                     CFRelease(compressionSession);
                 }
+                ReclaimInProcessFrames("VideoToolbox session invalidated");
                 {
                     std::lock_guard<std::mutex> completionLock(shutdownMutex_);
                     sessionShutdownComplete_ = true;
@@ -2642,8 +2714,9 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         }
 
         CMTime presentationTime = CMTimeMake(timestampNs, 1000000000);
-        auto submitStart = Clock::now();
+        const auto submitStart = Clock::now();
         OSStatus status = noErr;
+        EncodeFrameContext* failedContext = nullptr;
         {
             // Shutdown detaches and invalidates the VT session under the same
             // lock. Recheck after locking so a Metal completion racing teardown
@@ -2653,33 +2726,57 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                 (VTCompressionSessionRef)this->videoToolbox_.session;
             if (this->shuttingDown_.load() || compressionSession == nullptr)
             {
-                if (frameProps != nullptr)
-                {
-                    CFRelease(frameProps);
-                }
-                FinalizeEncodeFrame(context, true);
-                return;
+                context->encodeSubmitFinished = Clock::now();
+                failedContext = context;
             }
-            // A software session encodes a video-range 4:2:0 copy of the
-            // slot (EncoderSessionColor.h); VideoToolbox retains it for as
-            // long as it needs it, so the local reference is dropped below.
-            CVPixelBufferRef videoRangeBuffer =
-                (CVPixelBufferRef)this->ConvertToVideoRange(pixelBuffer);
-            status = VTCompressionSessionEncodeFrame(
-                compressionSession,
-                videoRangeBuffer != nullptr ? videoRangeBuffer : pixelBuffer,
-                presentationTime,
-                kCMTimeInvalid,
-                frameProps,
-                context,
-                nullptr);
-            if (videoRangeBuffer != nullptr)
+            else
             {
-                CVPixelBufferRelease(videoRangeBuffer);
+                // A software session encodes a video-range 4:2:0 copy of the
+                // slot (EncoderSessionColor.h); VideoToolbox retains it for as
+                // long as it needs it, so the local reference is dropped below.
+                CVPixelBufferRef videoRangeBuffer =
+                    (CVPixelBufferRef)this->ConvertToVideoRange(pixelBuffer);
+
+                // Publish ownership BEFORE calling VTCompressionSessionEncodeFrame:
+                // VideoToolbox may invoke CompressionCallbackBridge::Callback
+                // synchronously before returning or concurrently on another thread,
+                // finalizing and deleting `context`. Record submit telemetry here
+                // and never dereference `context` again once published; identify it
+                // only by cookie if the encode call fails without running the callback.
+                static_assert(sizeof(uintptr_t) >= sizeof(uint64_t));
+                const uint64_t cookie = this->nextInProcessCookie_.fetch_add(1) + 1;
+                const auto submitReady = Clock::now();
+                context->metrics.encodeSubmitMs = ToMilliseconds(submitReady - submitStart);
+                context->encodeSubmitFinished = submitReady;
+                {
+                    std::lock_guard<std::mutex> contextLock(this->inProcessContextMutex_);
+                    this->inProcessContexts_[cookie] = context;
+                }
+
+                status = VTCompressionSessionEncodeFrame(
+                    compressionSession,
+                    videoRangeBuffer != nullptr ? videoRangeBuffer : pixelBuffer,
+                    presentationTime,
+                    kCMTimeInvalid,
+                    frameProps,
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(cookie)),
+                    nullptr);
+                if (videoRangeBuffer != nullptr)
+                {
+                    CVPixelBufferRelease(videoRangeBuffer);
+                }
+
+                if (status != noErr)
+                {
+                    // Reclaim while still holding videoToolboxSessionMutex_ so
+                    // Shutdown cannot destroy `this` yet. If the callback already
+                    // ran synchronously for this failed frame, the cookie is gone
+                    // and we do not double-finalize.
+                    failedContext =
+                        static_cast<EncodeFrameContext*>(this->TakeInProcessContext(cookie));
+                }
             }
         }
-        context->metrics.encodeSubmitMs = ToMilliseconds(Clock::now() - submitStart);
-        context->encodeSubmitFinished = Clock::now();
 
         if (frameProps != nullptr)
         {
@@ -2689,7 +2786,11 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         if (status != noErr)
         {
             spdlog::warn("VideoEncoder: VTCompressionSessionEncodeFrame failed: {}", status);
-            FinalizeEncodeFrame(context, true);
+        }
+
+        if (failedContext != nullptr)
+        {
+            FinalizeEncodeFrame(failedContext, true);
         }
     }];
 
@@ -2825,42 +2926,62 @@ void VideoEncoder::ForceKeyframe()
 
 void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
 {
-    if (videoToolbox_.session == nullptr || bitrateMbps == bitrateMbps_)
+    @autoreleasepool
     {
-        return;
-    }
-
-    // Keep the out-of-process helper's bitrate in lockstep with the in-process
-    // fallback session.
-    if (useHelper_.load())
-    {
-        if (std::shared_ptr<EncoderHelperClient> client = AcquireHelperClient();
-            client != nullptr && client->IsAlive())
+        bool notifyHelper = false;
+        OSStatus status = noErr;
+        uint32_t previousBitrateMbps = 0;
         {
-            client->SetBitrate(bitrateMbps);
+            std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
+            VTCompressionSessionRef compressionSession =
+                (VTCompressionSessionRef)videoToolbox_.session;
+            if (compressionSession == nullptr || bitrateMbps == bitrateMbps_)
+            {
+                return;
+            }
+
+            previousBitrateMbps = bitrateMbps_;
+            notifyHelper = useHelper_.load();
+
+            int avgBitrate = bitrateMbps * 1000000;
+            CFNumberRef bitrateRef =
+                CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
+            status = VTSessionSetProperty(
+                compressionSession, kVTCompressionPropertyKey_AverageBitRate, bitrateRef);
+            CFRelease(bitrateRef);
+
+            if (status == noErr)
+            {
+                double peakBytesPerSecond = (double)(bitrateMbps * 1000000) * 1.5 / 8.0;
+                NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
+                VTSessionSetProperty(compressionSession,
+                    kVTCompressionPropertyKey_DataRateLimits,
+                    (__bridge CFArrayRef)dataRateLimits);
+
+                bitrateMbps_ = bitrateMbps;
+            }
         }
-    }
 
-    VTCompressionSessionRef compressionSession = (VTCompressionSessionRef)videoToolbox_.session;
+        // Keep the out-of-process helper's bitrate in lockstep with the in-process
+        // fallback session.
+        if (notifyHelper)
+        {
+            if (std::shared_ptr<EncoderHelperClient> client = AcquireHelperClient();
+                client != nullptr && client->IsAlive())
+            {
+                client->SetBitrate(bitrateMbps);
+            }
+        }
 
-    int avgBitrate = bitrateMbps * 1000000;
-    CFNumberRef bitrateRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &avgBitrate);
-    OSStatus status = VTSessionSetProperty(compressionSession,
-        kVTCompressionPropertyKey_AverageBitRate, bitrateRef);
-    CFRelease(bitrateRef);
-
-    if (status == noErr)
-    {
-        double peakBytesPerSecond = (double)(bitrateMbps * 1000000) * 1.5 / 8.0;
-        NSArray* dataRateLimits = @[@(peakBytesPerSecond), @(1.0)];
-        VTSessionSetProperty(compressionSession,
-            kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
-
-        spdlog::info("VideoEncoder: Bitrate changed {} -> {} Mbps", bitrateMbps_, bitrateMbps);
-        bitrateMbps_ = bitrateMbps;
-    }
-    else
-    {
-        spdlog::warn("VideoEncoder: Failed to set bitrate to {} Mbps: {}", bitrateMbps, status);
+        if (status == noErr)
+        {
+            spdlog::info("VideoEncoder: Bitrate changed {} -> {} Mbps",
+                         previousBitrateMbps, bitrateMbps);
+        }
+        else
+        {
+            spdlog::warn("VideoEncoder: Failed to set bitrate to {} Mbps: {}",
+                         bitrateMbps, status);
+        }
     }
 }
