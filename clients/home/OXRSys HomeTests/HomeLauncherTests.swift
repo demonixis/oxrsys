@@ -495,8 +495,8 @@ final class HomeLauncherTests: XCTestCase {
         try expect(merged.contains("client_reprojection = \"pose\""), "Expected default reprojection serialization")
         try expect(merged.contains("abr_mode = \"bitrate\""), "Expected default ABR serialization")
         try expect(merged.contains("dynamic_resolution_min_scale = 0.50"), "Expected default dynamic resolution serialization")
-        try expect(merged.contains("passthrough_enabled = false"), "Expected default passthrough serialization")
-        try expect(merged.contains("app_alpha_blend_passthrough = false"), "Expected default app alpha blend serialization")
+        try expect(merged.contains("passthrough_enabled = true"), "Expected default passthrough serialization")
+        try expect(merged.contains("app_alpha_blend_passthrough = true"), "Expected default app alpha blend serialization")
         try expect(merged.contains("occlusion_mode = \"off\""), "Expected default occlusion serialization")
         try expect(merged.contains("headset_audio = false"), "Expected default audio serialization")
         try expect(merged.contains("enabled = false"), "Expected default spatial serialization")
@@ -2782,18 +2782,23 @@ final class HomeLauncherTests: XCTestCase {
         // Customize Quest 3 Wi-Fi profile.
         model.selectHeadset(.quest3)
         model.setMainTransportSelection(.wifi)
+        try expect(model.serverConfig.passthroughEnabled && model.serverConfig.appAlphaBlendPassthrough,
+                   "Expected Quest 3 Wi-Fi preset to enable passthrough by default")
         model.updateStreamingConfig {
             $0.bitrateMbps = 88
             $0.refreshRateHz = 120
-            $0.passthroughEnabled = true
+            $0.passthroughEnabled = false
         }
+        try expect(!model.serverConfig.passthroughEnabled && !model.serverConfig.appAlphaBlendPassthrough,
+                   "Expected disabling passthrough to keep app alpha blend synced")
         model.saveStructuredConfig()
         try expect(model.isActiveProfileCustomized, "Expected Quest 3 Wi-Fi to be customized")
 
         // Switch to Vision Pro Wi-Fi, customize it separately.
         model.selectHeadset(.avp)
         try expect(model.serverConfig.bitrateMbps == 100 && model.serverConfig.refreshRateHz == 90
-            && model.serverConfig.encoder10Bit && !model.serverConfig.passthroughEnabled,
+            && model.serverConfig.encoder10Bit && !model.serverConfig.passthroughEnabled
+            && !model.serverConfig.appAlphaBlendPassthrough,
             "Expected AVP Wi-Fi preset on switch")
         model.updateStreamingConfig {
             $0.bitrateMbps = 135
@@ -2803,8 +2808,9 @@ final class HomeLauncherTests: XCTestCase {
 
         // Switch back to Quest 3 Wi-Fi -> custom overrides restored!
         model.selectHeadset(.quest3)
-        try expect(model.serverConfig.bitrateMbps == 88 && model.serverConfig.refreshRateHz == 120 && model.serverConfig.passthroughEnabled,
-                   "Expected Quest 3 Wi-Fi overrides preserved across headset switch")
+        try expect(model.serverConfig.bitrateMbps == 88 && model.serverConfig.refreshRateHz == 120
+            && !model.serverConfig.passthroughEnabled && !model.serverConfig.appAlphaBlendPassthrough,
+            "Expected Quest 3 Wi-Fi overrides preserved across headset switch")
         try expect(!model.serverConfig.fileLogging && model.serverConfig.questLogcat,
                    "Expected global settings preserved across headset switches")
 
@@ -2822,8 +2828,9 @@ final class HomeLauncherTests: XCTestCase {
         // Reset ONLY active profile (Quest 3 Wi-Fi) -> AVP Wi-Fi override & global settings MUST remain untouched!
         reloaded.resetActiveHeadsetProfile()
         try expect(!reloaded.isActiveProfileCustomized, "Expected Quest 3 Wi-Fi reset back to preset")
-        try expect(reloaded.serverConfig.bitrateMbps == 70 && reloaded.serverConfig.refreshRateHz == 90 && !reloaded.serverConfig.passthroughEnabled,
-                   "Expected Quest 3 Wi-Fi values restored to built-in preset")
+        try expect(reloaded.serverConfig.bitrateMbps == 70 && reloaded.serverConfig.refreshRateHz == 90
+            && reloaded.serverConfig.passthroughEnabled && reloaded.serverConfig.appAlphaBlendPassthrough,
+            "Expected Quest 3 Wi-Fi values restored to built-in preset")
         try expect(!reloaded.serverConfig.fileLogging && reloaded.serverConfig.questLogcat,
                    "Expected Reset Profile not to alter global settings")
 
@@ -3329,6 +3336,43 @@ final class HomeLauncherTests: XCTestCase {
         let diskAfterWait = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
         try expect(diskAfterWait.bitrateMbps == 115,
                    "Expected cancelled autosave not to overwrite disk with discarded edit")
+    }
+
+    func testUnifiedQuestPassthroughSyncsLegacySplitTomlOnLaunch() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let profilesURL = root.appendingPathComponent("headset_profiles.json")
+        let suiteName = "oxrsys-home-passthrough-sync-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacySplitToml = """
+        [streaming]
+        render_device = "quest3s"
+        passthrough_enabled = true
+        app_alpha_blend_passthrough = false
+        """
+        try legacySplitToml.write(to: configURL, atomically: true, encoding: .utf8)
+
+        let model = HomeAppModel(
+            defaults: defaults,
+            configFilePath: configURL.path,
+            profilesFilePath: profilesURL.path,
+            startBackgroundTasks: false
+        )
+        try expect(model.serverConfig.passthroughEnabled && model.serverConfig.appAlphaBlendPassthrough,
+                   "Expected legacy Quest passthrough_enabled=true to sync app_alpha_blend_passthrough=true")
+
+        let persisted = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        try expect(persisted.passthroughEnabled && persisted.appAlphaBlendPassthrough,
+                   "Expected synced passthrough flags to be persisted to oxrsys-runtime.toml")
+
+        model.updateStreamingConfig {
+            $0.passthroughEnabled = false
+        }
+        try expect(!model.serverConfig.passthroughEnabled && !model.serverConfig.appAlphaBlendPassthrough,
+                   "Expected single passthrough toggle off to clear both flags")
     }
 
     func testHomeAdbStatusResolutionPrefersReverseCapableBackends() throws {

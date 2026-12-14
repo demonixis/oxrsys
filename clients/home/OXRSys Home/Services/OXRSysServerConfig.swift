@@ -36,8 +36,8 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     var clientSharpening = 0.0
     var clientReprojection: ClientReprojectionSetting = .pose
     var abrMode: AbrModeSetting = .bitrate
-    var passthroughEnabled = false
-    var appAlphaBlendPassthrough = false
+    var passthroughEnabled = true
+    var appAlphaBlendPassthrough = true
     var occlusionMode: OcclusionModeSetting = .off
     var headsetAudio = false
     var stageHeightOffsetM = 0.0
@@ -146,11 +146,10 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     abr_mode = "bitrate"
 
     # Enable headset passthrough as a runtime feature.
-    passthrough_enabled = false
+    passthrough_enabled = true
 
-    # Advanced MR opt-in: expose OpenXR alpha-blend environment modes to apps.
-    # Keep false for normal VR apps so dark reflective content stays opaque.
-    app_alpha_blend_passthrough = false
+    # Expose OpenXR alpha-blend environment modes to apps when passthrough is enabled.
+    app_alpha_blend_passthrough = true
 
     # Occlusion mode: "off", "scene_mesh", or "environment_depth".
     occlusion_mode = "off"

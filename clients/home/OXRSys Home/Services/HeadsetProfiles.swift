@@ -73,10 +73,10 @@ nonisolated struct HeadsetProfileSettings: Equatable, Codable, Sendable {
         if !headset.supportsVisionProSharpening {
             copy.clientSharpening = 0.0
         }
-        if !headset.supportsQuestPassthrough {
+        if headset.supportsQuestPassthrough {
+            copy.appAlphaBlendPassthrough = copy.passthroughEnabled
+        } else {
             copy.passthroughEnabled = false
-        }
-        if !headset.supportsAppAlphaBlendPassthrough {
             copy.appAlphaBlendPassthrough = false
         }
         if !headset.supportsClientFoveation {
@@ -154,6 +154,8 @@ nonisolated enum HeadsetProfilePresets {
         let sendPacingMs = isWifi ? 3.0 : 0.0
         let sendPacingKeyframeMs = isWifi ? 6.0 : 0.0
 
+        let defaultPassthrough = headset.supportsQuestPassthrough
+
         func make(
             bitrateMbps: Int,
             refreshRateHz: Int,
@@ -181,8 +183,8 @@ nonisolated enum HeadsetProfilePresets {
                 clientSharpening: clientSharpening,
                 clientReprojection: .pose,
                 abrMode: .bitrate,
-                passthroughEnabled: false,
-                appAlphaBlendPassthrough: false
+                passthroughEnabled: defaultPassthrough,
+                appAlphaBlendPassthrough: defaultPassthrough
             )
         }
 

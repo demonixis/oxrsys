@@ -997,8 +997,18 @@ struct ContentView: View {
 
                 if headset.supportsQuestPassthrough {
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Passthrough", isOn: streamingBinding(\.passthroughEnabled))
-                        Text("Enables Quest passthrough when supported by the headset.")
+                        Toggle("Passthrough", isOn: Binding(
+                            get: { model.serverConfig.passthroughEnabled },
+                            set: { enabled in
+                                deferModelUpdate {
+                                    model.updateStreamingConfig {
+                                        $0.passthroughEnabled = enabled
+                                        $0.appAlphaBlendPassthrough = enabled
+                                    }
+                                }
+                            }
+                        ))
+                        Text("Enables Quest passthrough and OpenXR alpha-blend modes (restart the app to apply).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1213,16 +1223,6 @@ struct ContentView: View {
                                     Text(mode.displayName).tag(mode)
                                 }
                             }
-                        }
-                    }
-
-                    if headset.supportsAppAlphaBlendPassthrough {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 4) {
-                            Toggle("App alpha-blend passthrough", isOn: streamingBinding(\.appAlphaBlendPassthrough))
-                            Text("Restart-bound MR opt-in: advertises OpenXR alpha-blend modes to apps. Leave off for standard VR apps.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                     }
                 }

@@ -899,6 +899,9 @@ final class HomeAppModel: ObservableObject {
                 serverConfig.customRenderHeight = loadedStore.customRenderHeight
                 resetTransportToWifiIfUnsupported(for: activeHeadset)
                 materializeActiveProfile(persist: false)
+                if configExists && diskConfig.appAlphaBlendPassthrough != serverConfig.appAlphaBlendPassthrough {
+                    saveStructuredConfig(statusMessage: statusMessage)
+                }
             } else if configExists {
                 let targetHeadset = diskConfig.renderDevice
                 if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
@@ -918,6 +921,9 @@ final class HomeAppModel: ObservableObject {
                 )
                 profileStore = seededStore
                 materializeActiveProfile(persist: false)
+                if diskConfig.appAlphaBlendPassthrough != serverConfig.appAlphaBlendPassthrough {
+                    saveStructuredConfig(statusMessage: statusMessage)
+                }
             } else {
                 let targetHeadset: RenderDeviceSetting = .quest3
                 if targetHeadset != previousHeadset || diskConfig.transport != previousTransport {
@@ -1044,6 +1050,12 @@ final class HomeAppModel: ObservableObject {
         if serverConfig.renderDevice != previousRenderDevice {
             selectHeadset(serverConfig.renderDevice)
             return
+        }
+        if activeHeadset.supportsQuestPassthrough {
+            serverConfig.appAlphaBlendPassthrough = serverConfig.passthroughEnabled
+        } else {
+            serverConfig.passthroughEnabled = false
+            serverConfig.appAlphaBlendPassthrough = false
         }
         profileStore.setCustomDimensions(
             width: serverConfig.customRenderWidth,
