@@ -500,6 +500,8 @@ static void ConfigureTcpSocket(int socket)
 {
     int nodelay = 1;
     setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    timeval sendTimeout = {0, 500000};
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
 }
 
 static float ClampNormalized(float value)
@@ -1373,6 +1375,7 @@ bool XrApp::InitEgl()
     if (!eglInitialize(eglDisplay_, &major, &minor))
     {
         LOGE("eglInitialize failed");
+        eglDisplay_ = EGL_NO_DISPLAY;
         return false;
     }
     LOGI("EGL %d.%d initialized", major, minor);
@@ -1435,6 +1438,24 @@ bool XrApp::InitEgl()
     }
 
     LOGI("EGL context created (OpenGL ES 3.0) with AHardwareBuffer extensions");
+    return true;
+}
+
+bool XrApp::EnsureEglContextCurrent()
+{
+    if (eglDisplay_ == EGL_NO_DISPLAY || eglContext_ == EGL_NO_CONTEXT)
+    {
+        return false;
+    }
+    if (eglGetCurrentContext() == eglContext_)
+    {
+        return true;
+    }
+    if (!eglMakeCurrent(eglDisplay_, EGL_NO_SURFACE, EGL_NO_SURFACE, eglContext_))
+    {
+        LOGE("eglMakeCurrent failed: 0x%x", eglGetError());
+        return false;
+    }
     return true;
 }
 
@@ -1808,6 +1829,13 @@ bool XrApp::SetupActions()
     strncpy(actionInfo.localizedActionName, "Thumbstick", XR_MAX_LOCALIZED_ACTION_NAME_SIZE);
     XR_CHECK(xrCreateAction(actionSet_, &actionInfo, &thumbstickAction_), "xrCreateAction(thumbstick)");
 
+    // Thumbstick click action (boolean, both hands)
+    actionInfo.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+    strncpy(actionInfo.actionName, "thumbstick_click", XR_MAX_ACTION_NAME_SIZE);
+    strncpy(actionInfo.localizedActionName, "Thumbstick Click", XR_MAX_LOCALIZED_ACTION_NAME_SIZE);
+    XR_CHECK(xrCreateAction(actionSet_, &actionInfo, &thumbstickClickAction_),
+             "xrCreateAction(thumbstick_click)");
+
     // A/X button (boolean, both hands)
     actionInfo.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
     strncpy(actionInfo.actionName, "a_button", XR_MAX_ACTION_NAME_SIZE);
@@ -1833,7 +1861,7 @@ bool XrApp::SetupActions()
     strncpy(actionInfo.localizedActionName, "Haptic", XR_MAX_LOCALIZED_ACTION_NAME_SIZE);
     XR_CHECK(xrCreateAction(actionSet_, &actionInfo, &hapticAction_), "xrCreateAction(haptic)");
 
-    XrPath bindingPaths[17];
+    XrPath bindingPaths[19];
     xrStringToPath(instance_, "/user/hand/left/input/grip/pose", &bindingPaths[0]);
     xrStringToPath(instance_, "/user/hand/right/input/grip/pose", &bindingPaths[1]);
     xrStringToPath(instance_, "/user/hand/left/input/aim/pose", &bindingPaths[2]);
@@ -1851,6 +1879,8 @@ bool XrApp::SetupActions()
     xrStringToPath(instance_, "/user/hand/left/input/menu/click", &bindingPaths[14]);
     xrStringToPath(instance_, "/user/hand/left/output/haptic", &bindingPaths[15]);
     xrStringToPath(instance_, "/user/hand/right/output/haptic", &bindingPaths[16]);
+    xrStringToPath(instance_, "/user/hand/left/input/thumbstick/click", &bindingPaths[17]);
+    xrStringToPath(instance_, "/user/hand/right/input/thumbstick/click", &bindingPaths[18]);
 
     XrActionSuggestedBinding bindingsWithAim[] = {
         {gripPoseAction_, bindingPaths[0]},
@@ -1870,6 +1900,8 @@ bool XrApp::SetupActions()
         {menuAction_, bindingPaths[14]},
         {hapticAction_, bindingPaths[15]},
         {hapticAction_, bindingPaths[16]},
+        {thumbstickClickAction_, bindingPaths[17]},
+        {thumbstickClickAction_, bindingPaths[18]},
     };
     XrActionSuggestedBinding bindingsWithoutAim[] = {
         {gripPoseAction_, bindingPaths[0]},
@@ -1887,6 +1919,8 @@ bool XrApp::SetupActions()
         {menuAction_, bindingPaths[14]},
         {hapticAction_, bindingPaths[15]},
         {hapticAction_, bindingPaths[16]},
+        {thumbstickClickAction_, bindingPaths[17]},
+        {thumbstickClickAction_, bindingPaths[18]},
     };
 
     const char* controllerProfiles[] = {
@@ -1964,6 +1998,20 @@ bool XrApp::SetupActions()
 
 bool XrApp::CreateSwapchains()
 {
+    DestroySwapchains();
+
+    if (swapchainWidth_ == 0 || swapchainHeight_ == 0)
+    {
+        LOGE("Invalid swapchain dimensions: %ux%u", swapchainWidth_, swapchainHeight_);
+        return false;
+    }
+
+    if (!EnsureEglContextCurrent())
+    {
+        LOGE("EGL context not current while creating swapchains");
+        return false;
+    }
+
     for (int eye = 0; eye < 2; eye++)
     {
         XrSwapchainCreateInfo swapchainCreateInfo = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
@@ -1984,17 +2032,36 @@ bool XrApp::CreateSwapchains()
         swapchainCreateInfo.arraySize = 1;
         swapchainCreateInfo.mipCount = 1;
 
-        XR_CHECK(xrCreateSwapchain(session_, &swapchainCreateInfo, &swapchains_[eye]),
-                 "xrCreateSwapchain");
+        XrResult createResult = xrCreateSwapchain(session_, &swapchainCreateInfo, &swapchains_[eye]);
+        if (XR_FAILED(createResult))
+        {
+            LOGE("xrCreateSwapchain failed for eye %d: %d", eye, createResult);
+            DestroySwapchains();
+            return false;
+        }
 
         // Enumerate swapchain images
         uint32_t imageCount = 0;
-        xrEnumerateSwapchainImages(swapchains_[eye], 0, &imageCount, nullptr);
+        XrResult enumResult =
+            xrEnumerateSwapchainImages(swapchains_[eye], 0, &imageCount, nullptr);
+        if (XR_FAILED(enumResult) || imageCount == 0)
+        {
+            LOGE("xrEnumerateSwapchainImages(count) failed for eye %d: %d (count=%u)",
+                 eye, enumResult, imageCount);
+            DestroySwapchains();
+            return false;
+        }
 
         std::vector<XrSwapchainImageOpenGLESKHR> images(imageCount,
                                                          {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
-        xrEnumerateSwapchainImages(swapchains_[eye], imageCount, &imageCount,
-                                    (XrSwapchainImageBaseHeader*)images.data());
+        enumResult = xrEnumerateSwapchainImages(swapchains_[eye], imageCount, &imageCount,
+                                                (XrSwapchainImageBaseHeader*)images.data());
+        if (XR_FAILED(enumResult))
+        {
+            LOGE("xrEnumerateSwapchainImages failed for eye %d: %d", eye, enumResult);
+            DestroySwapchains();
+            return false;
+        }
 
         swapchainImages_[eye].resize(imageCount);
         for (uint32_t i = 0; i < imageCount; i++)
@@ -2010,6 +2077,7 @@ bool XrApp::CreateSwapchains()
     if (blitProgram_ == 0)
     {
         LOGE("Failed to create blit shader program with external OES sampler");
+        DestroySwapchains();
         return false;
     }
     blitTextureUniform_ = glGetUniformLocation(blitProgram_, "uTexture");
@@ -2090,19 +2158,119 @@ bool XrApp::CreateSwapchains()
     if (!CreateShellResources())
     {
         LOGE("Failed to create local shell GL resources");
+        DestroySwapchains();
         return false;
     }
 
-    if (clientFoveationPreset_ != protocol::ClientFoveationPreset::Off &&
-        !InitializeFoveation())
+    if (clientFoveationPreset_ != protocol::ClientFoveationPreset::Off)
     {
-        LOGW("Foveation unavailable on headset, continuing without it");
+        if (InitializeFoveation())
+        {
+            appliedFoveationPreset_ = static_cast<int>(clientFoveationPreset_);
+        }
+        else
+        {
+            LOGW("Foveation unavailable on headset, continuing without it");
+        }
     }
 
     // Start networking after swapchains are ready
     StartNetworking();
 
     return true;
+}
+
+void XrApp::DestroySwapchains()
+{
+    ShutdownFoveation();
+    appliedFoveationPreset_ = -1;  // fresh swapchains must re-apply foveation
+
+    const bool hasGlResources = blitProgram_ != 0 || blitVao_ != 0 || blitVbo_ != 0 ||
+                                fbo_ != 0 || videoTexture_ != 0 ||
+                                shellProgram_ != 0 || shellVao_ != 0 || shellVbo_ != 0;
+    const bool hasContext = hasGlResources && EnsureEglContextCurrent();
+    if (hasContext)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+        glBindVertexArray(0);
+        glUseProgram(0);
+    }
+
+    if (blitProgram_ != 0)
+    {
+        if (hasContext)
+        {
+            glDeleteProgram(blitProgram_);
+        }
+        blitProgram_ = 0;
+    }
+    blitTextureUniform_ = -1;
+    blitEyeSourceMinUniform_ = -1;
+    blitEyeSourceMaxUniform_ = -1;
+    blitLogicalTexelSizeUniform_ = -1;
+    blitFoveatedEncodingEnabledUniform_ = -1;
+    blitClientUpscalingEnabledUniform_ = -1;
+    blitUpscaleEdgeThresholdUniform_ = -1;
+    blitUpscaleSharpnessUniform_ = -1;
+    blitFoveationCenterSizeUniform_ = -1;
+    blitFoveationCenterShiftUniform_ = -1;
+    blitFoveationEdgeRatioUniform_ = -1;
+    blitFoveationEyeSizeRatioUniform_ = -1;
+    blitReprojectionWarpEnabledUniform_ = -1;
+    blitReprojectionWarpOffsetUniform_ = -1;
+    blitPassthroughAlphaEnabledUniform_ = -1;
+    blitPackedAlphaEnabledUniform_ = -1;
+    blitAlphaOriginUniform_ = -1;
+    blitContentTexelSizeUniform_ = -1;
+    blitAlphaTileSizeUniform_ = -1;
+
+    if (blitVao_ != 0)
+    {
+        if (hasContext)
+        {
+            glDeleteVertexArrays(1, &blitVao_);
+        }
+        blitVao_ = 0;
+    }
+    if (blitVbo_ != 0)
+    {
+        if (hasContext)
+        {
+            glDeleteBuffers(1, &blitVbo_);
+        }
+        blitVbo_ = 0;
+    }
+    DestroyShellResources();
+    if (fbo_ != 0)
+    {
+        if (hasContext)
+        {
+            glDeleteFramebuffers(1, &fbo_);
+        }
+        fbo_ = 0;
+    }
+    if (videoTexture_ != 0)
+    {
+        if (hasContext)
+        {
+            glDeleteTextures(1, &videoTexture_);
+        }
+        videoTexture_ = 0;
+    }
+    hasVideoTexture_ = false;
+    presentedVideoFrame_ = {};
+    shellPanelInitialized_ = false;
+
+    for (int eye = 0; eye < 2; eye++)
+    {
+        if (swapchains_[eye] != XR_NULL_HANDLE)
+        {
+            xrDestroySwapchain(swapchains_[eye]);
+            swapchains_[eye] = XR_NULL_HANDLE;
+        }
+        swapchainImages_[eye].clear();
+    }
 }
 
 bool XrApp::InitializeFoveation()
@@ -2221,6 +2389,12 @@ void XrApp::StartNetworking()
     lastObservedPacketsReceived_ = 0;
     lastPacketProgressNs_ = 0;
     {
+        std::lock_guard<std::mutex> hapticsLock(pendingHapticsMutex_);
+        pendingHaptics_ = {};
+        hasPendingHaptics_ = {};
+    }
+    pendingFoveationPreset_.store(-1);
+    {
         std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
         serverReplies_ = {};
     }
@@ -2314,14 +2488,21 @@ void XrApp::StopNetworking()
 void XrApp::ResetConnection(const char* reason)
 {
     LOGI("Resetting connection: %s", reason != nullptr ? reason : "unspecified");
+    // Stop and join discovery before tearing down receive/control threads so no discovery event
+    // can be queued or race teardown.
+    if (networkReceiver_)
+    {
+        networkReceiver_->StopDiscovery();
+    }
+    ClearPendingServerDiscovery();
     DiscardUsbAdbProbe();
-    StopControlReceiver();
-    StopStreamConfigWorker();
     if (networkReceiver_)
     {
         networkReceiver_->Stop();
         networkReceiver_.reset();
     }
+    StopControlReceiver();
+    StopStreamConfigWorker();
     CloseControlSocket();
     CloseSpatialSocket();
     if (trackingSender_)
@@ -2400,6 +2581,12 @@ void XrApp::ResetConnection(const char* reason)
     lastObservedDroppedFrames_ = 0;
     lastObservedPacketsReceived_ = 0;
     lastPacketProgressNs_ = 0;
+    {
+        std::lock_guard<std::mutex> hapticsLock(pendingHapticsMutex_);
+        pendingHaptics_ = {};
+        hasPendingHaptics_ = {};
+    }
+    pendingFoveationPreset_.store(-1);
     {
         std::lock_guard<std::mutex> repliesLock(serverRepliesMutex_);
         serverReplies_ = {};
@@ -2502,6 +2689,39 @@ int XrApp::OpenUsbControlSocket()
     return controlSocket;
 }
 
+bool XrApp::HasControlTcpSocket() const
+{
+    std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+    return controlTcpSocket_ >= 0;
+}
+
+bool XrApp::SendControlTcpRecord(protocol::TcpRecordType type,
+                                 const void* payload, size_t payloadSize)
+{
+    bool sent = false;
+    int sendErrno = 0;
+    {
+        std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+        if (controlTcpSocket_ < 0)
+        {
+            return false;
+        }
+        errno = 0;
+        sent = SendTcpRecord(controlTcpSocket_, type, payload, payloadSize);
+        if (!sent)
+        {
+            sendErrno = errno;
+        }
+    }
+    if (!sent)
+    {
+        LOGW("USB TCP control send failed (type=%u, size=%zu, errno=%d)",
+             static_cast<unsigned>(type), payloadSize, sendErrno);
+        OnConnectionLost("USB control socket closed");
+    }
+    return sent;
+}
+
 void XrApp::CloseControlSocket()
 {
     if (controlSocket_ >= 0)
@@ -2511,11 +2731,19 @@ void XrApp::CloseControlSocket()
         close(controlSocket_);
         controlSocket_ = -1;
     }
-    if (controlTcpSocket_ >= 0)
+    int tcpSocketToClose = -1;
     {
-        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Disconnect, nullptr, 0);
-        close(controlTcpSocket_);
-        controlTcpSocket_ = -1;
+        std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+        if (controlTcpSocket_ >= 0)
+        {
+            SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Disconnect, nullptr, 0);
+            tcpSocketToClose = controlTcpSocket_;
+            controlTcpSocket_ = -1;
+        }
+    }
+    if (tcpSocketToClose >= 0)
+    {
+        close(tcpSocketToClose);
     }
 }
 
@@ -2564,10 +2792,57 @@ void XrApp::CloseSpatialSocket()
 
 void XrApp::OnServerFound(const protocol::ServerAnnounce& server, const char* serverIp)
 {
-    ConfigureServerConnection(server, serverIp,
-                              usb_network::IsServerAddress(serverIp)
-                                  ? TransportMode::UsbNetworkUdp
-                                  : TransportMode::WifiUdp);
+    if (serverIp == nullptr || serverIp[0] == '\0')
+    {
+        return;
+    }
+
+    const TransportMode transportMode = usb_network::IsServerAddress(serverIp)
+        ? TransportMode::UsbNetworkUdp
+        : TransportMode::WifiUdp;
+
+    std::lock_guard<std::mutex> lock(pendingDiscoveryMutex_);
+    // Prefer a pending USB network discovery over a racing Wi-Fi broadcast.
+    if (hasPendingDiscovery_ &&
+        pendingDiscovery_.transportMode == TransportMode::UsbNetworkUdp &&
+        transportMode != TransportMode::UsbNetworkUdp)
+    {
+        return;
+    }
+    pendingDiscovery_.server = server;
+    pendingDiscovery_.serverIp = serverIp;
+    pendingDiscovery_.transportMode = transportMode;
+    hasPendingDiscovery_ = true;
+}
+
+void XrApp::ClearPendingServerDiscovery()
+{
+    std::lock_guard<std::mutex> lock(pendingDiscoveryMutex_);
+    pendingDiscovery_ = {};
+    hasPendingDiscovery_ = false;
+}
+
+void XrApp::ApplyPendingServerDiscovery()
+{
+    PendingServerDiscovery discovery;
+    {
+        std::lock_guard<std::mutex> lock(pendingDiscoveryMutex_);
+        if (!hasPendingDiscovery_)
+        {
+            return;
+        }
+        discovery = std::move(pendingDiscovery_);
+        pendingDiscovery_ = {};
+        hasPendingDiscovery_ = false;
+    }
+
+    if (!sessionRunning_ || !networkReceiver_)
+    {
+        return;
+    }
+
+    ConfigureServerConnection(discovery.server, discovery.serverIp.c_str(),
+                              discovery.transportMode);
 }
 
 XrApp::UsbAdbProbe XrApp::ProbeUsbAdbServer(bool logUnavailable)
@@ -2598,6 +2873,19 @@ XrApp::UsbAdbProbe XrApp::ProbeUsbAdbServer(bool logUnavailable)
     }
 
     memcpy(&probe.server, payload.data(), std::min(payload.size(), sizeof(probe.server)));
+    probe.server.serverName[sizeof(probe.server.serverName) - 1] = '\0';
+    if (!quest_link::IsValidServerAnnounce(probe.server))
+    {
+        if (logUnavailable)
+        {
+            LOGW("Ignoring invalid USB ADB ServerAnnounce: ver=%u.%u render=%ux%u ports=%u/%u",
+                 probe.server.versionMajor, probe.server.versionMinor,
+                 probe.server.renderWidth, probe.server.renderHeight,
+                 probe.server.videoPort, probe.server.trackingPort);
+        }
+        close(controlSocket);
+        return probe;
+    }
     probe.socket = controlSocket;
     return probe;
 }
@@ -2614,11 +2902,16 @@ bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
         return false;
     }
 
-    if (controlTcpSocket_ >= 0)
+    int previousTcpSocket = -1;
     {
-        close(controlTcpSocket_);
+        std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+        previousTcpSocket = controlTcpSocket_;
+        controlTcpSocket_ = probe.socket;
     }
-    controlTcpSocket_ = probe.socket;
+    if (previousTcpSocket >= 0)
+    {
+        close(previousTcpSocket);
+    }
     ConfigureServerConnection(probe.server, "127.0.0.1", TransportMode::UsbAdbTcp);
     return IsConnected();
 }
@@ -2692,6 +2985,30 @@ void XrApp::RetryUsbAdbTransportIfNeeded()
 void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
                                       const char* serverIp, TransportMode transportMode)
 {
+    if (serverIp == nullptr || serverIp[0] == '\0' || !quest_link::IsValidServerAnnounce(server))
+    {
+        LOGW("Rejecting invalid ServerAnnounce from %s (type=%u ver=%u.%u render=%ux%u ports=%u/%u)",
+             serverIp != nullptr ? serverIp : "<null>",
+             static_cast<unsigned>(server.type),
+             server.versionMajor, server.versionMinor,
+             server.renderWidth, server.renderHeight,
+             server.videoPort, server.trackingPort);
+        if (transportMode == TransportMode::UsbAdbTcp && !HasServerConnection())
+        {
+            int tcpSocketToClose = -1;
+            {
+                std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+                tcpSocketToClose = controlTcpSocket_;
+                controlTcpSocket_ = -1;
+            }
+            if (tcpSocketToClose >= 0)
+            {
+                close(tcpSocketToClose);
+            }
+        }
+        return;
+    }
+
     ConnectionState state = connectionState_.load();
     if (state == ConnectionState::Connected)
     {
@@ -2718,6 +3035,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     {
         return;
     }
+    const ConnectionState previousState = state;
     if (!connectionState_.compare_exchange_strong(state, ConnectionState::Connecting))
     {
         return;
@@ -2738,8 +3056,9 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
 
     serverVideoPort_ = server.videoPort;
     serverTrackingPort_ = server.trackingPort;
-    serverSpatialPort_ = server.spatialPort != 0 ? static_cast<uint16_t>(server.spatialPort)
-                                                  : protocol::SPATIAL_PORT;
+    serverSpatialPort_ = (server.spatialPort != 0 && server.spatialPort <= 65535)
+        ? static_cast<uint16_t>(server.spatialPort)
+        : protocol::SPATIAL_PORT;
     videoWidth_.store(server.renderWidth);
     videoHeight_.store(server.renderHeight);
     strncpy(serverIp_, serverIp, sizeof(serverIp_) - 1);
@@ -2792,9 +3111,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     foveationEdgeRatioY_ = std::max(server.foveationEdgeRatioY, 1.0f);
     const bool clientFoveationOverride =
         (server.serverFeatures & protocol::SERVER_FEATURE_CLIENT_FOVEATION) != 0;
-    // This runs on the discovery thread. The FB foveation functions touch swapchains_/session_,
-    // which are owned by the render thread — calling them here races the render thread's session
-    // teardown on reconnect and crashes (SIGSEGV in ShutdownFoveation). Defer to RunFrame().
+    // Defer the FB foveation swapchain update to RunFrame(), which deduplicates against
+    // appliedFoveationPreset_ to avoid churning live swapchain profiles on reconnect.
     const protocol::ClientFoveationPreset requestedFoveationPreset =
         clientFoveationOverride ? server.clientFoveationPreset
                                 : protocol::ClientFoveationPreset::Off;
@@ -2879,8 +3197,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     // The server starts encoding immediately upon receiving ClientConnect.
     // If we send ClientConnect first, the initial keyframe packets arrive at port 9944
     // before we've bound the socket, and they're silently dropped by the OS.
-    decoderEncodedWidth_ = decoderWidth;
-    decoderEncodedHeight_ = decoderHeight;
+    {
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        decoderEncodedWidth_ = decoderWidth;
+        decoderEncodedHeight_ = decoderHeight;
+    }
     LOGI("Video decoder will initialize from first NAL codec: %ux%u (encoded), render %ux%u",
          decoderWidth, decoderHeight, videoWidth_.load(), videoHeight_.load());
 
@@ -2921,49 +3242,97 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
                 [this](const char* reason) { OnConnectionLost(reason); });
         }
     }
-    if (!receivingStarted)
-    {
-        LOGE("Failed to start %s video receiver", usbAdb ? "USB ADB TCP" : "WiFi UDP");
+    auto abortConnection = [&]() {
         if (networkReceiver_)
         {
+            networkReceiver_->StopReceiving();
             networkReceiver_->SetControlSocket(-1, nullptr);
+        }
+        if (trackingSender_)
+        {
+            trackingSender_->Disconnect();
         }
         if (!usbAdb && controlSocket_ >= 0)
         {
             close(controlSocket_);
             controlSocket_ = -1;
         }
-        transportMode_ = TransportMode::WifiUdp;
-        connectionState_.store(ConnectionState::Disconnected);
-        if (usbAdb && controlTcpSocket_ >= 0)
+        if (usbAdb)
         {
-            close(controlTcpSocket_);
-            controlTcpSocket_ = -1;
+            int tcpSocketToClose = -1;
+            {
+                std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+                tcpSocketToClose = controlTcpSocket_;
+                controlTcpSocket_ = -1;
+            }
+            if (tcpSocketToClose >= 0)
+            {
+                close(tcpSocketToClose);
+            }
         }
+        {
+            std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+            decoderEncodedWidth_ = 0;
+            decoderEncodedHeight_ = 0;
+        }
+        needsReconnect_.store(false);
+        lastConnectionLossReason_.store(nullptr);
+        serverIp_[0] = '\0';
+        serverName_[0] = '\0';
+        serverVideoPort_ = 0;
+        serverTrackingPort_ = 0;
+        serverSpatialPort_ = 0;
+        videoWidth_.store(0);
+        videoHeight_.store(0);
+        blitWidth_ = 0;
+        blitHeight_ = 0;
+        blitOffsetX_ = 0;
+        blitOffsetY_ = 0;
+        macEyeAspect_ = 0.0f;
+        connectionTime_ = {};
+        pendingFoveationPreset_.store(-1);
+        transportMode_ = TransportMode::WifiUdp;
+        connectionState_.store(previousState);
+        SetShellStatusText(previousState == ConnectionState::Discovering
+            ? "Waiting for server"
+            : "Preparing network");
+    };
+
+    if (!receivingStarted)
+    {
+        LOGE("Failed to start %s video receiver", usbAdb ? "USB ADB TCP" : "WiFi UDP");
+        abortConnection();
         return;
     }
 
     // Connect tracking sender to server
+    bool trackingConnected = false;
     if (trackingSender_)
     {
-        bool trackingConnected = usbAdb
+        trackingConnected = usbAdb
             ? trackingSender_->ConnectTcp(serverTrackingPort_)
             : trackingSender_->Connect(serverIp, serverTrackingPort_);
-        if (trackingConnected)
-        {
-            LOGI("Tracking sender connected via %s to %s:%d",
-                 usbAdb ? "USB ADB TCP" : "WiFi UDP", serverIp, serverTrackingPort_);
-        }
-        else
-        {
-            LOGE("Failed to connect tracking sender");
-        }
     }
-
-    if (usbAdb && controlTcpSocket_ >= 0)
+    if (!trackingConnected)
     {
-        timeval timeout = {0, 0};
-        setsockopt(controlTcpSocket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+        LOGE("Failed to connect tracking sender via %s to %s:%u; aborting connection",
+             usbAdb ? "USB ADB TCP" : "WiFi UDP", serverIp, serverTrackingPort_);
+        abortConnection();
+        return;
+    }
+    LOGI("Tracking sender connected via %s to %s:%u",
+         usbAdb ? "USB ADB TCP" : "WiFi UDP", serverIp, serverTrackingPort_);
+
+    if (usbAdb && HasControlTcpSocket())
+    {
+        {
+            std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+            if (controlTcpSocket_ >= 0)
+            {
+                timeval timeout = {0, 0};
+                setsockopt(controlTcpSocket_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+            }
+        }
         OpenUsbSpatialSocket(serverSpatialPort_);
     }
 
@@ -2972,8 +3341,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     // NOW send ClientConnect — server will start sending video, and we're already listening
     SendClientConnect(serverIp);
     StartControlReceiver();
-    connectionState_.store(ConnectionState::Connected);
-    SetShellStatusText("Waiting for video");
+    ConnectionState expectedConnecting = ConnectionState::Connecting;
+    if (connectionState_.compare_exchange_strong(expectedConnecting, ConnectionState::Connected))
+    {
+        SetShellStatusText("Waiting for video");
+    }
     if (networkReceiver_)
     {
         networkReceiver_->StopDiscovery();
@@ -2990,7 +3362,7 @@ void XrApp::SendClientConnect(const char* serverIp)
     {
         return;
     }
-    if (usbAdb && controlTcpSocket_ < 0)
+    if (usbAdb && !HasControlTcpSocket())
     {
         return;
     }
@@ -3029,8 +3401,11 @@ void XrApp::SendClientConnect(const char* serverIp)
 
     if (usbAdb)
     {
-        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::ClientConnect,
-                      &connect, sizeof(connect));
+        if (!SendControlTcpRecord(protocol::TcpRecordType::ClientConnect,
+                                  &connect, sizeof(connect)))
+        {
+            return;
+        }
     }
     else
     {
@@ -3055,7 +3430,7 @@ void XrApp::StartControlReceiver()
     }
 
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
-    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && controlTcpSocket_ < 0))
+    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && !HasControlTcpSocket()))
     {
         return;
     }
@@ -3074,9 +3449,14 @@ void XrApp::StopControlReceiver()
     controlReceiveRunning_.store(false);
     // Shut down only the read half so recv() wakes up while CloseControlSocket() can still send
     // the disconnect message cleanly after the receive thread joins.
-    if (controlTcpSocket_ >= 0)
+    int tcpSocketToShutdown = -1;
     {
-        shutdown(controlTcpSocket_, SHUT_RD);
+        std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+        tcpSocketToShutdown = controlTcpSocket_;
+    }
+    if (tcpSocketToShutdown >= 0)
+    {
+        shutdown(tcpSocketToShutdown, SHUT_RD);
     }
     if (controlSocket_ >= 0)
     {
@@ -3098,6 +3478,16 @@ void XrApp::StopControlReceiver()
 void XrApp::ControlReceiveThreadMain()
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+    int tcpSocket = -1;
+    if (usbAdb)
+    {
+        std::lock_guard<std::mutex> lock(controlTcpSendMutex_);
+        tcpSocket = controlTcpSocket_;
+    }
+    if (usbAdb && tcpSocket < 0)
+    {
+        return;
+    }
     uint8_t buffer[512] = {};
 
     while (controlReceiveRunning_.load())
@@ -3106,7 +3496,7 @@ void XrApp::ControlReceiveThreadMain()
         {
             protocol::TcpRecordHeader header = {};
             std::vector<uint8_t> payload;
-            if (!ReadTcpRecord(controlTcpSocket_, header, payload))
+            if (!ReadTcpRecord(tcpSocket, header, payload))
             {
                 if (controlReceiveRunning_.load())
                 {
@@ -3116,6 +3506,14 @@ void XrApp::ControlReceiveThreadMain()
             }
             if (header.type == protocol::TcpRecordType::Control)
             {
+                if (quest_link::IsServerDisconnect(payload.data(), payload.size()))
+                {
+                    if (controlReceiveRunning_.load())
+                    {
+                        OnConnectionLost("server disconnected");
+                    }
+                    break;
+                }
                 HandleControlPayload(payload.data(), payload.size());
             }
             else if (header.type == protocol::TcpRecordType::Disconnect)
@@ -3143,6 +3541,15 @@ void XrApp::ControlReceiveThreadMain()
         {
             continue;
         }
+        if (quest_link::IsServerDisconnect(buffer, static_cast<size_t>(received)))
+        {
+            if (controlReceiveRunning_.load())
+            {
+                LOGI("Server disconnected on UDP control socket");
+                OnConnectionLost("server disconnected");
+            }
+            break;
+        }
         HandleControlPayload(buffer, static_cast<size_t>(received));
     }
 }
@@ -3151,6 +3558,14 @@ void XrApp::HandleControlPayload(const uint8_t* data, size_t size)
 {
     if (data == nullptr || size < 1)
     {
+        return;
+    }
+    if (quest_link::IsServerDisconnect(data, size))
+    {
+        if (controlReceiveRunning_.load())
+        {
+            OnConnectionLost("server disconnected");
+        }
         return;
     }
     {
@@ -3340,7 +3755,6 @@ void XrApp::StreamConfigWorkerMain()
                 const uint32_t maxHeight =
                     std::max(update.encodedHeight,
                              renderHeight + protocol::PackedAlphaRows(renderHeight));
-                videoDecoder_->Shutdown();
                 accepted = videoDecoder_->Initialize(update.encodedWidth, update.encodedHeight,
                                                      maxWidth, maxHeight, codec);
             }
@@ -3501,7 +3915,7 @@ void XrApp::ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& upda
 void XrApp::SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status)
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
-    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && controlTcpSocket_ < 0))
+    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && !HasControlTcpSocket()))
     {
         return;
     }
@@ -3514,8 +3928,7 @@ void XrApp::SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint
 
     if (usbAdb)
     {
-        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Control,
-                      &ack, sizeof(ack));
+        SendControlTcpRecord(protocol::TcpRecordType::Control, &ack, sizeof(ack));
     }
     else
     {
@@ -3526,7 +3939,7 @@ void XrApp::SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint
 void XrApp::SendLatencyReport()
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
-    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && controlTcpSocket_ < 0))
+    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && !HasControlTcpSocket()))
     {
         return;
     }
@@ -3567,8 +3980,10 @@ void XrApp::SendLatencyReport()
     report.reprojectionMode = clientReprojectionMode_;
     if (usbAdb)
     {
-        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Control,
-                      &report, sizeof(report));
+        if (!SendControlTcpRecord(protocol::TcpRecordType::Control, &report, sizeof(report)))
+        {
+            return;
+        }
     }
     else
     {
@@ -3602,7 +4017,7 @@ void XrApp::SendLatencyReport()
 void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
 {
     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
-    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && controlTcpSocket_ < 0))
+    if ((!usbAdb && controlSocket_ < 0) || (usbAdb && !HasControlTcpSocket()))
     {
         return;
     }
@@ -3620,8 +4035,10 @@ void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
     request.detail = detail;
     if (usbAdb)
     {
-        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Control,
-                      &request, sizeof(request));
+        if (!SendControlTcpRecord(protocol::TcpRecordType::Control, &request, sizeof(request)))
+        {
+            return;
+        }
     }
     else
     {
@@ -3916,10 +4333,11 @@ void XrApp::RunFrame()
     }
 
     RetryUsbAdbTransportIfNeeded();
+    ApplyPendingServerDiscovery();
     ApplyCompletedStreamConfigUpdate();
 
-    // Apply any foveation preset requested by the server (deferred here from the discovery thread,
-    // where touching swapchains_/session_ would race this thread's session lifecycle).
+    // Apply any foveation preset requested by the server (deduplicated against
+    // appliedFoveationPreset_ to avoid churning live swapchain profiles).
     const int pendingFoveation = pendingFoveationPreset_.exchange(-1);
     if (pendingFoveation >= 0 && pendingFoveation != appliedFoveationPreset_)
     {
@@ -4017,7 +4435,7 @@ void XrApp::RunFrame()
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
 
-    if (!sessionRunning_)
+    if (!running_ || !sessionRunning_)
     {
         return;
     }
@@ -4118,7 +4536,8 @@ void XrApp::RunFrame()
             BuildTrackingPacket(frameState.predictedDisplayTime);
 
         // Render to swapchains
-        const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime);
+        bool swapchainsReady = false;
+        const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
         bool submitPassthroughLayer = false;
         if (renderedVideo)
         {
@@ -4159,53 +4578,56 @@ void XrApp::RunFrame()
         }
         bool useRenderPose = hasVideoTexture_ && hasCurrentRenderPose_;
 
-        if (submitPassthroughLayer)
+        if (swapchainsReady)
         {
-            passthroughCompositionLayer.layerHandle = passthroughLayer_;
-            passthroughCompositionLayer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            passthroughCompositionLayer.space = XR_NULL_HANDLE;
+            if (submitPassthroughLayer)
+            {
+                passthroughCompositionLayer.layerHandle = passthroughLayer_;
+                passthroughCompositionLayer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                passthroughCompositionLayer.space = XR_NULL_HANDLE;
+                layers[layerCount++] =
+                    reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthroughCompositionLayer);
+            }
+
+            for (int eye = 0; eye < 2; eye++)
+            {
+                projectionViews[eye].pose = useRenderPose
+                    ? BuildEyePoseFromRenderPose(currentRenderPose_, eye)
+                    : views_[eye].pose;
+                projectionViews[eye].fov = views_[eye].fov;
+                projectionViews[eye].subImage.swapchain = swapchains_[eye];
+                if (renderedVideo && blitWidth_ > 0)
+                {
+                    // Tell compositor exactly where the content is within the swapchain
+                    projectionViews[eye].subImage.imageRect.offset = {blitOffsetX_, blitOffsetY_};
+                    projectionViews[eye].subImage.imageRect.extent = {
+                        (int32_t)blitWidth_, (int32_t)blitHeight_};
+                }
+                else
+                {
+                    // Fallback: full swapchain (before server discovery)
+                    projectionViews[eye].subImage.imageRect.offset = {0, 0};
+                    projectionViews[eye].subImage.imageRect.extent = {
+                        (int32_t)swapchainWidth_, (int32_t)swapchainHeight_};
+                }
+                projectionViews[eye].subImage.imageArrayIndex = 0;
+            }
+
+            projectionLayer.space = appSpace_;
+            if (submitPassthroughLayer)
+            {
+                projectionLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+                // Packed-alpha video is premultiplied; the shell and black-key paths keep the unpremultiplied blend.
+                if (!renderedVideo || !streamHasPackedAlpha_.load())
+                {
+                    projectionLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+                }
+            }
+            projectionLayer.viewCount = 2;
+            projectionLayer.views = projectionViews;
             layers[layerCount++] =
-                reinterpret_cast<const XrCompositionLayerBaseHeader*>(&passthroughCompositionLayer);
+                reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
         }
-
-        for (int eye = 0; eye < 2; eye++)
-        {
-            projectionViews[eye].pose = useRenderPose
-                ? BuildEyePoseFromRenderPose(currentRenderPose_, eye)
-                : views_[eye].pose;
-            projectionViews[eye].fov = views_[eye].fov;
-            projectionViews[eye].subImage.swapchain = swapchains_[eye];
-            if (renderedVideo && blitWidth_ > 0)
-            {
-                // Tell compositor exactly where the content is within the swapchain
-                projectionViews[eye].subImage.imageRect.offset = {blitOffsetX_, blitOffsetY_};
-                projectionViews[eye].subImage.imageRect.extent = {
-                    (int32_t)blitWidth_, (int32_t)blitHeight_};
-            }
-            else
-            {
-                // Fallback: full swapchain (before server discovery)
-                projectionViews[eye].subImage.imageRect.offset = {0, 0};
-                projectionViews[eye].subImage.imageRect.extent = {
-                    (int32_t)swapchainWidth_, (int32_t)swapchainHeight_};
-            }
-            projectionViews[eye].subImage.imageArrayIndex = 0;
-        }
-
-        projectionLayer.space = appSpace_;
-        if (submitPassthroughLayer)
-        {
-            projectionLayer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-            // Packed-alpha video is premultiplied; the shell and black-key paths keep the unpremultiplied blend.
-            if (!renderedVideo || !streamHasPackedAlpha_.load())
-            {
-                projectionLayer.layerFlags |= XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
-            }
-        }
-        projectionLayer.viewCount = 2;
-        projectionLayer.views = projectionViews;
-        layers[layerCount++] =
-            reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
 
         // Send tracking data
         SendTracking(trackingPacket);
@@ -4258,16 +4680,31 @@ void XrApp::RunFrame()
     SendLatencyReport();
 }
 
-bool XrApp::RenderFrame(XrTime predictedDisplayTime)
+bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
 {
     // Try to get a decoded frame from the video decoder
     bool hasVideo = false;
     bool reusingPresentedFrame = false;
-    if (videoDecoder_ && videoDecoder_->IsInitialized())
+    bool decoderReady = false;
+    bool acquiredFrame = false;
+    VideoDecoder::DecodedFrame frame;
     {
-        VideoDecoder::DecodedFrame frame;
-
-        if (videoDecoder_->AcquireFrame(&frame, []() { glFinish(); }))
+        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        if (videoDecoder_ && videoDecoder_->IsInitialized())
+        {
+            decoderReady = true;
+            acquiredFrame = videoDecoder_->AcquireFrame(&frame, []() { glFinish(); });
+            if (acquiredFrame && frame.hardwareBuffer != nullptr)
+            {
+                // Hold an independent reference so a concurrent decoder reconfiguration cannot
+                // free the underlying AImage before EGLImage binds the buffer to videoTexture_.
+                AHardwareBuffer_acquire(frame.hardwareBuffer);
+            }
+        }
+    }
+    if (decoderReady)
+    {
+        if (acquiredFrame)
         {
             decodedFrameCount_++;
             if (decodedFrameCount_ <= 5 || decodedFrameCount_ % 300 == 0)
@@ -4461,6 +4898,8 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
                 {
                     LOGE("eglGetNativeClientBufferANDROID failed");
                 }
+                AHardwareBuffer_release(frame.hardwareBuffer);
+                frame.hardwareBuffer = nullptr;
             }
 
         }
@@ -4510,17 +4949,44 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
         UpdateShellPose();
     }
 
+    bool renderedAllEyes = true;
     for (int eye = 0; eye < 2; eye++)
     {
+        if (swapchains_[eye] == XR_NULL_HANDLE || swapchainImages_[eye].empty())
+        {
+            renderedAllEyes = false;
+            continue;
+        }
+
         // Acquire swapchain image
         XrSwapchainImageAcquireInfo acquireInfo = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         uint32_t imageIndex = 0;
-        xrAcquireSwapchainImage(swapchains_[eye], &acquireInfo, &imageIndex);
+        const XrResult acquireResult =
+            xrAcquireSwapchainImage(swapchains_[eye], &acquireInfo, &imageIndex);
+        if (!XR_SUCCEEDED(acquireResult))
+        {
+            LOGE("xrAcquireSwapchainImage(eye=%d) failed: %d", eye, acquireResult);
+            renderedAllEyes = false;
+            continue;
+        }
+        if (imageIndex >= swapchainImages_[eye].size())
+        {
+            LOGE("xrAcquireSwapchainImage(eye=%d) returned out-of-range index %u (count=%zu)",
+                 eye, imageIndex, swapchainImages_[eye].size());
+            renderedAllEyes = false;
+            continue;
+        }
 
         // Wait for image
         XrSwapchainImageWaitInfo swapWaitInfo = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
         swapWaitInfo.timeout = XR_INFINITE_DURATION;
-        xrWaitSwapchainImage(swapchains_[eye], &swapWaitInfo);
+        const XrResult waitResult = xrWaitSwapchainImage(swapchains_[eye], &swapWaitInfo);
+        if (!XR_SUCCEEDED(waitResult) || waitResult == XR_TIMEOUT_EXPIRED)
+        {
+            LOGE("xrWaitSwapchainImage(eye=%d) failed: %d", eye, waitResult);
+            renderedAllEyes = false;
+            continue;
+        }
 
         // Render into this image
         GLuint texture = swapchainImages_[eye][imageIndex];
@@ -4573,7 +5039,17 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
 
         // Release swapchain image
         XrSwapchainImageReleaseInfo releaseInfo = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        xrReleaseSwapchainImage(swapchains_[eye], &releaseInfo);
+        const XrResult releaseResult = xrReleaseSwapchainImage(swapchains_[eye], &releaseInfo);
+        if (!XR_SUCCEEDED(releaseResult))
+        {
+            LOGE("xrReleaseSwapchainImage(eye=%d) failed: %d", eye, releaseResult);
+            renderedAllEyes = false;
+        }
+    }
+
+    if (swapchainsReady != nullptr)
+    {
+        *swapchainsReady = renderedAllEyes;
     }
 
     return hasVideo;
@@ -4682,19 +5158,30 @@ bool XrApp::CreateShellResources()
 
 void XrApp::DestroyShellResources()
 {
+    const bool hasContext = (shellProgram_ != 0 || shellVao_ != 0 || shellVbo_ != 0) &&
+                            EnsureEglContextCurrent();
     if (shellProgram_ != 0)
     {
-        glDeleteProgram(shellProgram_);
+        if (hasContext)
+        {
+            glDeleteProgram(shellProgram_);
+        }
         shellProgram_ = 0;
     }
     if (shellVao_ != 0)
     {
-        glDeleteVertexArrays(1, &shellVao_);
+        if (hasContext)
+        {
+            glDeleteVertexArrays(1, &shellVao_);
+        }
         shellVao_ = 0;
     }
     if (shellVbo_ != 0)
     {
-        glDeleteBuffers(1, &shellVbo_);
+        if (hasContext)
+        {
+            glDeleteBuffers(1, &shellVbo_);
+        }
         shellVbo_ = 0;
     }
     shellMvpUniform_ = -1;
@@ -5734,6 +6221,14 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
     {
         buttons |= protocol::BUTTON_MENU;
     }
+    if (readBooleanAction(thumbstickClickAction_, handPaths_[0]))
+    {
+        buttons |= protocol::BUTTON_LEFT_THUMBSTICK;
+    }
+    if (readBooleanAction(thumbstickClickAction_, handPaths_[1]))
+    {
+        buttons |= protocol::BUTTON_RIGHT_THUMBSTICK;
+    }
     packet.buttonState = buttons;
 
     // Debug: log position periodically to verify 6DOF tracking
@@ -5787,20 +6282,22 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
             sessionRunning_ = true;
             LOGI("Session READY -> started");
 
-            // Attach action set to session
-            if (actionSet_ != XR_NULL_HANDLE)
+            // Attach action set to session once (OpenXR action set attachment is immutable per session)
+            if (actionSet_ != XR_NULL_HANDLE && !actionSetAttached_)
             {
                 XrSessionActionSetsAttachInfo attachInfo = {XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
                 attachInfo.countActionSets = 1;
                 attachInfo.actionSets = &actionSet_;
                 XrResult attachResult = xrAttachSessionActionSets(session_, &attachInfo);
-                if (XR_FAILED(attachResult))
+                if (XR_SUCCEEDED(attachResult) ||
+                    attachResult == XR_ERROR_ACTIONSETS_ALREADY_ATTACHED)
                 {
-                    LOGW("xrAttachSessionActionSets failed: %d", attachResult);
+                    actionSetAttached_ = true;
+                    LOGI("Action set attached to session");
                 }
                 else
                 {
-                    LOGI("Action set attached to session");
+                    LOGW("xrAttachSessionActionSets failed: %d", attachResult);
                 }
             }
 
@@ -5812,6 +6309,10 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
             if (!CreateSwapchains())
             {
                 LOGE("Failed to create swapchains");
+                DestroySwapchains();
+                ShutdownHandTracking();
+                xrEndSession(session_);
+                sessionRunning_ = false;
                 running_ = false;
             }
         }
@@ -5825,8 +6326,7 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
         StopNetworking();
         SetShellPassthroughActive(false);
         ShutdownHandTracking();
-        ShutdownFoveation();
-        appliedFoveationPreset_ = -1;  // fresh session must re-apply foveation
+        DestroySwapchains();
         xrEndSession(session_);
         sessionRunning_ = false;
         LOGI("Session STOPPING -> ended");
@@ -5847,61 +6347,7 @@ void XrApp::Shutdown()
     StopNetworking();
     ShutdownPassthrough();
     ShutdownHandTracking();
-    ShutdownFoveation();
-
-    // Destroy GL resources
-    if (blitProgram_ != 0)
-    {
-        glDeleteProgram(blitProgram_);
-        blitProgram_ = 0;
-        blitTextureUniform_ = -1;
-        blitEyeSourceMinUniform_ = -1;
-        blitEyeSourceMaxUniform_ = -1;
-        blitLogicalTexelSizeUniform_ = -1;
-        blitFoveatedEncodingEnabledUniform_ = -1;
-        blitClientUpscalingEnabledUniform_ = -1;
-        blitUpscaleEdgeThresholdUniform_ = -1;
-        blitUpscaleSharpnessUniform_ = -1;
-        blitFoveationCenterSizeUniform_ = -1;
-        blitFoveationCenterShiftUniform_ = -1;
-        blitFoveationEdgeRatioUniform_ = -1;
-        blitFoveationEyeSizeRatioUniform_ = -1;
-        blitReprojectionWarpEnabledUniform_ = -1;
-        blitReprojectionWarpOffsetUniform_ = -1;
-        blitPassthroughAlphaEnabledUniform_ = -1;
-    }
-    if (blitVao_ != 0)
-    {
-        glDeleteVertexArrays(1, &blitVao_);
-        blitVao_ = 0;
-    }
-    if (blitVbo_ != 0)
-    {
-        glDeleteBuffers(1, &blitVbo_);
-        blitVbo_ = 0;
-    }
-    DestroyShellResources();
-    shellMvpUniform_ = -1;
-    if (fbo_ != 0)
-    {
-        glDeleteFramebuffers(1, &fbo_);
-        fbo_ = 0;
-    }
-    if (videoTexture_ != 0)
-    {
-        glDeleteTextures(1, &videoTexture_);
-        videoTexture_ = 0;
-    }
-
-    // Destroy swapchains
-    for (int eye = 0; eye < 2; eye++)
-    {
-        if (swapchains_[eye] != XR_NULL_HANDLE)
-        {
-            xrDestroySwapchain(swapchains_[eye]);
-            swapchains_[eye] = XR_NULL_HANDLE;
-        }
-    }
+    DestroySwapchains();
 
     // Destroy OpenXR objects
     for (int hand = 0; hand < 2; ++hand)
@@ -5937,6 +6383,8 @@ void XrApp::Shutdown()
         xrDestroyInstance(instance_);
         instance_ = XR_NULL_HANDLE;
     }
+    actionSet_ = XR_NULL_HANDLE;
+    actionSetAttached_ = false;
 
     // Destroy EGL
     if (eglDisplay_ != EGL_NO_DISPLAY)
@@ -5951,6 +6399,7 @@ void XrApp::Shutdown()
         eglDisplay_ = EGL_NO_DISPLAY;
     }
 
+    sessionRunning_ = false;
     running_ = false;
     LOGI("XrApp shut down");
 }

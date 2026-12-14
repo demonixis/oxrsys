@@ -48,6 +48,7 @@ public:
     // deliver the broadcast beacon (AP isolation, VPN on the Mac) still finds the server.
     bool StartDiscovery(OnServerFoundCallback callback, const std::string& rememberedServerIp);
     void StopDiscovery();
+    void StopReceiving();
     bool StartReceiving(const char* serverIp, uint16_t videoPort, OnNalUnitCallback callback,
                         OnConnectionLostCallback connectionLostCallback);
     bool StartReceivingTcp(uint16_t videoPort, OnNalUnitCallback callback,
@@ -99,6 +100,7 @@ private:
 
     int videoSocket_ = -1;
     int discoverySocket_ = -1;
+    int discoveryWakeFd_ = -1;
 
     std::thread discoveryThread_;
     std::thread receiveThread_;

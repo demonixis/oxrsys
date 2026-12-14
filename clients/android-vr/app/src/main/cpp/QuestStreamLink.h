@@ -131,6 +131,24 @@ inline bool ApplyControlReply(ServerReplies& replies, const uint8_t* data, size_
     return false;
 }
 
+// Returns true when a control payload is the server's 1-byte ServerDisconnect message.
+inline bool IsServerDisconnect(const uint8_t* data, size_t size)
+{
+    return data != nullptr && size >= 1 &&
+           data[0] == static_cast<uint8_t>(protocol::MessageType::ServerDisconnect);
+}
+
+// Validates required ServerAnnounce fields before configuring a streaming connection.
+inline bool IsValidServerAnnounce(const protocol::ServerAnnounce& server)
+{
+    return server.type == protocol::MessageType::ServerAnnounce &&
+           server.versionMajor == 1 &&
+           server.renderWidth >= 2 &&
+           server.renderHeight > 0 &&
+           server.videoPort != 0 &&
+           server.trackingPort != 0;
+}
+
 // Until video arrives, ClientConnect is resent every ClientConnectResendNs while the server has not
 // answered, every ClientConnectRetryNs after it refused, and not at all once it accepted.
 inline bool ShouldResendClientConnect(uint32_t videoPacketsReceived, int64_t lastSentNs,

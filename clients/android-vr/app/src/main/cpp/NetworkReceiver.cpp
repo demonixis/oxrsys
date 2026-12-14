@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "NetworkReceiver.h"
+#include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
 #include <android/log.h>
@@ -14,12 +15,14 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
+#include <sys/eventfd.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #define LOG_TAG "OXRSys-Network"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace oxr
@@ -96,6 +99,8 @@ NetworkReceiver::~NetworkReceiver()
 bool NetworkReceiver::StartDiscovery(OnServerFoundCallback callback,
                                      const std::string& rememberedServerIp)
 {
+    StopDiscovery();
+
     discoverySocket_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (discoverySocket_ < 0)
     {
@@ -119,6 +124,12 @@ bool NetworkReceiver::StartDiscovery(OnServerFoundCallback callback,
         close(discoverySocket_);
         discoverySocket_ = -1;
         return false;
+    }
+
+    discoveryWakeFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (discoveryWakeFd_ < 0)
+    {
+        LOGE("Failed to create discovery wake eventfd: %s", strerror(errno));
     }
 
     discovering_.store(true);
@@ -172,7 +183,7 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
             serverAddr.sin_port = htons(protocol::CONTROL_PORT);
             inet_pton(AF_INET, usb_network::kServerAddress, &serverAddr.sin_addr);
             const uint8_t request = static_cast<uint8_t>(protocol::MessageType::DiscoveryRequest);
-            sendto(usbSocket, &request, sizeof(request), 0,
+            sendto(usbSocket, &request, sizeof(request), MSG_DONTWAIT,
                    reinterpret_cast<const sockaddr*>(&serverAddr), sizeof(serverAddr));
         }
 
@@ -195,17 +206,34 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
                    sizeof(rememberedServerAddr));
             lastRememberedRequestNs = nowNs;
         }
+        const int wakeFd = discoveryWakeFd_;
         fd_set readable;
         FD_ZERO(&readable);
         FD_SET(broadcastSocket, &readable);
+        int maxFd = broadcastSocket;
         if (usbSocket >= 0)
         {
             FD_SET(usbSocket, &readable);
+            maxFd = std::max(maxFd, usbSocket);
+        }
+        if (wakeFd >= 0)
+        {
+            FD_SET(wakeFd, &readable);
+            maxFd = std::max(maxFd, wakeFd);
         }
         timeval tv = {1, 0};
-        if (select(std::max(broadcastSocket, usbSocket) + 1, &readable, nullptr, nullptr, &tv) <= 0)
+        if (select(maxFd + 1, &readable, nullptr, nullptr, &tv) <= 0)
         {
             continue;
+        }
+        if (wakeFd >= 0 && FD_ISSET(wakeFd, &readable))
+        {
+            uint64_t wakeValue = 0;
+            (void)read(wakeFd, &wakeValue, sizeof(wakeValue));
+        }
+        if (!discovering_.load())
+        {
+            break;
         }
 
         for (const int socket : {usbSocket, broadcastSocket})
@@ -217,7 +245,7 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
             // Use recvfrom() to capture the server's IP address
             sockaddr_in senderAddr = {};
             socklen_t addrLen = sizeof(senderAddr);
-            ssize_t received = recvfrom(socket, buffer, sizeof(buffer), 0,
+            ssize_t received = recvfrom(socket, buffer, sizeof(buffer), MSG_DONTWAIT,
                                         (sockaddr*)&senderAddr, &addrLen);
             // While the cable network is up, connect only through it: the same Mac's Wi-Fi
             // beacon would otherwise race the direct reply.
@@ -229,7 +257,8 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
             {
                 protocol::ServerAnnounce hello = {};
                 memcpy(&hello, buffer, std::min<size_t>(static_cast<size_t>(received), sizeof(hello)));
-                if (hello.type == protocol::MessageType::ServerAnnounce)
+                hello.serverName[sizeof(hello.serverName) - 1] = '\0';
+                if (quest_link::IsValidServerAnnounce(hello))
                 {
                     char ipStr[INET_ADDRSTRLEN];
                     inet_ntop(AF_INET, &senderAddr.sin_addr, ipStr, sizeof(ipStr));
@@ -238,6 +267,13 @@ void NetworkReceiver::DiscoveryThread(OnServerFoundCallback callback,
                          hello.serverName, ipStr, hello.renderWidth,
                          hello.renderHeight, hello.refreshRateHz);
                     callback(hello, ipStr);
+                }
+                else if (hello.type == protocol::MessageType::ServerAnnounce)
+                {
+                    LOGW("Ignoring invalid ServerAnnounce: ver=%u.%u render=%ux%u ports=%u/%u",
+                         hello.versionMajor, hello.versionMinor,
+                         hello.renderWidth, hello.renderHeight,
+                         hello.videoPort, hello.trackingPort);
                 }
             }
         }
@@ -253,6 +289,8 @@ bool NetworkReceiver::StartReceiving(const char* serverIp, uint16_t videoPort,
                                      OnNalUnitCallback callback,
                                      OnConnectionLostCallback connectionLostCallback)
 {
+    StopReceiving();
+
     videoSocket_ = socket(AF_INET, SOCK_DGRAM, 0);
     if (videoSocket_ < 0)
     {
@@ -294,6 +332,8 @@ bool NetworkReceiver::StartReceiving(const char* serverIp, uint16_t videoPort,
 bool NetworkReceiver::StartReceivingTcp(uint16_t videoPort, OnNalUnitCallback callback,
                                         OnConnectionLostCallback connectionLostCallback)
 {
+    StopReceiving();
+
     videoSocket_ = socket(AF_INET, SOCK_STREAM, 0);
     if (videoSocket_ < 0)
     {
@@ -325,9 +365,74 @@ bool NetworkReceiver::StartReceivingTcp(uint16_t videoPort, OnNalUnitCallback ca
 
 void NetworkReceiver::StopDiscovery()
 {
-    discovering_.store(false);
-    // Don't close socket or join thread here — may be called from the discovery thread itself
-    LOGI("Discovery stop requested");
+    const bool wasActive = discovering_.exchange(false) || discoveryThread_.joinable() ||
+                           discoverySocket_ >= 0 || discoveryWakeFd_ >= 0;
+    if (!wasActive)
+    {
+        return;
+    }
+
+    if (discoveryWakeFd_ >= 0)
+    {
+        const uint64_t wakeValue = 1;
+        (void)write(discoveryWakeFd_, &wakeValue, sizeof(wakeValue));
+    }
+
+    if (discoveryThread_.joinable())
+    {
+        if (discoveryThread_.get_id() == std::this_thread::get_id())
+        {
+            discoveryThread_.detach();
+        }
+        else
+        {
+            discoveryThread_.join();
+        }
+    }
+
+    if (discoverySocket_ >= 0)
+    {
+        close(discoverySocket_);
+        discoverySocket_ = -1;
+    }
+    if (discoveryWakeFd_ >= 0)
+    {
+        close(discoveryWakeFd_);
+        discoveryWakeFd_ = -1;
+    }
+
+    LOGI("Discovery stopped");
+}
+
+void NetworkReceiver::StopReceiving()
+{
+    receiving_.store(false);
+
+    if (videoSocket_ >= 0)
+    {
+        shutdown(videoSocket_, SHUT_RDWR);
+    }
+
+    if (receiveThread_.joinable())
+    {
+        if (receiveThread_.get_id() == std::this_thread::get_id())
+        {
+            receiveThread_.detach();
+        }
+        else
+        {
+            receiveThread_.join();
+        }
+    }
+
+    if (videoSocket_ >= 0)
+    {
+        close(videoSocket_);
+        videoSocket_ = -1;
+    }
+
+    nalCallback_ = nullptr;
+    connectionLostCallback_ = nullptr;
 }
 
 void NetworkReceiver::ReceiveThread(OnNalUnitCallback callback)
@@ -604,28 +709,10 @@ void NetworkReceiver::SendNack(const protocol::NackRequest& nack)
 
 void NetworkReceiver::Stop()
 {
-    discovering_.store(false);
-    receiving_.store(false);
-
-    if (discoverySocket_ >= 0)
-    {
-        close(discoverySocket_);
-        discoverySocket_ = -1;
-    }
-    if (videoSocket_ >= 0)
-    {
-        close(videoSocket_);
-        videoSocket_ = -1;
-    }
-
-    if (discoveryThread_.joinable())
-    {
-        discoveryThread_.join();
-    }
-    if (receiveThread_.joinable())
-    {
-        receiveThread_.join();
-    }
+    // Stop and join discovery before stopping the video receiver so discovery callbacks cannot
+    // race receiver teardown.
+    StopDiscovery();
+    StopReceiving();
 
     {
         std::lock_guard<std::mutex> lock(controlSocketMutex_);
@@ -637,7 +724,6 @@ void NetworkReceiver::Stop()
         latestRenderPose_ = {};
         renderPoses_.clear();
     }
-    connectionLostCallback_ = nullptr;
 
     LOGI("Network receiver stopped");
 }

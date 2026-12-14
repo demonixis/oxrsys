@@ -72,60 +72,87 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
         return false;
     }
 
-    Shutdown();
+    if (width == 0 || height == 0)
+    {
+        LOGE("Invalid video decoder dimensions: %ux%u", width, height);
+        return false;
+    }
 
-    maxWidth_ = std::max(width, maxWidth);
-    maxHeight_ = std::max(height, maxHeight);
-    activeCodec_ = videoCodec;
+    const uint32_t newMaxWidth = std::max(width, maxWidth);
+    const uint32_t newMaxHeight = std::max(height, maxHeight);
+
+    AImageReader* newImageReader = nullptr;
+    ANativeWindow* newOutputWindow = nullptr;
+    AMediaCodec* newCodec = nullptr;
+
+    auto cleanupLocal = [&]() {
+        if (newCodec != nullptr)
+        {
+            AMediaCodec_delete(newCodec);
+            newCodec = nullptr;
+        }
+        // newOutputWindow is owned by newImageReader, do not release separately.
+        newOutputWindow = nullptr;
+        if (newImageReader != nullptr)
+        {
+            AImageReader_delete(newImageReader);
+            newImageReader = nullptr;
+        }
+    };
 
     // Create AImageReader as the output surface for MediaCodec.
     // We use AHardwareBuffer from the decoded AImage for zero-copy GPU rendering
     // via EGLImage + GL_TEXTURE_EXTERNAL_OES. This avoids CPU YUV access which
     // doesn't work on Quest (Qualcomm UBWC format hides UV plane data).
     media_status_t imgStatus = AImageReader_new(
-        maxWidth_, maxHeight_,
+        newMaxWidth, newMaxHeight,
         AIMAGE_FORMAT_YUV_420_888,
         3,  // maxImages — allows a decoder output thread plus one held render image
-        &imageReader_);
+        &newImageReader);
 
-    if (imgStatus != AMEDIA_OK || imageReader_ == nullptr)
+    if (imgStatus != AMEDIA_OK || newImageReader == nullptr)
     {
         LOGE("Failed to create AImageReader: %d", imgStatus);
+        cleanupLocal();
         return false;
     }
 
     // Get the ANativeWindow from the image reader (used as MediaCodec output surface)
-    imgStatus = AImageReader_getWindow(imageReader_, &outputWindow_);
-    if (imgStatus != AMEDIA_OK || outputWindow_ == nullptr)
+    imgStatus = AImageReader_getWindow(newImageReader, &newOutputWindow);
+    if (imgStatus != AMEDIA_OK || newOutputWindow == nullptr)
     {
         LOGE("Failed to get ANativeWindow from AImageReader: %d", imgStatus);
-        AImageReader_delete(imageReader_);
-        imageReader_ = nullptr;
+        cleanupLocal();
         return false;
     }
 
-    LOGI("AImageReader created: %ux%u, format=YUV_420_888", maxWidth_, maxHeight_);
+    LOGI("AImageReader created: %ux%u, format=YUV_420_888", newMaxWidth, newMaxHeight);
 
-    // Create decoder for the selected stream codec.
-    codec_ = AMediaCodec_createDecoderByType(mimeType);
-    if (codec_ == nullptr)
+    // Create decoder for the selected stream codec in local handles before committing.
+    newCodec = AMediaCodec_createDecoderByType(mimeType);
+    if (newCodec == nullptr)
     {
-        LOGE("Failed to create %s decoder (%s)", CodecDisplayName(activeCodec_), mimeType);
-        AImageReader_delete(imageReader_);
-        imageReader_ = nullptr;
-        outputWindow_ = nullptr;
+        LOGE("Failed to create %s decoder (%s)", CodecDisplayName(videoCodec), mimeType);
+        cleanupLocal();
         return false;
     }
 
     // Configure decoder
     AMediaFormat* format = AMediaFormat_new();
+    if (format == nullptr)
+    {
+        LOGE("Failed to allocate AMediaFormat");
+        cleanupLocal();
+        return false;
+    }
     AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mimeType);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, width);
     AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, height);
     // Adaptive playback: output buffers sized for the largest stream, so a size change needs no new decoder.
-    AMediaFormat_setInt32(format, "max-width", static_cast<int32_t>(maxWidth_));
-    AMediaFormat_setInt32(format, "max-height", static_cast<int32_t>(maxHeight_));
-    const uint64_t pixelCount = static_cast<uint64_t>(maxWidth_) * static_cast<uint64_t>(maxHeight_);
+    AMediaFormat_setInt32(format, "max-width", static_cast<int32_t>(newMaxWidth));
+    AMediaFormat_setInt32(format, "max-height", static_cast<int32_t>(newMaxHeight));
+    const uint64_t pixelCount =
+        static_cast<uint64_t>(newMaxWidth) * static_cast<uint64_t>(newMaxHeight);
     const uint64_t maxInputSize = std::clamp<uint64_t>(
         pixelCount * 4u,
         2u * 1024u * 1024u,
@@ -135,7 +162,7 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 
     // Low latency mode (Android 11+)
     AMediaFormat_setInt32(format, "low-latency", 1);
-    if (activeCodec_ == protocol::VideoCodec::H264)
+    if (videoCodec == protocol::VideoCodec::H264)
     {
         // Qualcomm (Quest XR2) decoders ignore "low-latency" for H.264 streams whose VUI lacks
         // bitstream_restriction and hold a full DPB (~16 frames, ~220 ms at 72 Hz) before
@@ -150,31 +177,33 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 
     // Configure with the AImageReader's surface as output
     media_status_t status = AMediaCodec_configure(
-        codec_, format, outputWindow_, nullptr, 0);
+        newCodec, format, newOutputWindow, nullptr, 0);
     AMediaFormat_delete(format);
 
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to configure decoder with surface: %d", status);
-        AMediaCodec_delete(codec_);
-        codec_ = nullptr;
-        AImageReader_delete(imageReader_);
-        imageReader_ = nullptr;
-        outputWindow_ = nullptr;
+        cleanupLocal();
         return false;
     }
 
-    status = AMediaCodec_start(codec_);
+    status = AMediaCodec_start(newCodec);
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to start decoder: %d", status);
-        AMediaCodec_delete(codec_);
-        codec_ = nullptr;
-        AImageReader_delete(imageReader_);
-        imageReader_ = nullptr;
-        outputWindow_ = nullptr;
+        cleanupLocal();
         return false;
     }
+
+    // Only tear down any active decoder after the replacement is configured and started.
+    Shutdown();
+
+    maxWidth_ = newMaxWidth;
+    maxHeight_ = newMaxHeight;
+    activeCodec_ = videoCodec;
+    imageReader_ = newImageReader;
+    outputWindow_ = newOutputWindow;
+    codec_ = newCodec;
 
     outputThreadRunning_.store(true);
     outputThread_ = std::thread(&VideoDecoder::OutputThreadMain, this);
@@ -214,7 +243,12 @@ void VideoDecoder::Shutdown()
         AImageReader_delete(imageReader_);
         imageReader_ = nullptr;
     }
-    pendingFrames_.clear();
+    maxWidth_ = 0;
+    maxHeight_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(metadataMutex_);
+        pendingFrames_.clear();
+    }
     outputFramesReleasedSinceAcquire_.store(0);
 }
 
@@ -338,7 +372,10 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
 
     if (currentImage_ != nullptr)
     {
-        beforeReleasePrevious();
+        if (beforeReleasePrevious != nullptr)
+        {
+            beforeReleasePrevious();
+        }
         AImage_delete(currentImage_);
     }
     currentImage_ = nextImage;

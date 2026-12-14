@@ -75,8 +75,10 @@ private:
 
     bool CreateInstance(struct android_app* app);
     bool InitEgl();
+    bool EnsureEglContextCurrent();
     bool CreateSession();
     bool CreateSwapchains();
+    void DestroySwapchains();
     bool InitializeHandTracking();
     bool InitializePassthrough();
     bool InitializeFoveation();
@@ -102,6 +104,8 @@ private:
     }
 
     void OnServerFound(const protocol::ServerAnnounce& server, const char* serverIp);
+    void ApplyPendingServerDiscovery();
+    void ClearPendingServerDiscovery();
     void ConfigureServerConnection(const protocol::ServerAnnounce& server, const char* serverIp,
                                    TransportMode transportMode);
     // A USB ADB control connection that answered with a ServerAnnounce (socket -1 otherwise).
@@ -117,6 +121,9 @@ private:
     void RetryUsbAdbTransportIfNeeded();
     bool OpenControlSocket(const char* serverIp);
     static int OpenUsbControlSocket();
+    bool HasControlTcpSocket() const;
+    bool SendControlTcpRecord(protocol::TcpRecordType type, const void* payload,
+                              size_t payloadSize);
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
@@ -139,7 +146,7 @@ private:
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
 
-    bool RenderFrame(XrTime predictedDisplayTime);
+    bool RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady = nullptr);
     void BlitVideoToSwapchain(int eye);
     bool CreateShellResources();
     void DestroyShellResources();
@@ -208,11 +215,13 @@ private:
 
     // Controller actions
     XrActionSet actionSet_ = XR_NULL_HANDLE;
+    bool actionSetAttached_ = false;
     XrAction gripPoseAction_ = XR_NULL_HANDLE;
     XrAction aimPoseAction_ = XR_NULL_HANDLE;
     XrAction triggerAction_ = XR_NULL_HANDLE;
     XrAction gripAction_ = XR_NULL_HANDLE;
     XrAction thumbstickAction_ = XR_NULL_HANDLE;
+    XrAction thumbstickClickAction_ = XR_NULL_HANDLE;
     XrAction aButtonAction_ = XR_NULL_HANDLE;
     XrAction bButtonAction_ = XR_NULL_HANDLE;
     XrAction menuAction_ = XR_NULL_HANDLE;
@@ -281,6 +290,7 @@ private:
     std::unique_ptr<VideoDecoder> videoDecoder_;
     std::mutex videoDecoderMutex_;
     int controlSocket_ = -1;
+    mutable std::mutex controlTcpSendMutex_;
     int controlTcpSocket_ = -1;
     int spatialTcpSocket_ = -1;
     std::thread controlReceiveThread_;
@@ -311,7 +321,19 @@ private:
     quest_link::ShellHint shellHint_;
     char serverName_[64] = {};
 
-    // Aspect-ratio-correct blit viewport (computed in OnServerFound)
+    // Discovered UDP server announcement queued from DiscoveryThread and applied on the OpenXR
+    // frame thread so OpenXR calls, connection state, and thread launches stay single-threaded.
+    struct PendingServerDiscovery
+    {
+        protocol::ServerAnnounce server = {};
+        std::string serverIp;
+        TransportMode transportMode = TransportMode::WifiUdp;
+    };
+    std::mutex pendingDiscoveryMutex_;
+    PendingServerDiscovery pendingDiscovery_;
+    bool hasPendingDiscovery_ = false;
+
+    // Aspect-ratio-correct blit viewport (computed in ConfigureServerConnection)
     uint32_t blitWidth_ = 0;
     uint32_t blitHeight_ = 0;
     int32_t blitOffsetX_ = 0;
