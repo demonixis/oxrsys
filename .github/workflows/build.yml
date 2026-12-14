@@ -32,7 +32,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install dependencies
-        run: brew install ninja vulkan-headers ripgrep ccache
+        run: |
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            brew install ninja vulkan-headers ccache
+          else
+            # Homebrew dropped Intel x86_64 bottles (Tier 3), so installing compiled
+            # formulae like ripgrep or ccache builds LLVM/Rust/etc. from source.
+            # vulkan-headers ships an architecture-independent .all.bottle, and ninja is
+            # preinstalled on macos-26-intel.
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+              brew install vulkan-headers
+            if ! command -v ninja >/dev/null 2>&1; then
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
+                brew install ninja
+            fi
+          fi
       - name: Enforce macOS-only source layout
         run: |
           removed_paths=(
@@ -69,7 +83,7 @@ jobs:
             echo 'Removed CMake options must fail configuration.' >&2
             exit 1
           fi
-          if ! rg -q 'OXRSYS_VIDEO_ENCODER was removed' build/removed-option-check.log; then
+          if ! grep -q 'OXRSYS_VIDEO_ENCODER was removed' build/removed-option-check.log; then
             cat build/removed-option-check.log
             exit 1
           fi
@@ -79,6 +93,7 @@ jobs:
           path: build/${{ matrix.preset }}/_deps
           key: deps-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('CMakeLists.txt', 'runtime/CMakeLists.txt', 'cmake/**') }}
       - name: Cache compiled objects
+        if: matrix.arch == 'arm64'
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/ccache
@@ -101,16 +116,25 @@ jobs:
           key: cas-simulator-${{ matrix.arch }}-${{ hashFiles('.toolchain-version') }}-${{ github.sha }}
           restore-keys: cas-simulator-${{ matrix.arch }}-${{ hashFiles('.toolchain-version') }}-
       - name: Configure
-        run: >-
-          cmake --preset ${{ matrix.preset }}
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache
-          -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+        run: |
+          extra_args=()
+          if command -v ccache >/dev/null 2>&1; then
+            extra_args+=(
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+              -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache
+              -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+            )
+          fi
+          cmake --preset ${{ matrix.preset }} ${extra_args[@]+"${extra_args[@]}"}
       - name: Build
         run: cmake --build build/${{ matrix.preset }}
       - name: ccache stats
-        run: ccache --show-stats --verbose | head -20
+        if: matrix.arch == 'arm64'
+        run: |
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --show-stats --verbose | head -20
+          fi
       - name: Test
         run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
       - name: Build and test Home
@@ -133,6 +157,7 @@ jobs:
       - name: Collect Home test diagnostics
         if: failure()
         run: |
+          mkdir -p build
           log show --last 30m --info \
             --predicate 'process IN {"syspolicyd", "XprotectService", "amfid", "testmanagerd", "launchservicesd", "runningboardd"} OR eventMessage CONTAINS[c] "oxrsys"' \
             > "build/home-system.log" || true
@@ -196,8 +221,8 @@ jobs:
           key: swiftpm-${{ hashFiles('.toolchain-version', 'clients/shared/**/Package.resolved', 'clients/shared/**/Package.swift') }}
       - name: Test shared streaming package
         run: swift test --package-path clients/shared/OXRSysStreaming
-      - name: Build shared simulator package
-        run: swift build --package-path clients/shared/OXRSysSimulator
+      - name: Test shared simulator package
+        run: swift test --package-path clients/shared/OXRSysSimulator
       - name: Build simulator for iOS Simulator
         run: >-
           xcodebuild
@@ -252,7 +277,7 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'

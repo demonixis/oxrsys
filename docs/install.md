@@ -60,7 +60,7 @@ Create `clients/android-vr/local.properties` when Gradle cannot discover the SDK
 sdk.dir=/absolute/path/to/Android/sdk
 ```
 
-The Android client targets `arm64-v8a` and API 29 or later so Quest 1 remains supported. Keep these
+The Android client targets `arm64-v8a` and API 29 or later (`targetSdk = 32`) for Quest 2/Pro/3/3S and Pico. Keep these
 requirements aligned with `clients/android-vr/app/build.gradle.kts`.
 
 An Android SDK installation is not required for normal USB use of an already-installed headset

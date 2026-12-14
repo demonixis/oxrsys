@@ -41,7 +41,7 @@ Latency changes must preserve visual contracts:
 
 - BT.709 SDR limited-range conversion with exact 8-bit and 10-bit ranges
 - the closed-form visionOS foveated inverse as the exact inverse of the server AADT transform
-- display-space contrast-adaptive sharpening controlled by the server announcement
+- source-space contrast-adaptive luma sharpening controlled by the server announcement
 - matching per-eye FOV and IPD from the active visionOS drawable/ARKit state
 
 Re-run fp32 round-trip tests whenever the foveation math changes.

@@ -6,7 +6,7 @@ OXRSys is an open-source OpenXR runtime built specifically for macOS. It support
 Silicon and Intel hosts, Metal and Vulkan through MoltenVK, and low-latency H.264/H.265 streaming
 through VideoToolbox.
 
-The runtime streams to Meta Quest, Pico, Vision Pro, and the shared macOS/iOS simulator. The iOS
+The runtime streams to Meta Quest (Quest 2, Quest Pro, Quest 3, Quest 3S), Pico, Vision Pro, and the shared macOS/iOS simulator. The iOS
 variant provides a Cardboard-style stereo view with ARKit tracking. OXRSys Home is a native SwiftUI
 app for runtime registration, compatible-app launching, configuration, telemetry, and USB setup.
 
@@ -21,7 +21,7 @@ trademarks referenced by this project.
   Vulkan/MoltenVK graphics paths
 - VideoToolbox H.264, H.265, and negotiated HEVC Main10 streaming, with a native `arm64` encoder
   helper that keeps H.265 on the hardware encoder when an `x86_64` runtime runs under Rosetta
-- WiFi UDP, reconnecting USB ADB reverse TCP, and Quest USB network (CDC-NCM) transports
+- WiFi UDP (with opt-in AWDL peer-to-peer `_oxrsys-p2p._udp` via `wifi_peer_to_peer`), reconnecting USB ADB reverse TCP, Quest USB network (CDC-NCM), and Vision Pro Developer Strap USB-Ethernet (`avp_usb`) transports
 - SDK-free native ADB headset detection and USB Net setup in OXRSys Home; USB ADB reverse uses the
   local ADB server or an external `adb`
 - Quest controller, hand tracking, reprojection, passthrough, foveation, and ABR paths

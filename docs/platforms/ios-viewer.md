@@ -31,8 +31,11 @@ Apple's [multicast entitlement documentation](https://developer.apple.com/docume
 requires the restricted `com.apple.developer.networking.multicast` entitlement for apps that send
 or receive IP broadcast on iOS. Do not add that entitlement with an unprovisioned value: the
 signing team must first obtain the capability from Apple and include it in the app's provisioning
-profile. The generic-device build only validates compilation. Physical discovery remains gated on a
-properly provisioned build, Local Network permission, and an on-device UDP broadcast discovery test.
+profile. The generic-device build only validates compilation. When the multicast entitlement is
+unavailable or broadcast is blocked, use `Connect by address` on the landing view to connect via
+unicast `DiscoveryRequest` on UDP `9946` (which still requires Local Network permission, not the
+multicast entitlement). Physical discovery remains gated on a properly provisioned build, Local
+Network permission, and an on-device discovery test.
 
 ## Design Priorities
 
@@ -45,7 +48,7 @@ properly provisioned build, Local Network permission, and an on-device UDP broad
 ## Current Workflow
 
 - Build the unified target in `clients/simulator/`
-- Connect to the runtime from the app landing page
+- Connect to the runtime from the app landing page using `Search for Server` or `Connect by address`
 - Open the settings sheet and switch to `StereoView`
 - Use the stats overlay and IPD controls as needed
 - Use pose reset when AR tracking drift becomes noticeable

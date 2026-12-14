@@ -115,7 +115,7 @@ The file is updated when an OpenXR app creates or destroys an instance, when the
 starts or stops, and when a headset client connects or disconnects. The Home app polls it once per
 second and shows:
 
-- state: `Idle`, `Streaming (WiFi)`, `Streaming (USB)`, `Streaming (USB Network)`, or `Streaming (AVP USB)`
+- state: `Idle`, `Streaming (WiFi)`, `Streaming (WiFi · AWDL)`, `Streaming (USB)`, `Streaming (USB Network)`, or `Streaming (AVP USB)`
 - device: `Quest`, `Pico`, `Simulator`, `Vision Pro`, or `Unknown`
 - profile app: the OpenXR application name from `XrInstanceCreateInfo`, with the Home-launched
   app as a fallback before the runtime has written status
@@ -172,26 +172,30 @@ The same header area includes a headset-aware transport selector backed by the t
 keeps `usb_adb` listeners active for fallback). Selecting WiFi writes `streaming.transport = "wifi"`
 and shows whether the Mac WiFi interface is powered on. For Apple Vision Pro, Home also exposes
 `AVP USB` for Developer Strap USB-Ethernet links (`avp_usb` in runtime status) while keeping
-`streaming.transport = "wifi"`. Selecting USB first switches the header into USB setup, then checks
-the selected or single authorized Quest device and automatically configures missing reverse mappings
-on `9944`, `9945`, `9946`, and `9948`. The Home app writes `streaming.transport = "usb_adb"` only
-after USB validation or reverse setup succeeds. If multiple authorized devices are visible, Home
-asks the user to pick one before configuring reverse mappings. If setup fails, Home keeps the
-previous persisted transport and leaves the USB action available for retry. On startup, Home
+`streaming.transport = "wifi"`. Selecting USB immediately persists `streaming.transport = "usb_adb"`
+(applying the active headset/transport profile), then checks the selected or single authorized Quest
+device and automatically configures missing reverse mappings on `9944`, `9945`, `9946`, and `9948`.
+If multiple authorized devices are visible, Home asks the user to pick one before configuring reverse
+mappings. If setup fails or no headset is attached, `usb_adb` stays persisted with WiFi failover
+active in the runtime and USB readiness polling/retry available. On startup, Home
 performs automatic reverse setup when the persisted transport is `usb_adb` (and passive USB
 auto-detection can also switch and configure an attached matching headset unless manually
 overridden). After a cable replug, headset reboot, or ADB server restart removes the mappings while
 `usb_adb` is active, the readiness poll restores them for the selected authorized device without
 alerts, retrying with a backoff from 2 to 30 seconds.
 
-Selecting USB Net sets up the USB network link for the selected or single authorized device: it
-switches the headset to its CDC-NCM USB mode over ADB, waits up to two minutes for the macOS accessory
-prompt, configures the Mac service for the headset interface as `192.168.42.1/24` without a router,
-sets the headset to `192.168.42.2/24` without a gateway, and checks that the headset can ping the Mac
-over `usb0` and that the Mac's primary route did not change. The ping runs on the headset over ADB, so
-Home itself sends no local network traffic and needs no macOS Local Network permission. Home writes
-`streaming.transport = "usb_ncm"` only after that succeeds, and repeats the setup on startup when
-that transport is persisted. While it is persisted, the readiness poll also repeats the setup when
+Selecting USB Net immediately persists `streaming.transport = "usb_ncm"` (applying the active
+headset/transport profile), then sets up the USB network link for the selected or single authorized
+device: it switches the headset to its CDC-NCM USB mode over ADB, waits up to two minutes for the
+macOS accessory prompt, configures the Mac service for the headset interface as `192.168.42.1/24`
+without a router, sets the headset to `192.168.42.2/24` without a gateway, and checks that the
+headset can ping the Mac over `usb0` and that the Mac's primary route did not change. The ping runs
+on the headset over ADB, so Home itself sends no local network traffic and needs no macOS Local
+Network permission. If USB Net setup fails and a usable ADB device is present for the active headset,
+Home automatically falls back to `usb_adb` (persisting `streaming.transport = "usb_adb"` and
+configuring ADB reverse); otherwise `usb_ncm` stays persisted with WiFi failover active. Home repeats
+USB Net setup on startup when `usb_ncm` is persisted, and while persisted the readiness poll also
+repeats the setup when
 the selected authorized headset comes back in its default USB mode after a replug or reboot,
 retrying with a backoff from 10 to 120 seconds; `Restore USB Mode` pauses this until USB Net is
 selected or configured again. Readiness is refreshed from the IORegistry and the interface address. `Restore USB Mode` in the ADB section switches the headset back to its default USB mode.
@@ -225,7 +229,7 @@ Runtime registration mirrors `scripts/oxrsys_runtime_default.sh`:
 ## Streaming Config
 
 The structured editor covers the current runtime keys (with per-headset and per-transport profiles
-persisted in Home for the 8 supported headset presets — `quest1`, `quest2`, `quest3`, `quest3s`,
+persisted in Home for the 8 headset render-device presets — `quest1`, `quest2`, `quest3`, `quest3s`,
 `quest_pro`, `pico4`, `avp`, and `custom`):
 
 - `general.runtime_enabled`
@@ -320,9 +324,9 @@ stale-frame reprojection path.
 frame age, drops, keyframe requests, and reprojection pressure. `full` can also reconfigure the
 encoded stream resolution when the headset client advertises live stream reconfiguration and the
 active transport is reliable USB TCP. WiFi clients remain bitrate-only for live changes in this
-version. `quality` and `balanced` use `resolution_scale`, `smooth` uses
-`max(dynamic_resolution_min_scale, resolution_scale * 0.85)`, and `wifi_smooth` uses
-`max(dynamic_resolution_min_scale, resolution_scale * 0.70)`.
+version (`bitrate_only`). On reliable USB TCP, `full` uses `resolution_scale`, `reduced` uses the
+midpoint `0.5 * (resolution_scale + dynamic_resolution_min_scale)`, and `minimum` uses
+`dynamic_resolution_min_scale`.
 
 `passthrough_enabled` controls whether compatible headset clients keep a passthrough underlay active
 while streaming. It does not expose OpenXR alpha-blend environment modes to normal VR apps.
@@ -339,9 +343,9 @@ source. The `[spatial]` toggles gate reserved spatial entity, anchor, scene, and
 these remain reserved until a real backend is attached.
 
 Changes in the Streaming tab are saved automatically after a short debounce. `Reload From Disk`
-discards unsaved UI edits and reparses the TOML. `Default` restores the structured streaming,
-general runtime-enabled, and logging keys to their built-in defaults and writes the file
-immediately. `Reveal Config` opens the TOML location, and `Reveal Runtime Logs` opens
+discards unsaved UI edits and reparses the TOML. `Reset Profile` (in the Headset Profile card) resets
+only the active headset and transport profile to its built-in preset and writes the file immediately.
+`Reveal Config` opens the TOML location, and `Reveal Runtime Logs` opens
 `~/Library/Application Support/OXRSys/`, which contains `oxrsys-runtime.log`,
 `oxrsys-headset.log`, and `runtime_status.json` when those files exist.
 

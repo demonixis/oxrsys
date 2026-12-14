@@ -64,7 +64,14 @@ physical iPhone for projection, orientation, touch, reconnect, thermal, and trac
 
 - `Simulator` presents the received stereo surface with synthetic or ARKit tracking.
 - `StereoView` is the phone-oriented side-by-side/Cardboard presentation.
-- Discovery and explicit connection use the shared streaming package.
+- `Search for Server` discovers runtimes over UDP broadcast and probes the last streaming server and
+  saved direct host via unicast `DiscoveryRequest`.
+- `Connect by address` accepts an IPv4 address or hostname (saved in `UserDefaults`) and uses direct
+  unicast `DiscoveryRequest` on UDP `9946` before connecting, avoiding the need for broadcast
+  discovery when multicast/broadcast is blocked or unavailable.
+- The streaming HUD surfaces server control-reply notices (`ConnectResult` busy/encoder-failed and
+  `StreamIdle` waiting-for-app) and handles clean `ServerDisconnect`; on iOS, screen sleep is
+  disabled while streaming and restored on disconnect or backgrounding.
 - Reset returns the synthetic or ARKit tracking origin to the client-defined neutral pose.
 - Vertical FOV belongs to the client and is sent to the runtime; it is not a server render setting.
 

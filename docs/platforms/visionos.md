@@ -2,7 +2,7 @@
 
 ## Scope
 
-This page covers the native Vision Pro viewer in `clients/visionos/`. The application requires
+This page covers the native Vision Pro viewer (`OXRSys`, Xcode scheme `OXRSys visionOS`) in `clients/visionos/`. The application requires
 visionOS 26 or later because its compositor path uses visionOS 26 APIs. The reusable
 `OXRSysStreaming` package retains a visionOS 1 minimum, but that lower package minimum does not apply
 to the app target.
@@ -20,7 +20,7 @@ The visionOS target is a first-pass native viewer that fits the Apple platform m
 - bounded world-space reprojection of each streamed frame from the runtime's per-frame render pose
   into the live head pose, with exact rotation and translation against the shared 2 m reprojection
   plane
-- optional automatic immersive VR entry once the stream is connected, with the control window hidden by default while immersed and restored when the immersive space is dismissed
+- optional automatic immersive VR entry once the stream is connected, with the control window kept visible (read-only) by default while immersed (`Keep window in immersive` on) so leaving immersion keeps the app foregrounded and pauses/resumes without disconnecting; turning it off hides the window while immersed and restores it on dismissal
 - 6DOF head-pose return while the immersive space is open, including the device's real per-eye FOV and IPD so the runtime renders a matching frustum
 - hand-joint streaming through the shared 26-joint tracking payload (including packed per-joint orientations and validity masks), plus a user toggle for visible hands in the immersive space
 - accessory controller pose, input (including PS VR2 Sense thumbstick clicks), and haptics streaming when a tracked spatial controller is available
@@ -169,7 +169,7 @@ xcodebuild -project "clients/visionos/OXRSys visionOS.xcodeproj" \
   -scheme "OXRSys visionOS" \
   -configuration Release \
   -destination 'generic/platform=visionOS' \
-  -archivePath /tmp/VisionPlayer.xcarchive \
+  -archivePath /tmp/OXRSys-visionOS.xcarchive \
   archive
 ```
 
@@ -179,14 +179,14 @@ apply.
 ## Workflow
 
 1. Launch the runtime on macOS.
-2. Build and run `OXRSys visionOS` on visionOS Simulator or device.
+2. Build and run `OXRSys` (scheme `OXRSys visionOS`) on visionOS Simulator or device.
 3. In the floating app window, press `Find Server`, or enter the Mac's IPv4 address/hostname and
    press `Connect` for direct unicast discovery.
 4. If `Auto-enter immersive` is enabled, the viewer connects to the first discovered runtime and opens its immersive space once the stream is active; otherwise, press `Connect` after discovery.
 5. If the stream is active and the immersive space is not open, press `Enter Immersive`.
-6. By default, the control window hides after immersive entry. Disable this with `Keep window in immersive` before connecting if you want the control window to remain open while immersed.
-7. If the immersive space is dismissed, the control window reappears with `Enter Immersive` and `Disconnect` actions while the server connection remains active.
-8. On supported hardware, hand joints and tracked accessory controllers are folded into the same outbound tracking stream. The `Show hands` toggle controls visionOS upper-limb visibility while immersed.
+6. By default, `Keep window in immersive` is enabled so the control window stays open (read-only) while immersed and exiting immersion returns to the menu without disconnecting. Turn off `Keep window in immersive` before connecting to hide the control window during immersion and restore it when the immersive space is dismissed.
+7. If the immersive space is dismissed, the control window presents `Enter Immersive` and `Disconnect` actions while the server connection remains active.
+8. Choose `Mixed` (default) or `Full` under `Immersion`. On supported hardware, hand joints and tracked accessory controllers are folded into the same outbound tracking stream; `Show hands` controls visionOS upper-limb visibility while immersed, and the `Advanced` disclosure section exposes `Emulate controllers (hands + gamepad)` and wired / USB-Ethernet IPv4 address diagnostics.
 
 The current path is intentionally minimal: a floating launch window before connection, then a compact return menu around the immersive stream.
 

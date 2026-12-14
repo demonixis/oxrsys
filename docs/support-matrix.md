@@ -23,10 +23,10 @@ graphics bindings.
 
 | Client | Declared support | Automated gate | Physical gate |
 | --- | --- | --- | --- |
-| Meta Quest 1 | Android API 29, arm64 | Debug and stable Release APK | WiFi, USB, video, controllers/hands |
 | Meta Quest 2 | Android arm64 | Debug and stable Release APK | WiFi, USB, passthrough/reprojection |
-| Meta Quest 3 | Android arm64 | Debug and stable Release APK | Full Quest feature replay |
 | Meta Quest Pro | Android arm64 | Debug and stable Release APK | WiFi, USB, tracking and decode |
+| Meta Quest 3 | Android arm64 | Debug and stable Release APK | Full Quest feature replay |
+| Meta Quest 3S | Android arm64 | Debug and stable Release APK | WiFi, USB, passthrough/reprojection |
 | Pico | Android arm64 | Debug and stable Release APK | WiFi/USB, controller profile, decode |
 | Vision Pro | visionOS 26+ | visionOS Simulator and generic-device compile | Broadcast/direct UDP discovery, immersion, tracking, reconnect, latency |
 | macOS simulator | macOS 14+, Apple Silicon and Intel | Native builds plus Swift package tests | Live video and synthetic tracking |
@@ -46,6 +46,8 @@ not qualify either physical path.
 | Capability | Clients | Qualification note |
 | --- | --- | --- |
 | WiFi UDP streaming | Quest, Pico, Apple clients | Test loss, keyframe recovery, reconnect, and bounded latency |
+| WiFi peer-to-peer (AWDL, `wifi_peer_to_peer`) | Vision Pro (opt-in, `_oxrsys-p2p._udp`) | Test Bonjour peer-to-peer relay (`connected:awdl0`), latency, and LAN WiFi fallback |
+| Vision Pro USB-Ethernet (`avp_usb`) | Vision Pro (Developer Strap) | Test Developer Strap USB-Ethernet link, Home `AVP USB` check, and direct connect |
 | USB ADB reverse TCP | Quest/Pico Android client | Test through the local ADB server and through external `adb` |
 | USB network (CDC-NCM) UDP | Quest Android client | Test with headset WiFi on: Home setup, accessory prompt, bound sockets, Restore USB Mode |
 | H.264/H.265 negotiation | Android and Apple clients | Verify configured preference and safe fallback |

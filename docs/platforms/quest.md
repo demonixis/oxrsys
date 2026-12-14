@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers the Android headset client used with Meta Quest and PICO-class devices. It focuses on build, install, permissions, and the current runtime interaction model.
+This document covers the Android headset client used with Meta Quest (`quest2`, `questpro`, `quest3`, `quest3s` per `AndroidManifest.xml`) and PICO-class devices. It focuses on build, install, permissions, and the current runtime interaction model.
 
 ## Requirements
 
@@ -31,9 +31,21 @@ cd clients/android-vr
 adb install app/build/outputs/apk/release/app-release.apk
 ```
 
-`assembleRelease` is debug-signed and debuggable for sideloading, but uses the release APK name and
-Quest-stable native flags. `assembleOptimizedRelease` keeps the old non-debuggable optimized native
-profile and is intended only for diagnosing optimization-sensitive headset regressions.
+By default (when the release signing environment variables are unset), `assembleRelease` is
+debug-signed and debuggable (`isDebuggable = true`) for local sideloading, while using the release
+APK name and Quest-stable native flags (`OXRSYS_ANDROID_STABLE_RELEASE=ON`).
+
+For a release-signed, non-debuggable APK (`isDebuggable = false`), set all four environment
+variables before running `./gradlew assembleRelease`:
+
+- `OXRSYS_ANDROID_STORE_FILE`
+- `OXRSYS_ANDROID_STORE_PASSWORD`
+- `OXRSYS_ANDROID_KEY_ALIAS`
+- `OXRSYS_ANDROID_KEY_PASSWORD`
+
+Setting only a subset of those four variables fails Gradle configuration. `assembleOptimizedRelease`
+keeps the debug-signed, non-debuggable optimized native profile (`OXRSYS_ANDROID_STABLE_RELEASE=OFF`)
+and is intended only for diagnosing optimization-sensitive headset regressions.
 
 `clients/android-vr/local.properties` must point to the local Android SDK.
 
@@ -72,7 +84,7 @@ required functions, and creates the passthrough/layer handles. Runtime status di
 global `passthrough_enabled` setting from headset-reported `passthrough_supported` and the effective
 `passthrough_ready` value; support should not be inferred from the headset model name.
 
-USB diagnostics use Android's official `UsbManager` host-device intents and filters. The app requests app-level USB permission only when Android exposes a real USB device to the headset. ADB reverse streaming itself does not require or produce that app permission dialog; it may instead trigger the headset's USB debugging authorization prompt when the Mac is first authorized for ADB.
+ADB reverse streaming and USB network (`usb_ncm`) do not require an Android `UsbManager` app-level USB permission dialog; ADB reverse may instead trigger the headset's USB debugging authorization prompt when the Mac is first authorized for ADB.
 
 ## Display Refresh
 
@@ -99,16 +111,17 @@ logs the mismatch and keeps the current headset refresh.
 
 The Android client:
 
-- tries USB ADB reverse TCP first, then falls back to local-network UDP discovery when USB is unavailable
-- returns to discovery/retry automatically when the runtime or OpenXR app session stops
-- connects and advertises codec, active refresh rate, streaming capabilities, and the headset OpenXR `systemName`
+- tries USB ADB reverse TCP first, then falls back to local-network UDP discovery when USB is unavailable; after streaming over Wi-Fi, it saves the server's IPv4 address (`last_wifi_server` in app internal storage) and sends a unicast `DiscoveryRequest` to that remembered server once per second during Wi-Fi discovery so networks that block broadcast packets still reconnect automatically
+- returns to discovery/retry automatically when the runtime or OpenXR app session stops (including immediate clean disconnect on `ServerDisconnect`)
+- connects and advertises codec, active refresh rate, streaming capabilities (including `CLIENT_CAPABILITY_CONTROL_REPLIES`), and the headset OpenXR `systemName`
+- handles server `ConnectResult` (`Accepted`, `Busy` with active owner name, `EncoderFailed`) and `StreamIdle` replies on the control channel so loading apps stay connected without timing out and refused connections report their status and retry cleanly
 - accepts protocol v1.2 stream reconfiguration messages on USB TCP when the runtime adjusts encoded resolution in `abr_mode = "full"`
 - requests the server-announced display refresh rate when `XR_FB_display_refresh_rate` is available
 - receives encoded video frames and matches render-pose metadata to each decoded frame before projection submission
 - reuses short decode/network gaps with the configured client reprojection mode
 - drains MediaCodec output on a decoder thread so the XR frame loop only acquires the latest ready image
 - shows a local shell before video arrives, with status text, a reset button, a passthrough/3D toggle, controller laser interaction, hand laser/pinch interaction, and simple controller/hand-joint markers
-- sends head, controller, and optional hand-tracking data back to the runtime
+- sends head, controller (including thumbstick clicks), and optional 26-joint hand-tracking data (positions, radii, packed per-joint orientations, and validity masks) back to the runtime
 - reports latency measurements
 - requests keyframes when recovery is needed
 
@@ -179,10 +192,10 @@ server-side pipeline latency.
 - `bitrate`: default. Adjusts encoder bitrate only.
 - `full`: adjusts bitrate and, when the client advertises
   `CLIENT_CAPABILITY_STREAM_RECONFIGURE` on reliable USB TCP, applies encoded-resolution profiles.
-  WiFi remains bitrate-only for live changes in this version. `quality` and `balanced` use
-  `resolution_scale`, `smooth` uses
-  `max(dynamic_resolution_min_scale, resolution_scale * 0.85)`, and `wifi_smooth` uses
-  `max(dynamic_resolution_min_scale, resolution_scale * 0.70)`.
+  WiFi remains bitrate-only for live changes in this version (`bitrate_only`). On reliable USB TCP,
+  `full` uses `resolution_scale`, `reduced` uses the midpoint
+  `0.5 * (resolution_scale + dynamic_resolution_min_scale)`, and `minimum` uses
+  `dynamic_resolution_min_scale`.
 
 The ABR controller consumes client latency, displayed frame age, keyframe requests, video-send drops,
 encoder drops, and reprojection pressure. It lowers bitrate quickly on constrained/recovery signals
@@ -193,38 +206,45 @@ bitrate by the same ratio. The Android decoder therefore keeps a bounded input-b
 of sizing MediaCodec input buffers only from `encodedWidth * encodedHeight`, so high-bitrate IDR
 frames still fit when foveated encoding is active.
 
-If a server is discovered but no video packet arrives for five seconds, the client treats the session
-as lost and returns to the normal discovery/retry loop rather than staying on the standby/loading
-color screen. While video packets still arrive, the session is kept and keyframes are requested even
-if no frame decodes; once video has played, two seconds without any packet ends the session.
+The client advertises `CLIENT_CAPABILITY_CONTROL_REPLIES` and processes `ConnectResult` and
+`StreamIdle` replies on the control channel. While the runtime sends `StreamIdle` (about every
+250 ms when no OpenXR app frames are being submitted), the client keeps the session alive and shows
+`Waiting for app` on the local shell. If the server refuses a connect (`Busy`, naming the active
+session owner, or `EncoderFailed`), the shell shows the reason and retries `ClientConnect` every
+3 seconds (unanswered UDP `ClientConnect` packets are resent every 500 ms until video or a control
+reply arrives). If neither video packets nor control replies arrive for five seconds before the
+first decoded frame, the client treats the session as lost and returns to the normal discovery/retry
+loop. While video packets still arrive, the session is kept and keyframes are requested even if no
+frame decodes; once video has played, two seconds without packets or control replies (or a
+`ServerDisconnect` message) ends the session.
 
 ## Controller Profiles And Tracking Flags
 
 The client suggests bindings for:
 
 - Oculus Touch legacy
-- Meta Quest 1/Rift S Touch
+- Meta legacy Touch (Quest/Rift S compatibility binding)
 - Meta Quest 2 Touch
-- Meta Touch Plus, used by Quest 3-class controllers
+- Meta Touch Plus, used by Quest 3/3S-class controllers
 - PICO Neo3
 - PICO 4
 
 Unsupported profile suggestions are logged and ignored so the active headset runtime can select the profile it actually exposes. The macOS runtime maps the connected `ClientConnect.deviceName` to the matching canonical OpenXR profile and accepts compatible fallback bindings such as Oculus Touch for Quest and Khronos simple controller where appropriate.
 When announced by the headset runtime, the Android client also enables `XR_META_touch_controller_plus` and `XR_BD_controller_interaction` before suggesting those profile families.
 
-Expected Quest profile paths are `/interaction_profiles/oculus/touch_controller` or `/interaction_profiles/meta/touch_controller_quest_1_rift_s` for Quest 1, `/interaction_profiles/meta/touch_controller_quest_2` for Quest 2, and `/interaction_profiles/meta/touch_plus_controller` or `/interaction_profiles/meta/touch_controller_plus` for Quest 3-class Touch Plus controllers.
+Expected Quest profile paths are `/interaction_profiles/oculus/touch_controller` or `/interaction_profiles/meta/touch_controller_quest_2` for Quest 2, and `/interaction_profiles/meta/touch_plus_controller` or `/interaction_profiles/meta/touch_controller_plus` for Quest 3/3S-class Touch Plus controllers (with `/interaction_profiles/meta/touch_controller_quest_1_rift_s` retained only as a legacy compatibility suggestion).
 
-Controller poses are valid only when the client sets `TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE` or `TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE`. The Android client now requires both an active grip-pose action and a valid `xrLocateSpace` result before setting those flags. Trigger, squeeze, thumbstick, and button values are also consumed only when their action state reports `isActive`.
+Controller poses are valid only when the client sets `TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE` or `TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE`. The Android client requires both an active grip-pose action and a valid `xrLocateSpace` result before setting those flags. Trigger, squeeze, thumbstick axes, thumbstick clicks (`.../input/thumbstick/click` -> `BUTTON_LEFT_THUMBSTICK` / `BUTTON_RIGHT_THUMBSTICK`), and face/menu button values are also consumed only when their action state reports `isActive`.
 
-Hand tracking uses separate hand-active flags and remains available while controller tracking is active. The runtime keeps the current interaction profile controller-first for each hand, then falls back to `ext/hand_interaction_ext` when the controller becomes inactive. `xrSyncActions` still evaluates hand-interaction bindings while a controller is active, so hand-only apps can run, but if the same action is bound to both controller and hand-interaction profiles the controller source wins while it is active. When a controller flag is missing, the runtime leaves that hand's controller actions inactive and keeps the last valid controller pose internally instead of consuming zeroed packet fields.
+Hand tracking uses separate hand-active flags and remains available while controller tracking is active. Each active hand sends 26 `XR_EXT_hand_tracking` joint positions/radii alongside packed 32-bit smallest-three per-joint orientations (`leftHandJointOrientations` / `rightHandJointOrientations`, falling back to palm orientation when an individual joint orientation is missing) and 26-bit validity masks (`leftHandJointValidMask` / `rightHandJointValidMask`), gated by `TRACKING_FLAG_HAND_JOINT_ORIENTATIONS_VALID`. The runtime keeps the current interaction profile controller-first for each hand, then falls back to `ext/hand_interaction_ext` when the controller becomes inactive. `xrSyncActions` still evaluates hand-interaction bindings while a controller is active, so hand-only apps can run, but if the same action is bound to both controller and hand-interaction profiles the controller source wins while it is active. When a controller flag is missing, the runtime leaves that hand's controller actions inactive and keeps the last valid controller pose internally instead of consuming zeroed packet fields.
 
 ## Log Validation Matrix
 
-For Quest 1, Quest 2, Quest 3, PICO Neo3/PICO 3, and PICO 4, collect `adb logcat` while streaming and confirm. When `logging.quest_logcat` is enabled from Home, the runtime writes the filtered headset log to the platform state directory (`~/Library/Application Support/OXRSys/oxrsys-headset.log` on macOS). Before starting capture, the runtime clears headset logcat best-effort with a timeout and continues even if that clear fails. The equivalent manual capture is:
+For Quest 2, Quest Pro, Quest 3, Quest 3S, PICO Neo3/PICO 3, and PICO 4, collect `adb logcat` while streaming and confirm. When `logging.quest_logcat` is enabled from Home, the runtime writes the core filtered tags (`OXRSys-Android`, `OXRSys-Network`, `OXRSys-Decoder`) to the platform state directory (`~/Library/Application Support/OXRSys/oxrsys-headset.log` on macOS). Before starting capture, the runtime clears headset logcat best-effort with a timeout and continues even if that clear fails. The full manual capture including tracking, USB network, and activity lifecycle tags is:
 
 ```bash
 adb logcat -c
-adb logcat -v time -s 'OXRSys-Android:*' 'OXRSys-Network:*' 'OXRSys-Decoder:*' | tee "$HOME/Desktop/oxrsys-quest-logcat.txt"
+adb logcat -v time -s 'OXRSys-Android:*' 'OXRSys-Network:*' 'OXRSys-Decoder:*' 'OXRSys-Tracking:*' 'OXRSys-UsbNetwork:*' 'OXRSys-NativeActivity:*' | tee "$HOME/Desktop/oxrsys-quest-logcat.txt"
 ```
 
 Confirm:
@@ -293,7 +313,7 @@ default network and the notice clears on its own.
 
 ## Current Status
 
-- Real `XR_EXT_hand_tracking` joints are fed from the Android client into the runtime.
+- Real `XR_EXT_hand_tracking` joints (26 positions, radii, and packed per-joint orientations with validity masks) are fed from the Android client into the runtime.
 - Quest and PICO controller profiles are suggested on the Android client, and the runtime gates controller poses and controller actions with explicit active flags while keeping hand tracking available through separate hand-interaction bindings.
 - USB ADB reverse TCP streaming is available alongside WiFi UDP streaming, including the reserved reliable spatial channel on `9948`.
 - Runtime encoded-video dispatch is bounded and latest-frame-oriented, with queue/drop counters exposed in runtime status.

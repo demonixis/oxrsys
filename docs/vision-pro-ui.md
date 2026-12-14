@@ -2,7 +2,7 @@
 
 ## Product Contract
 
-The visionOS client starts in a compact SwiftUI control window and enters a native immersive stream.
+The visionOS client (`OXRSys`) starts in a compact SwiftUI control window and enters a native immersive stream.
 It must always provide a visible route to connect, enter immersion, return to the menu, or disconnect;
 no transition may leave the user in an empty state.
 
@@ -11,7 +11,7 @@ no transition may leave the user in an empty state.
 1. Search for a runtime on the local network.
 2. Review the discovered server and connect explicitly, or use automatic immersive entry.
 3. Enter the immersive space when streaming is ready.
-4. Hide the control window by default while immersed, or keep it visible through the user setting.
+4. Keep the control window visible (read-only) by default while immersed so leaving immersion returns cleanly without disconnecting, or hide it by turning off `Keep window in immersive`.
 5. Restore the control window when immersion closes, keeping re-entry and disconnect actions
    available while the connection remains active.
 
@@ -22,10 +22,11 @@ user-initiated disconnect must not be treated as a network failure.
 
 Keep viewer settings small and platform-appropriate:
 
-- automatic immersive entry
-- keep control window visible while immersed
-- visible hands / upper-limb visibility
-- hand-gesture controller emulation and gamepad-assisted compatibility mode
+- `Auto-enter immersive` (on by default)
+- `Show hands` / upper-limb visibility (on by default)
+- `Keep window in immersive` (on by default)
+- `Immersion` style (`Mixed` by default, or `Full`)
+- `Advanced` disclosure section: `Emulate controllers (hands + gamepad)` and wired / USB-Ethernet IPv4 address diagnostics
 
 Runtime-owned bitrate, codec, render-device, and server streaming controls remain in macOS Home.
 

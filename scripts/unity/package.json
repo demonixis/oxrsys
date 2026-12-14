@@ -1,6 +1,6 @@
 {
   "name": "net.demonixis.oxrsys-unity",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "displayName": "OXRSys Unity",
   "description": "Unity Editor helpers for selecting the OXRSys OpenXR runtime and fixing macOS Player OpenXR loader placement.",
   "unity": "2021.3",
