@@ -7,15 +7,30 @@ import SwiftUI
 
 struct ImmersiveSpaceContent: CompositorContent {
     var appModel: AppModel
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some CompositorContent {
-        CompositorLayer(configuration: self) { @MainActor layerRenderer in
-            ImmersiveRenderer.startRenderLoop(layerRenderer, appModel: appModel, worldTracking: appModel.sharedWorldTracking)
+        let actions = AppModel.PresentationActions(
+            openImmersiveSpace: openImmersiveSpace,
+            dismissImmersiveSpace: dismissImmersiveSpace,
+            openWindow: openWindow,
+            dismissWindow: dismissWindow
+        )
+        CompositorLayer(configuration: ImmersiveLayerConfiguration()) { @MainActor layerRenderer in
+            appModel.registerPresentationActions(actions)
+            ImmersiveRenderer.startRenderLoop(
+                layerRenderer,
+                appModel: appModel,
+                worldTracking: appModel.sharedWorldTracking
+            )
         }
     }
 }
 
-extension ImmersiveSpaceContent: CompositorLayerConfiguration {
+private struct ImmersiveLayerConfiguration: CompositorLayerConfiguration {
     func makeConfiguration(capabilities: LayerRenderer.Capabilities, configuration: inout LayerRenderer.Configuration) {
         let foveationEnabled = capabilities.supportsFoveation
         configuration.isFoveationEnabled = foveationEnabled

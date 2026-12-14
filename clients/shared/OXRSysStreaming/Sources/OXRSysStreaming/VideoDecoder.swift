@@ -12,12 +12,15 @@ public final class VideoDecoder: @unchecked Sendable {
     public typealias OnFrame = @Sendable (CVPixelBuffer, CMTime) -> Void
 
     private let lock = NSLock()
+    private let sessionQueue = DispatchQueue(label: "oxr.video.decoder.session", qos: .userInitiated)
+    private static let sessionQueueKey = DispatchSpecificKey<UInt8>()
     fileprivate var session: VTDecompressionSession?
     fileprivate var formatDesc: CMFormatDescription?
     fileprivate var onFrame: OnFrame?
     fileprivate var onDecodeErrorCallback: (@Sendable () -> Void)?
 
     private var activeCodec: VideoCodec = .h265
+    private var sessionGeneration: UInt64 = 1
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
@@ -30,12 +33,15 @@ public final class VideoDecoder: @unchecked Sendable {
 
     private var sliceCount: Int = 0
     private var decodeErrorCount: Int = 0
+    private var sessionRebuildCount: Int = 0
     // When the last dead decompression session was rebuilt. A dead session fails every frame, so
     // without a cooldown the recovery below would run at the full frame rate.
     private var lastSessionRebuildNs: Int64 = 0
     private static let sessionRebuildCooldownNs: Int64 = 500_000_000
     public var totalDecodeErrors: Int { locked { decodeErrorCount } }
     public var isRecovering: Bool { locked { awaitingKeyframe } }
+    internal var hasActiveSession: Bool { locked { session != nil } }
+    internal var totalSessionRebuilds: Int { locked { sessionRebuildCount } }
 
     /// Called on decode errors (from VT callback thread) for keyframe recovery.
     public var onDecodeError: (@Sendable () -> Void)? {
@@ -43,7 +49,9 @@ public final class VideoDecoder: @unchecked Sendable {
         set { locked { onDecodeErrorCallback = newValue } }
     }
 
-    public init() {}
+    public init() {
+        sessionQueue.setSpecific(key: Self.sessionQueueKey, value: 1)
+    }
 
     deinit {
         invalidate()
@@ -87,11 +95,15 @@ public final class VideoDecoder: @unchecked Sendable {
 
     public func invalidate() {
         let oldSession = locked { () -> VTDecompressionSession? in
-            resetDecoderStateLocked()
+            sessionGeneration = nextGenerationLocked()
+            onFrame = nil
+            onDecodeErrorCallback = nil
+            return resetDecoderStateLocked()
         }
         if let oldSession {
-            VTDecompressionSessionInvalidate(oldSession)
+            Self.teardownSession(oldSession)
         }
+        drainSessionQueue()
     }
 
     private func decodeH265Nal(_ nal: Data, presentationTimeNs: Int64) {
@@ -203,21 +215,30 @@ public final class VideoDecoder: @unchecked Sendable {
     }
 
     /// Discard the dead session and rebuild it from the retained parameter sets, then wait for a
-    /// keyframe before decoding again.
-    private func rebuildSessionAfterFatalError(codec: VideoCodec, status: OSStatus) {
+    /// keyframe before decoding again. When invoked from a VideoToolbox async callback, tearing
+    /// down the old session must happen off the callback thread to avoid deadlocking
+    /// `VTDecompressionSessionWaitForAsynchronousFrames`.
+    private func rebuildSessionAfterFatalError(
+        codec: VideoCodec,
+        status: OSStatus,
+        fromAsyncCallback: Bool = false
+    ) {
         let now = VideoReceiver.monotonicNs()
-        let (shouldRebuild, oldSession) = locked { () -> (Bool, VTDecompressionSession?) in
+        let (shouldRebuild, oldSession, rebuildGeneration) = locked { () -> (Bool, VTDecompressionSession?, UInt64) in
             guard lastSessionRebuildNs == 0 || now - lastSessionRebuildNs > Self.sessionRebuildCooldownNs else {
-                return (false, nil)
+                return (false, nil, sessionGeneration)
             }
             lastSessionRebuildNs = now
+            sessionGeneration = nextGenerationLocked()
+            sessionRebuildCount += 1
+            awaitingKeyframe = true
             let old = session
             // Keep vps/sps/pps — they still describe the stream and the rebuild needs them.
             // Only the session and the format description it was created against are dropped.
             session = nil
             formatDesc = nil
             paramSetsReady = false
-            return (true, old)
+            return (true, old, sessionGeneration)
         }
         guard shouldRebuild else {
             invokeDecodeErrorCallback()
@@ -226,9 +247,20 @@ public final class VideoDecoder: @unchecked Sendable {
 
         print("[VideoDecoder/\(codec.logName)] Decompression session invalid (\(status)); rebuilding")
         if let oldSession {
-            VTDecompressionSessionInvalidate(oldSession)
+            if fromAsyncCallback {
+                // Retain `self` until VideoToolbox has drained callbacks for `oldSession` so the
+                // unretained callback refCon remains valid through teardown.
+                sessionQueue.async { [self] in
+                    Self.teardownSession(oldSession)
+                    self.tryCreateFormatDescription(expectedGeneration: rebuildGeneration)
+                }
+            } else {
+                Self.teardownSession(oldSession)
+                tryCreateFormatDescription(expectedGeneration: rebuildGeneration)
+            }
+        } else {
+            tryCreateFormatDescription(expectedGeneration: rebuildGeneration)
         }
-        tryCreateFormatDescription()
         // Ask the server for an IDR and drop inter slices until it lands, so the fresh session
         // never starts on frames that reference pictures it did not decode.
         invokeDecodeErrorCallback()
@@ -238,11 +270,33 @@ public final class VideoDecoder: @unchecked Sendable {
         let oldSession = locked { () -> VTDecompressionSession? in
             guard activeCodec != codec else { return nil }
             activeCodec = codec
+            sessionGeneration = nextGenerationLocked()
             return resetDecoderStateLocked()
         }
         if let oldSession {
-            VTDecompressionSessionInvalidate(oldSession)
+            Self.teardownSession(oldSession)
         }
+    }
+
+    private static func teardownSession(_ session: VTDecompressionSession) {
+        // Must run outside `lock` and outside `session`'s own VT callback thread: drains in-flight
+        // async frames before invalidating so stale callbacks cannot outlive teardown or `self`.
+        VTDecompressionSessionWaitForAsynchronousFrames(session)
+        VTDecompressionSessionInvalidate(session)
+    }
+
+    private func drainSessionQueue() {
+        guard DispatchQueue.getSpecific(key: Self.sessionQueueKey) == nil else { return }
+        sessionQueue.sync {}
+    }
+
+    internal func waitForPendingSessionWork() {
+        drainSessionQueue()
+    }
+
+    private func nextGenerationLocked() -> UInt64 {
+        let next = sessionGeneration &+ 1
+        return next == 0 ? 1 : next
     }
 
     private func resetDecoderStateLocked() -> VTDecompressionSession? {
@@ -302,16 +356,19 @@ public final class VideoDecoder: @unchecked Sendable {
         return (newSession, status)
     }
 
-    private func tryCreateFormatDescription() {
-        let snapshot = locked { () -> (VideoCodec, Data?, Data, Data)? in
+    private func tryCreateFormatDescription(expectedGeneration: UInt64? = nil) {
+        let snapshot = locked { () -> (VideoCodec, Data?, Data, Data, UInt64)? in
+            if let expectedGeneration, sessionGeneration != expectedGeneration {
+                return nil
+            }
             guard let currentSps = sps, let currentPps = pps else { return nil }
             if activeCodec == .h265 {
                 guard let currentVps = vps else { return nil }
-                return (activeCodec, currentVps, currentSps, currentPps)
+                return (activeCodec, currentVps, currentSps, currentPps, sessionGeneration)
             }
-            return (activeCodec, nil, currentSps, currentPps)
+            return (activeCodec, nil, currentSps, currentPps, sessionGeneration)
         }
-        guard let (codec, currentVps, currentSps, currentPps) = snapshot else { return }
+        guard let (codec, currentVps, currentSps, currentPps, generation) = snapshot else { return }
 
         var fmt: CMFormatDescription?
         let status: OSStatus
@@ -404,18 +461,23 @@ public final class VideoDecoder: @unchecked Sendable {
             return
         }
 
-        let oldSession = locked { () -> VTDecompressionSession? in
+        let (installed, sessionToTeardown) = locked { () -> (Bool, VTDecompressionSession?) in
+            guard sessionGeneration == generation, activeCodec == codec else {
+                // invalidate(), switchCodecIfNeeded(), or another rebuild superseded this creation.
+                return (false, newSession)
+            }
             let oldSession = session
             session = newSession
             formatDesc = fmt
             paramSetsReady = true
             sliceCount = 0
             decodeErrorCount = 0
-            return oldSession
+            return (true, oldSession)
         }
-        if let oldSession {
-            VTDecompressionSessionInvalidate(oldSession)
+        if let sessionToTeardown {
+            Self.teardownSession(sessionToTeardown)
         }
+        guard installed else { return }
 
         let dim = CMVideoFormatDescriptionGetDimensions(fmt)
         let bitLabel = chosenFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ? "10-bit" : "8-bit"
@@ -423,14 +485,14 @@ public final class VideoDecoder: @unchecked Sendable {
     }
 
     private func decodeSlice(_ nalUnit: Data, codec: VideoCodec, presentationTimeNs: Int64) {
-        let snapshot = locked { () -> (VTDecompressionSession, CMFormatDescription, Int)? in
+        let snapshot = locked { () -> (VTDecompressionSession, CMFormatDescription, Int, UInt64)? in
             guard activeCodec == codec, let session, let formatDesc else {
                 return nil
             }
             sliceCount += 1
-            return (session, formatDesc, sliceCount)
+            return (session, formatDesc, sliceCount, sessionGeneration)
         }
-        guard let (session, formatDesc, sliceNumber) = snapshot else {
+        guard let (session, formatDesc, sliceNumber, generation) = snapshot else {
             let nalType = nalTypeDescription(nalUnit, codec: codec)
             let hasSeenSlices = locked { sliceCount > 0 }
             if !hasSeenSlices {
@@ -492,20 +554,23 @@ public final class VideoDecoder: @unchecked Sendable {
 
         let decodeFlags: VTDecodeFrameFlags = [._EnableAsynchronousDecompression]
         var infoFlags: VTDecodeInfoFlags = []
+        let frameRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: generation))
         let decStatus = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: decodeFlags,
-            frameRefcon: nil,
+            frameRefcon: frameRefcon,
             infoFlagsOut: &infoFlags
         )
 
         let nalType = nalTypeDescription(nalUnit, codec: codec)
         if decStatus != noErr {
-            let errorCount = locked { () -> Int in
+            let errorCount = locked { () -> Int? in
+                guard sessionGeneration == generation else { return nil }
                 decodeErrorCount += 1
                 return decodeErrorCount
             }
+            guard let errorCount else { return }
             if errorCount <= 5 || errorCount % 100 == 0 {
                 print("[VideoDecoder/\(codec.logName)] DecodeFrame error: \(decStatus) (slice #\(sliceNumber), NAL type \(nalType), \(nalUnit.count) bytes)")
             }
@@ -709,16 +774,24 @@ public final class VideoDecoder: @unchecked Sendable {
         return String((first >> 1) & 0x3F)
     }
 
-    func recordAsyncDecodeError(status: OSStatus) {
-        let (errorCount, codec, callback) = locked { () -> (Int, VideoCodec, (@Sendable () -> Void)?) in
+    func recordAsyncDecodeError(status: OSStatus, generation: UInt64? = nil) {
+        let snapshot = locked { () -> (Int, VideoCodec)? in
+            if let generation, generation != sessionGeneration {
+                return nil
+            }
             decodeErrorCount += 1
             awaitingKeyframe = true
-            return (decodeErrorCount, activeCodec, onDecodeErrorCallback)
+            return (decodeErrorCount, activeCodec)
         }
+        guard let (errorCount, codec) = snapshot else { return }
         if errorCount <= 5 || errorCount % 100 == 0 {
             print("[VideoDecoder/\(codec.logName)] Async decode error: \(status) (error #\(errorCount))")
         }
-        callback?()
+        if Self.isSessionFatal(status) {
+            rebuildSessionAfterFatalError(codec: codec, status: status, fromAsyncCallback: true)
+        } else {
+            invokeDecodeErrorCallback()
+        }
     }
 
     fileprivate func invokeDecodeErrorCallback() {
@@ -730,8 +803,17 @@ public final class VideoDecoder: @unchecked Sendable {
         callback?()
     }
 
-    fileprivate func invokeFrameCallback(pixelBuffer: CVPixelBuffer, presentationTime: CMTime) {
-        let callback = locked { onFrame }
+    fileprivate func invokeFrameCallback(
+        pixelBuffer: CVPixelBuffer,
+        presentationTime: CMTime,
+        generation: UInt64? = nil
+    ) {
+        let callback = locked { () -> OnFrame? in
+            if let generation, generation != sessionGeneration {
+                return nil
+            }
+            return onFrame
+        }
         callback?(pixelBuffer, presentationTime)
     }
 
@@ -769,13 +851,18 @@ private func decompressionCallback(
 ) {
     guard let refCon = decompressionOutputRefCon else { return }
     let decoder = Unmanaged<VideoDecoder>.fromOpaque(refCon).takeUnretainedValue()
+    let frameGeneration = sourceFrameRefCon.map { UInt64(UInt(bitPattern: $0)) }
 
     guard status == noErr, let pixelBuffer = imageBuffer else {
         if status != noErr {
-            decoder.recordAsyncDecodeError(status: status)
+            decoder.recordAsyncDecodeError(status: status, generation: frameGeneration)
         }
         return
     }
 
-    decoder.invokeFrameCallback(pixelBuffer: pixelBuffer, presentationTime: presentationTimeStamp)
+    decoder.invokeFrameCallback(
+        pixelBuffer: pixelBuffer,
+        presentationTime: presentationTimeStamp,
+        generation: frameGeneration
+    )
 }

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OXRSys connects to the OpenXR runtime on your Mac for immersive streaming.</string>
 	<!-- visionOS usage descriptions for ARKit providers and spatial controllers. Accessory tracking
@@ -12,9 +14,7 @@
 	<key>NSHandsTrackingUsageDescription</key>
 	<string>OXRSys uses hand tracking to drive hand and emulated-controller input.</string>
 	<key>NSAccessoryTrackingUsageDescription</key>
-	<string>OXRSys tracks paired spatial controllers (such as PlayStation VR2 Sense) so you can use them in streamed games.</string>
-	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>OXRSys connects to Bluetooth spatial controllers.</string>
+	<string>OXRSys tracks paired spatial controllers for use in streamed VR apps.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_oxrsys-p2p._udp</string>

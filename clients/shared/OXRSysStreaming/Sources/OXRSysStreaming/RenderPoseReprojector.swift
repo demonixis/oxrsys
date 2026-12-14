@@ -26,6 +26,16 @@ public struct RenderPose: Sendable {
 }
 
 public final class RenderPoseReprojector: @unchecked Sendable {
+    public struct Selection: Sendable {
+        public let pose: RenderPose
+        public let usedFallback: Bool
+
+        public init(pose: RenderPose, usedFallback: Bool) {
+            self.pose = pose
+            self.usedFallback = usedFallback
+        }
+    }
+
     private let lock = NSLock()
     private var poseByPresentationNs: [Int64: RenderPose] = [:]
     private let capacity = 240
@@ -61,12 +71,12 @@ public final class RenderPoseReprojector: @unchecked Sendable {
         }
     }
 
-    public func pose(
+    public func selectPose(
         forPresentationTimeNs presentationTimeNs: Int64,
         decodeTimeNs: Int64,
         nowNs: Int64,
         isRecovering: Bool
-    ) -> RenderPose? {
+    ) -> Selection? {
         lock.lock()
         defer { lock.unlock() }
         guard enabled, !isRecovering, presentationTimeNs > 0,
@@ -75,14 +85,29 @@ public final class RenderPoseReprojector: @unchecked Sendable {
 
         if let pose = poseByPresentationNs[presentationTimeNs] {
             lastSelectedKey = max(lastSelectedKey, presentationTimeNs)
-            return pose
+            return Selection(pose: pose, usedFallback: false)
         }
 
         guard latestKey > 0, latestKey <= presentationTimeNs,
               latestKey >= lastSelectedKey,
-              presentationTimeNs - latestKey <= 50_000_000 else { return nil }
+              presentationTimeNs - latestKey <= 50_000_000,
+              let latestPose else { return nil }
         lastSelectedKey = latestKey
-        return latestPose
+        return Selection(pose: latestPose, usedFallback: true)
+    }
+
+    public func pose(
+        forPresentationTimeNs presentationTimeNs: Int64,
+        decodeTimeNs: Int64,
+        nowNs: Int64,
+        isRecovering: Bool
+    ) -> RenderPose? {
+        selectPose(
+            forPresentationTimeNs: presentationTimeNs,
+            decodeTimeNs: decodeTimeNs,
+            nowNs: nowNs,
+            isRecovering: isRecovering
+        )?.pose
     }
 
     /// The render pose recorded for exactly this frame, whatever its age or the decoder state.

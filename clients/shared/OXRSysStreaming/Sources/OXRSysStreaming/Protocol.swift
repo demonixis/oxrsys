@@ -6,6 +6,8 @@
 import Foundation
 
 public enum OXRProtocol {
+    public static let versionMajor: UInt8 = 1
+    public static let versionMinor: UInt8 = 2
     public static let discoveryPort: UInt16 = 9943
     public static let videoPort: UInt16 = 9944
     public static let trackingPort: UInt16 = 9945
@@ -214,8 +216,8 @@ public struct ServerAnnounce: Sendable {
 
 public struct ClientConnect: Sendable {
     public var type: UInt8 = MessageType.clientConnect.rawValue
-    public var versionMajor: UInt8 = 1
-    public var versionMinor: UInt8 = 0
+    public var versionMajor: UInt8 = OXRProtocol.versionMajor
+    public var versionMinor: UInt8 = OXRProtocol.versionMinor
     public var reserved: UInt8 = 0
     public var preferredCodec: UInt32 = VideoCodec.h265.rawValue
     public var maxBitrateMbps: UInt32 = OXRProtocol.clientMaxBitrateUseServerConfig

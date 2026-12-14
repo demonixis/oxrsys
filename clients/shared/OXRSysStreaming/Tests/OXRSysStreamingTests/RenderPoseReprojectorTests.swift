@@ -18,6 +18,32 @@ final class RenderPoseReprojectorTests: XCTestCase {
         XCTAssertEqual(selected(reprojector, timestamp: 110_000_000)?.position, newerPose.position)
     }
 
+    func testSelectPoseDistinguishesExactAndFallbackMatches() {
+        let reprojector = RenderPoseReprojector()
+        reprojector.reset(enabled: true)
+        reprojector.note(presentationTimeNs: 100_000_000, pose: pose)
+
+        let exact = reprojector.selectPose(
+            forPresentationTimeNs: 100_000_000,
+            decodeTimeNs: 100_000_000,
+            nowNs: 100_000_000,
+            isRecovering: false
+        )
+        XCTAssertNotNil(exact)
+        XCTAssertEqual(exact?.usedFallback, false)
+        XCTAssertEqual(exact?.pose.position, pose.position)
+
+        let fallback = reprojector.selectPose(
+            forPresentationTimeNs: 120_000_000,
+            decodeTimeNs: 120_000_000,
+            nowNs: 120_000_000,
+            isRecovering: false
+        )
+        XCTAssertNotNil(fallback)
+        XCTAssertEqual(fallback?.usedFallback, true)
+        XCTAssertEqual(fallback?.pose.position, pose.position)
+    }
+
     func testFallbackRejectsFutureAndOldMetadata() {
         let reprojector = RenderPoseReprojector()
         reprojector.reset(enabled: true)

@@ -46,8 +46,31 @@ final class ProtocolLayoutTests: XCTestCase {
         XCTAssertEqual(VideoCodec.h264.rawValue, 1)
         XCTAssertEqual(ClientCodecCapability.h265, 0x00000001)
         XCTAssertEqual(ClientCodecCapability.h264, 0x00000002)
+        XCTAssertEqual(OXRProtocol.versionMajor, 1)
+        XCTAssertEqual(OXRProtocol.versionMinor, 2)
+        XCTAssertEqual(ClientConnect().versionMajor, OXRProtocol.versionMajor)
+        XCTAssertEqual(ClientConnect().versionMinor, OXRProtocol.versionMinor)
         XCTAssertEqual(ClientConnect().preferredCodec, VideoCodec.h265.rawValue)
         XCTAssertEqual(ClientConnect().maxBitrateMbps, OXRProtocol.clientMaxBitrateUseServerConfig)
+    }
+
+    func testMakeClientConnectPopulatesProtocolVersionAndCodecCapabilities() {
+        let connect = DiscoveryClient.makeClientConnect(
+            deviceName: "OXRSys visionOS",
+            maxBitrateMbps: 120,
+            refreshRateHz: 90,
+            clientCapabilities: ClientCapabilityFlags.controlReplies
+        )
+        XCTAssertEqual(connect.type, MessageType.clientConnect.rawValue)
+        XCTAssertEqual(connect.versionMajor, 1)
+        XCTAssertEqual(connect.versionMinor, 2)
+        XCTAssertEqual(connect.preferredCodec, VideoCodec.h265.rawValue)
+        XCTAssertEqual(connect.supportedCodecs, ClientCodecCapability.h265 | ClientCodecCapability.h264)
+        XCTAssertEqual(connect.maxBitrateMbps, 120)
+        XCTAssertEqual(connect.refreshRateHz, 90)
+        XCTAssertEqual(connect.clientCapabilities, ClientCapabilityFlags.controlReplies)
+        let nameBytes = withUnsafeBytes(of: connect.deviceName) { Array($0) }
+        XCTAssertEqual(Array(nameBytes.prefix("OXRSys visionOS".utf8.count)), Array("OXRSys visionOS".utf8))
     }
 
     func testClientConnectSetDeviceNameZeroesEntireBuffer() {

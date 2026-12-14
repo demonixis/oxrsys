@@ -151,6 +151,8 @@ actor ImmersiveRenderer {
             // session, logging "this drawable won't be presented" indefinitely. Idle until a
             // stream comes back (or the space is dismissed and the layer is invalidated).
             guard appModel.isPresentingStream() else {
+                lastMeasuredPresentationNs = 0
+                stalePolicy = StaleFramePolicy()
                 try? await Task.sleep(for: .milliseconds(50))
                 continue
             }
@@ -199,8 +201,9 @@ actor ImmersiveRenderer {
         }
 
         frame.startSubmission()
-        for drawable in drawables {
-            render(drawable: drawable, deviceAnchor: deviceAnchor, commandBuffer: commandBuffer)
+        for (drawableIndex, drawable) in drawables.enumerated() {
+            render(drawable: drawable, deviceAnchor: deviceAnchor, commandBuffer: commandBuffer,
+                   isFirstDrawable: drawableIndex == 0)
         }
 
         committedFrameIndex += 1
@@ -211,7 +214,8 @@ actor ImmersiveRenderer {
 
     private func render(drawable: LayerRenderer.Drawable,
                         deviceAnchor: DeviceAnchor?,
-                        commandBuffer: MTLCommandBuffer) {
+                        commandBuffer: MTLCommandBuffer,
+                        isFirstDrawable: Bool) {
         let presentationTime = drawable.frameTiming.presentationTime.timeInterval
         drawable.deviceAnchor = deviceAnchor
 
@@ -222,24 +226,11 @@ actor ImmersiveRenderer {
         // compositor still does its small predicted→actual pass via deviceAnchor; this handles
         // the larger render-pose→now delta (the full pipeline latency).
         let frame = appModel.currentFrame()
-
-        // Measure real decode-to-photon once per video frame (the first drawable that shows it)
-        // and report it, so the server's prediction horizon covers the actual client display
-        // path — pickup wait, in-flight queue, and compositor present — not a one-refresh guess.
-        // Both timestamps are in the mach/CACurrentMediaTime domain.
-        if frame.presentationTimeNs != 0, frame.decodeTimeNs != 0,
-           frame.presentationTimeNs != lastMeasuredPresentationNs {
-            lastMeasuredPresentationNs = frame.presentationTimeNs
-            let photonNs = Int64(presentationTime * 1_000_000_000)
-            let displayLatencyMs = Double(photonNs - frame.decodeTimeNs) / 1_000_000.0
-            appModel.noteFrameDisplayed(displayLatencyMs: displayLatencyMs)
-        }
-
         let currentPose = deviceAnchor.map {
             (position: headPosition(from: $0), orientation: headOrientation(from: $0))
         }
         let nowNs = Int64(presentationTime * 1_000_000_000)
-        let renderPose = appModel.renderPose(
+        let renderPoseSelection = appModel.selectRenderPose(
             forPresentationTimeNs: frame.presentationTimeNs,
             decodeTimeNs: frame.decodeTimeNs,
             nowNs: nowNs
@@ -251,19 +242,44 @@ actor ImmersiveRenderer {
             ? max(nowNs - frame.decodeTimeNs, 0)
             : nil
         let presentation = stalePolicy.decide(frameAgeNs: frameAgeNs,
-                                              hasFullPose: renderPose != nil,
+                                              hasFullPose: renderPoseSelection != nil,
                                               hasExactPose: exactPose != nil)
-        var reprojData: [ReprojData]
+        let reprojResult: (data: [ReprojData], applied: Bool)
         switch presentation.warp {
         case .full:
-            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
-                                          renderPose: renderPose, rotationOnly: false)
+            reprojResult = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                            renderPose: renderPoseSelection?.pose, rotationOnly: false)
         case .rotationOnly:
-            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
-                                          renderPose: exactPose, rotationOnly: true)
+            reprojResult = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                            renderPose: exactPose, rotationOnly: true)
         case .none:
-            reprojData = reprojectionData(drawable: drawable, currentPose: currentPose,
-                                          renderPose: nil, rotationOnly: false)
+            reprojResult = reprojectionData(drawable: drawable, currentPose: currentPose,
+                                            renderPose: nil, rotationOnly: false)
+        }
+        var reprojData = reprojResult.data
+
+        // Measure decode-to-photon latency on first display, and report displayed frame age,
+        // stale reuses, reprojection count, and pose fallbacks once per display refresh so the
+        // server's prediction horizon and ABR controller observe real presentation health.
+        if isFirstDrawable {
+            if frame.pixelBuffer != nil, frame.presentationTimeNs != 0, frame.decodeTimeNs > 0 {
+                let isReusedFrame = frame.presentationTimeNs == lastMeasuredPresentationNs
+                if !isReusedFrame {
+                    lastMeasuredPresentationNs = frame.presentationTimeNs
+                }
+                let displayLatencyMs = Double(nowNs - frame.decodeTimeNs) / 1_000_000.0
+                let usedRenderPoseFallback = !isReusedFrame &&
+                    presentation.warp == .full &&
+                    (renderPoseSelection?.usedFallback == true)
+                appModel.noteFrameDisplayed(
+                    displayLatencyMs: displayLatencyMs,
+                    isReusedFrame: isReusedFrame,
+                    reprojected: isReusedFrame && reprojResult.applied,
+                    usedRenderPoseFallback: usedRenderPoseFallback
+                )
+            } else if frame.pixelBuffer == nil {
+                lastMeasuredPresentationNs = 0
+            }
         }
 
         // Bind color params unconditionally (default 8-bit) so the fragment shader never reads an
@@ -305,16 +321,19 @@ actor ImmersiveRenderer {
             postfx.stallPulse = 0.35 + 0.35 * (1 + sin(phase * 2 * .pi)) / 2
         }
 
-        func encodeStereoDraw(on encoder: MTLRenderCommandEncoder, baseEyeIndex: UInt32) {
+        func encodeStereoDraw(
+            on encoder: MTLRenderCommandEncoder,
+            baseEyeIndex: UInt32,
+            lumaTexture: MTLTexture,
+            chromaTexture: MTLTexture
+        ) {
             var eyeIndex = baseEyeIndex
             encoder.setVertexBytes(&eyeIndex, length: MemoryLayout<UInt32>.stride, index: 0)
             encoder.setFragmentBytes(&reprojData,
                                      length: MemoryLayout<ReprojData>.stride * reprojData.count,
                                      index: 0)
-            if let lumaTexture, let chromaTexture {
-                encoder.setFragmentTexture(lumaTexture, index: 0)
-                encoder.setFragmentTexture(chromaTexture, index: 1)
-            }
+            encoder.setFragmentTexture(lumaTexture, index: 0)
+            encoder.setFragmentTexture(chromaTexture, index: 1)
             encoder.setFragmentBytes(&colorParams,
                                      length: MemoryLayout<VideoColorParams>.stride,
                                      index: 1)
@@ -343,22 +362,32 @@ actor ImmersiveRenderer {
 
                 if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                     encoder.label = "Vision Stereo Encoder (Layered)"
-                    encoder.setRenderPipelineState(pipelineState)
+                    // Skip drawing before the first decoded frame (or if texture creation fails)
+                    // so Metal never executes the fragment shader with unbound textures; the pass
+                    // loadAction already clears the target to opaque black.
+                    if let lumaTexture, let chromaTexture {
+                        encoder.setRenderPipelineState(pipelineState)
 
-                    let viewports = drawable.views.map { $0.textureMap.viewport }
-                    encoder.setViewports(viewports)
+                        let viewports = drawable.views.map { $0.textureMap.viewport }
+                        encoder.setViewports(viewports)
 
-                    if drawable.views.count > 1 {
-                        var viewMappings = drawable.views.enumerated().map { index, view in
-                            MTLVertexAmplificationViewMapping(
-                                viewportArrayIndexOffset: UInt32(index),
-                                renderTargetArrayIndexOffset: UInt32(view.textureMap.sliceIndex)
-                            )
+                        if drawable.views.count > 1 {
+                            var viewMappings = drawable.views.enumerated().map { index, view in
+                                MTLVertexAmplificationViewMapping(
+                                    viewportArrayIndexOffset: UInt32(index),
+                                    renderTargetArrayIndexOffset: UInt32(view.textureMap.sliceIndex)
+                                )
+                            }
+                            encoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
                         }
-                        encoder.setVertexAmplificationCount(viewports.count, viewMappings: &viewMappings)
-                    }
 
-                    encodeStereoDraw(on: encoder, baseEyeIndex: 0)
+                        encodeStereoDraw(
+                            on: encoder,
+                            baseEyeIndex: 0,
+                            lumaTexture: lumaTexture,
+                            chromaTexture: chromaTexture
+                        )
+                    }
                     encoder.endEncoding()
                 }
             }
@@ -391,9 +420,16 @@ actor ImmersiveRenderer {
 
                 if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
                     encoder.label = "Vision Stereo Encoder (View \(viewIndex))"
-                    encoder.setRenderPipelineState(pipelineState)
-                    encoder.setViewport(view.textureMap.viewport)
-                    encodeStereoDraw(on: encoder, baseEyeIndex: UInt32(viewIndex))
+                    if let lumaTexture, let chromaTexture {
+                        encoder.setRenderPipelineState(pipelineState)
+                        encoder.setViewport(view.textureMap.viewport)
+                        encodeStereoDraw(
+                            on: encoder,
+                            baseEyeIndex: UInt32(viewIndex),
+                            lumaTexture: lumaTexture,
+                            chromaTexture: chromaTexture
+                        )
+                    }
                     encoder.endEncoding()
                 }
             }
@@ -454,7 +490,7 @@ actor ImmersiveRenderer {
     private func reprojectionData(drawable: LayerRenderer.Drawable,
                                   currentPose: (position: SIMD3<Float>, orientation: simd_quatf)?,
                                   renderPose: RenderPose?,
-                                  rotationOnly: Bool) -> [ReprojData] {
+                                  rotationOnly: Bool) -> (data: [ReprojData], applied: Bool) {
         let viewCount = max(drawable.views.count, 1)
         var data: [ReprojData] = (0..<viewCount).map { index in
             let tangents = index < drawable.views.count
@@ -467,7 +503,7 @@ actor ImmersiveRenderer {
               rotationOnly || renderPose.canReproject(from: RenderPose(
                 position: currentPose.position, orientation: currentPose.orientation
               )) else {
-            return data
+            return (data, false)
         }
 
         // dir_render = (R_render⁻¹ · R_current) · dir_current, so the shader finds which texel of
@@ -478,7 +514,7 @@ actor ImmersiveRenderer {
             for index in data.indices {
                 data[index].rot = rot
             }
-            return data
+            return (data, true)
         }
 
         // Head translation since the frame was rendered, expressed in the render-eye frame. For a
@@ -498,7 +534,7 @@ actor ImmersiveRenderer {
             data[index].rot = rot
             data[index].translation = eyeDelta / ImmersiveRendererConstants.reprojectionPlaneDistance
         }
-        return data
+        return (data, true)
     }
 
     /// Head position (world) from a device anchor's transform.

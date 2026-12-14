@@ -140,17 +140,22 @@ final class VisionTrackingManager: @unchecked Sendable {
             NSLog("[SpatialDiag] visionOS < 26: accessory tracking unavailable")
         }
         // visionOS 27 added GCSpatialAccessory, a separate GCDevice class with its own discovery
-        // array and its own connect/disconnect notifications. If spatial controllers now surface
-        // there instead of in GCController.controllers(), every lookup keyed on GCController goes
-        // quiet — no accessory provider, no tracking, no buttons — with nothing logged, because an
-        // empty controller list is indistinguishable from "nothing is paired". Dump both lists so
-        // one run says which side the hardware is actually on.
+        // array and its own connect/disconnect notifications. Resolve it dynamically so the app
+        // keeps compiling with visionOS 26 SDKs while still logging both lists on visionOS 27+.
         func dumpSpatial(_ tag: String) {
-            guard #available(visionOS 27.0, *) else { return }
-            let accessories = GCSpatialAccessory.spatialAccessories
+            let accessoriesSelector = NSSelectorFromString("spatialAccessories")
+            guard let accessoryClass = NSClassFromString("GCSpatialAccessory") as? NSObject.Type,
+                  accessoryClass.responds(to: accessoriesSelector),
+                  let accessories = accessoryClass.perform(accessoriesSelector)?.takeUnretainedValue() as? [any GCDevice] else {
+                return
+            }
             NSLog("[SpatialDiag] \(tag): GCSpatialAccessory.spatialAccessories=\(accessories.count)")
+            let inputSelector = NSSelectorFromString("input")
             for accessory in accessories {
-                NSLog("[SpatialDiag]   '\(accessory.vendorName ?? "?")' productCategory='\(accessory.productCategory)' input=\(accessory.input != nil)")
+                let obj = accessory as AnyObject
+                let hasInput = obj.responds(to: inputSelector) &&
+                    obj.perform(inputSelector)?.takeUnretainedValue() != nil
+                NSLog("[SpatialDiag]   '\(accessory.vendorName ?? "?")' productCategory='\(accessory.productCategory)' input=\(hasInput)")
             }
         }
 
@@ -158,9 +163,17 @@ final class VisionTrackingManager: @unchecked Sendable {
         dumpSpatial("launch")
         NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { _ in dump("didConnect") }
         NotificationCenter.default.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { _ in dump("didDisconnect") }
-        if #available(visionOS 27.0, *) {
-            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidConnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidConnect") }
-            NotificationCenter.default.addObserver(forName: .GCSpatialAccessoryDidDisconnect, object: nil, queue: .main) { _ in dumpSpatial("spatialDidDisconnect") }
+        if NSClassFromString("GCSpatialAccessory") != nil {
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name("GCSpatialAccessoryDidConnectNotification"),
+                object: nil,
+                queue: .main
+            ) { _ in dumpSpatial("spatialDidConnect") }
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name("GCSpatialAccessoryDidDisconnectNotification"),
+                object: nil,
+                queue: .main
+            ) { _ in dumpSpatial("spatialDidDisconnect") }
         }
     }
 

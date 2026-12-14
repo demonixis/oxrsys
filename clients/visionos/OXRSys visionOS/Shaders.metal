@@ -140,22 +140,27 @@ static float3 reprojectEyeUV(float2 outCoord, ReprojData rd) {
 // they never re-run this mapping.
 static float2 displayToStereoUV(float2 eyeUV,
                                 float eyeIndex,
-                                constant FoveationParams &fov) {
+                                constant FoveationParams &fov,
+                                float halfTexelX) {
     // Undo the server's foveated-encoding warp (passthrough when fov.enabled == 0): map this
     // displayed eye-UV back to the encoded texel it came from, then scale by the foveated
-    // content's fraction of the encoded eye region.
-    float2 sourceUV = eyeUV;
+    // content's fraction of the encoded eye region. Always clamp into [0, 1] and stay half a
+    // texel inside this eye's half of the SBS frame so fast head rotation never samples across
+    // the stereo seam into the opposite eye.
+    float2 sourceUV = clamp(eyeUV, 0.0, 1.0);
     if (fov.enabled != 0) {
-        float2 t = clamp(eyeUV, 0.0, 1.0);
-        sourceUV.x = decompressAxis(t.x, fov.centerSize.x, fov.centerShift.x, fov.edgeRatio.x)
+        sourceUV.x = decompressAxis(sourceUV.x, fov.centerSize.x, fov.centerShift.x, fov.edgeRatio.x)
             * fov.eyeSizeRatio.x;
-        sourceUV.y = decompressAxis(t.y, fov.centerSize.y, fov.centerShift.y, fov.edgeRatio.y)
+        sourceUV.y = decompressAxis(sourceUV.y, fov.centerSize.y, fov.centerShift.y, fov.edgeRatio.y)
             * fov.eyeSizeRatio.y;
         sourceUV = clamp(sourceUV, 0.0, 1.0);
     }
 
     float eyeOffset = eyeIndex * 0.5;
-    return float2(sourceUV.x * 0.5 + eyeOffset, sourceUV.y);
+    float clampedHalfTexel = min(halfTexelX, 0.25);
+    float xMin = eyeOffset + clampedHalfTexel;
+    float xMax = eyeOffset + 0.5 - clampedHalfTexel;
+    return float2(clamp(sourceUV.x * 0.5 + eyeOffset, xMin, xMax), sourceUV.y);
 }
 
 // Piecewise sRGB EOTF matching the Quest client and host encoder linear_to_srgb inverse.
@@ -212,7 +217,9 @@ fragment float4 stereoImmersiveFragment(
         return float4(float3(ringAlpha), 1.0);
     }
 
-    float2 stereoUV = displayToStereoUV(reprojected.xy, in.eyeIndex, fov);
+    float2 lumaTexel = 1.0 / float2(lumaTexture.get_width(), lumaTexture.get_height());
+    float lumaHalfTexelX = min(0.5 * lumaTexel.x, 0.25);
+    float2 stereoUV = displayToStereoUV(reprojected.xy, in.eyeIndex, fov, lumaHalfTexelX);
     float yLuma = lumaTexture.sample(textureSampler, stereoUV).r;
 
     // Contrast-adaptive sharpening on luma only, in source (video) space: the 4 neighbour taps
@@ -222,22 +229,27 @@ fragment float4 stereoImmersiveFragment(
     // local min/max so detail crisps up without overshoot. Raw code values are fine here: the
     // later range expansion is affine, and this operation commutes with affine maps. Off at 0.
     if (postfx.sharpen > 0.0) {
-        float2 d = 1.0 / float2(lumaTexture.get_width(), lumaTexture.get_height());
         // Keep horizontal taps inside this eye's half of the side-by-side frame so sharpening
         // never bleeds across the stereo seam.
-        float xMin = in.eyeIndex * 0.5 + 0.5 * d.x;
-        float xMax = in.eyeIndex * 0.5 + 0.5 - 0.5 * d.x;
-        float l = lumaTexture.sample(textureSampler, float2(clamp(stereoUV.x - d.x, xMin, xMax), stereoUV.y)).r;
-        float r = lumaTexture.sample(textureSampler, float2(clamp(stereoUV.x + d.x, xMin, xMax), stereoUV.y)).r;
-        float u = lumaTexture.sample(textureSampler, float2(stereoUV.x, stereoUV.y - d.y)).r;
-        float dn = lumaTexture.sample(textureSampler, float2(stereoUV.x, stereoUV.y + d.y)).r;
+        float xMin = in.eyeIndex * 0.5 + lumaHalfTexelX;
+        float xMax = in.eyeIndex * 0.5 + 0.5 - lumaHalfTexelX;
+        float l = lumaTexture.sample(textureSampler, float2(clamp(stereoUV.x - lumaTexel.x, xMin, xMax), stereoUV.y)).r;
+        float r = lumaTexture.sample(textureSampler, float2(clamp(stereoUV.x + lumaTexel.x, xMin, xMax), stereoUV.y)).r;
+        float u = lumaTexture.sample(textureSampler, float2(stereoUV.x, stereoUV.y - lumaTexel.y)).r;
+        float dn = lumaTexture.sample(textureSampler, float2(stereoUV.x, stereoUV.y + lumaTexel.y)).r;
         float mn = min(yLuma, min(min(l, r), min(u, dn)));
         float mx = max(yLuma, max(max(l, r), max(u, dn)));
         float blurred = (l + r + u + dn) * 0.25;
         yLuma = clamp(yLuma + (yLuma - blurred) * postfx.sharpen, mn, mx);
     }
 
-    float2 cbcr = chromaTexture.sample(textureSampler, stereoUV).rg;
+    float chromaHalfTexelX = min(0.5 / float(chromaTexture.get_width()), 0.25);
+    float eyeOffset = in.eyeIndex * 0.5;
+    float2 chromaUV = float2(
+        clamp(stereoUV.x, eyeOffset + chromaHalfTexelX, eyeOffset + 0.5 - chromaHalfTexelX),
+        stereoUV.y
+    );
+    float2 cbcr = chromaTexture.sample(textureSampler, chromaUV).rg;
 
     // The streaming contract is limited/video-range BT.709 SDR. Expand luma and chroma using
     // bit-depth-specific normalized code values supplied by the renderer, convert to gamma-encoded

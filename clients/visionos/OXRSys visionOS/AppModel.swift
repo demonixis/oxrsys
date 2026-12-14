@@ -218,18 +218,29 @@ final class AppModel {
     let immersiveSpaceID = "ImmersiveSpace"
     let controlWindowID = "ControlWindow"
 
+    struct PresentationActions {
+        let openImmersiveSpace: OpenImmersiveSpaceAction
+        let dismissImmersiveSpace: DismissImmersiveSpaceAction
+        let openWindow: OpenWindowAction
+        let dismissWindow: DismissWindowAction
+    }
+
     var immersiveSpaceState = ImmersiveSpaceState.closed
     private(set) var immersivePresentationID: UInt64 = 0
     private var enterAfterClosing = false
     private var retryAutomaticImmersionOnError = false
     private var immersiveOpenRetry: Task<Void, Never>?
     private var trackingStartupNotice: Task<Void, Never>?
-    // Serializes ContentView's presentation sync. One AppModel change (a dropped connection sets
-    // both connectionState and wantsImmersiveSpace) notifies several observers at once, and two
-    // overlapping openImmersiveSpace/dismissImmersiveSpace calls leave the space open with
-    // nothing driving it — the state the client got permanently stuck in.
-    var isSynchronizingPresentation = false
-    var presentationSyncPending = false
+    // Owned by AppModel so presentation transitions still execute when the control window is
+    // hidden (keepControlWindowVisibleInImmersive == false). Serialized because one state change
+    // can trigger multiple sync requests, and overlapping openImmersiveSpace/dismissImmersiveSpace
+    // calls leave the space open with nothing driving it.
+    private var presentationActions: PresentationActions?
+    private var isSynchronizingPresentation = false
+    private var presentationSyncPending = false
+    private var openControlWindowCount = 0
+    private var isRestoringControlWindow = false
+    private var isAppInBackground = false
     /// User intent to be in the immersive view, kept separate from `connectionState` so that
     /// exiting the immersive view (Digital Crown) lands on the menu instead of auto re-entering,
     /// and the menu can offer an explicit "Enter" button while still connected.
@@ -263,7 +274,7 @@ final class AppModel {
     private static func storedBool(_ key: String, default value: Bool) -> Bool {
         UserDefaults.standard.object(forKey: key) as? Bool ?? value
     }
-    var shouldRestoreControlWindowOnImmersiveClose = false
+    private var shouldRestoreControlWindowOnImmersiveClose = false
     var connectionState: ConnectionState = .disconnected
     var discoveredServer: DiscoveredServer?
     private var preservedImmersiveCloseStatusText: String?
@@ -820,7 +831,10 @@ final class AppModel {
                 enterImmersiveSpace(automatically: true)
             } else {
                 enterAfterClosing = true
+                requestPresentationSync()
             }
+        } else if immersiveSpaceState != .closed {
+            requestPresentationSync()
         }
     }
 
@@ -834,9 +848,9 @@ final class AppModel {
 
         connectionState = .connecting
         statusText = "Connecting to \(server.name)..."
-        renderPoseReprojector.reset(
-            enabled: server.announce.clientReprojectionMode != ClientReprojectionMode.off.rawValue
-        )
+        let reprojectionEnabled = server.announce.clientReprojectionMode != ClientReprojectionMode.off.rawValue
+        renderPoseReprojector.reset(enabled: reprojectionEnabled)
+        latencyReporter.setReprojectionMode(reprojectionEnabled ? .poseWarp : .off)
 
         let keyframeErrorThreshold = keyframeErrorThreshold
         let keyframeRequestCooldownNs = keyframeRequestCooldownNs
@@ -967,6 +981,144 @@ final class AppModel {
         // providers stopped when the immersive space closed and can't be re-run.
         trackingManager.prepareForNewSession()
         wantsImmersiveSpace = true
+        requestPresentationSync()
+    }
+
+    func disconnectAndDismissImmersive() async {
+        // Close the space before tearing the session down, and go through the same serialized
+        // path as every other transition — dismissing here independently could overlap with a
+        // sync already in flight.
+        wantsImmersiveSpace = false
+        await synchronizePresentationState()
+        disconnect()
+    }
+
+    func registerPresentationActions(_ actions: PresentationActions) {
+        presentationActions = actions
+        if presentationSyncPending || needsPresentationSync {
+            requestPresentationSync()
+        }
+    }
+
+    func controlWindowDidAppear(actions: PresentationActions) {
+        openControlWindowCount += 1
+        isRestoringControlWindow = false
+        presentationActions = actions
+        // If the control window finished opening only after we already re-entered immersion with
+        // the window hidden, dismiss it so it does not linger over the stream.
+        if shouldRestoreControlWindowOnImmersiveClose &&
+            immersiveSpaceState == .open &&
+            shouldBeImmersed &&
+            !keepControlWindowVisibleInImmersive {
+            actions.dismissWindow(id: controlWindowID)
+            return
+        }
+        shouldRestoreControlWindowOnImmersiveClose = false
+        if presentationSyncPending || needsPresentationSync {
+            requestPresentationSync()
+        }
+    }
+
+    func controlWindowDidDisappear() {
+        openControlWindowCount = max(0, openControlWindowCount - 1)
+        // Keep the status window open during an active immersive session unless the user chose
+        // to hide it. Outside immersion (immersiveSpaceState == .closed), closing with X must
+        // close cleanly without force-reopening the window.
+        guard openControlWindowCount == 0,
+              !isAppInBackground,
+              immersiveSpaceState != .closed,
+              wantsImmersiveSpace,
+              connectionState == .streaming || connectionState == .ready,
+              keepControlWindowVisibleInImmersive,
+              let openWindow = presentationActions?.openWindow else { return }
+        isRestoringControlWindow = true
+        openWindow(id: controlWindowID)
+    }
+
+    private var shouldBeImmersed: Bool {
+        wantsImmersiveSpace && (connectionState == .ready || connectionState == .streaming)
+    }
+
+    private var needsPresentationSync: Bool {
+        shouldBeImmersed ? (immersiveSpaceState == .closed) : (immersiveSpaceState != .closed)
+    }
+
+    func requestPresentationSync() {
+        if isSynchronizingPresentation {
+            presentationSyncPending = true
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.synchronizePresentationState()
+        }
+    }
+
+    /// Drives the immersive space and control window from the model's intent (`wantsImmersiveSpace`)
+    /// rather than raw connection state, so exiting via the Digital Crown returns to the menu
+    /// instead of auto re-entering.
+    func synchronizePresentationState() async {
+        if isSynchronizingPresentation {
+            presentationSyncPending = true
+            return
+        }
+        isSynchronizingPresentation = true
+        defer { isSynchronizingPresentation = false }
+
+        repeat {
+            presentationSyncPending = false
+            await applyPresentationState()
+        } while presentationSyncPending
+    }
+
+    private func applyPresentationState() async {
+        guard let actions = presentationActions else { return }
+
+        if shouldBeImmersed {
+            guard immersiveSpaceState == .closed else { return }
+            let presentationID = beginImmersivePresentation()
+            switch await actions.openImmersiveSpace(id: immersiveSpaceID) {
+            case .opened:
+                immersiveSpaceDidOpen(presentationID: presentationID)
+                // State may have changed while openImmersiveSpace was awaiting (e.g. a
+                // disconnect or cancellation); only hide the window if we are still immersed.
+                if shouldBeImmersed && immersiveSpaceState == .open {
+                    hideControlWindowIfNeeded()
+                } else {
+                    presentationSyncPending = true
+                }
+            case .userCancelled:
+                immersiveSpaceDidClose(presentationID: presentationID)
+            case .error:
+                immersiveSpaceOpenFailed(presentationID: presentationID)
+            @unknown default:
+                immersiveSpaceDidClose(presentationID: presentationID)
+            }
+        } else {
+            guard immersiveSpaceState != .closed else { return }
+            let presentationID = immersivePresentationID
+            immersiveSpaceState = .inTransition
+            // Open the window first: visionOS terminates an app that is left without any scene.
+            restoreControlWindowIfNeeded()
+            await actions.dismissImmersiveSpace()
+            immersiveSpaceDidClose(presentationID: presentationID)
+        }
+    }
+
+    private func hideControlWindowIfNeeded() {
+        guard !keepControlWindowVisibleInImmersive else { return }
+        shouldRestoreControlWindowOnImmersiveClose = true
+        isRestoringControlWindow = false
+        presentationActions?.dismissWindow(id: controlWindowID)
+    }
+
+    private func restoreControlWindowIfNeeded() {
+        guard !isAppInBackground,
+              !isRestoringControlWindow,
+              shouldRestoreControlWindowOnImmersiveClose || openControlWindowCount == 0,
+              let openWindow = presentationActions?.openWindow else { return }
+        shouldRestoreControlWindowOnImmersiveClose = false
+        isRestoringControlWindow = true
+        openWindow(id: controlWindowID)
     }
 
     func disconnect(
@@ -1038,6 +1190,9 @@ final class AppModel {
         renderPoseReprojector.reset()
         foveationState.set(FoveationShaderParams())
         postFXState.setSharpen(0)
+        if immersiveSpaceState != .closed {
+            requestPresentationSync()
+        }
     }
 
     /// Foveated-encoding parameters for the fragment shader's inverse warp. Passthrough unless the
@@ -1099,6 +1254,7 @@ final class AppModel {
     /// The app is no longer visible: end the session (sending the goodbye) rather than leave the
     /// server streaming to a client that cannot show it.
     func appDidEnterBackground() {
+        isAppInBackground = true
         guard connectionState != .disconnected else { return }
         resumeDiscoveryOnForeground = shouldAutoReconnect
         disconnect(userInitiated: false)
@@ -1108,6 +1264,12 @@ final class AppModel {
 
     /// Back in the foreground: search again, which also asks the remembered server directly.
     func appDidBecomeActive() {
+        isAppInBackground = false
+        isRestoringControlWindow = false
+        if openControlWindowCount == 0 && immersiveSpaceState == .closed && !shouldBeImmersed &&
+            shouldRestoreControlWindowOnImmersiveClose {
+            restoreControlWindowIfNeeded()
+        }
         guard resumeDiscoveryOnForeground else { return }
         resumeDiscoveryOnForeground = false
         startDiscovery()
@@ -1147,6 +1309,7 @@ final class AppModel {
         preservedImmersiveCloseStatusText = nil
         immersiveSpaceState = .closed
         wantsImmersiveSpace = false
+        restoreControlWindowIfNeeded()
         if connectionState == .ready || connectionState == .streaming {
             disconnect(userInitiated: false, keepSelectedServer: true, statusText: preservedStatus)
             if shouldReenter {
@@ -1354,21 +1517,33 @@ final class AppModel {
         pixelBufferState.getWithTimestamp()
     }
 
-    /// Called by the renderer the first time a decoded frame is drawn, with the measured
-    /// decode-to-photon time. Replaces the guessed one-frame compositor budget in the latency
-    /// report, so the server's prediction horizon reflects the true client display path.
-    nonisolated func noteFrameDisplayed(displayLatencyMs: Double) {
-        latencyReporter.noteFrameDisplayed(displayLatencyMs: displayLatencyMs)
+    /// Called by the renderer whenever a decoded frame is drawn (fresh or reused), carrying
+    /// decode-to-photon latency / frame age and reprojection telemetry for the server's pose
+    /// prediction horizon and ABR controller.
+    nonisolated func noteFrameDisplayed(
+        displayLatencyMs: Double,
+        isReusedFrame: Bool = false,
+        reprojected: Bool = false,
+        usedRenderPoseFallback: Bool = false
+    ) {
+        latencyReporter.noteFrameDisplayed(
+            displayLatencyMs: displayLatencyMs,
+            isReusedFrame: isReusedFrame,
+            reprojected: reprojected,
+            usedRenderPoseFallback: usedRenderPoseFallback,
+            nowNs: VideoReceiver.monotonicNs(),
+            controlChannel: controlChannel
+        )
     }
 
-    /// The head pose the frame with this presentation timestamp was rendered for, used by the
-    /// renderer to reproject it to the live head pose.
-    nonisolated func renderPose(
+    /// The head pose the frame with this presentation timestamp was rendered for, along with
+    /// whether a recent monotone fallback was used instead of an exact timestamp match.
+    nonisolated func selectRenderPose(
         forPresentationTimeNs presentationTimeNs: Int64,
         decodeTimeNs: Int64,
         nowNs: Int64
-    ) -> RenderPose? {
-        renderPoseReprojector.pose(
+    ) -> RenderPoseReprojector.Selection? {
+        renderPoseReprojector.selectPose(
             forPresentationTimeNs: presentationTimeNs,
             decodeTimeNs: decodeTimeNs,
             nowNs: nowNs,

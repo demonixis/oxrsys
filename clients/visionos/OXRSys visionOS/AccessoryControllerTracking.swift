@@ -28,8 +28,10 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
     private var anchors: [AccessoryAnchor?] = [nil, nil]
     private var controllers: [GCController?] = [nil, nil]
     @MainActor private var updates: Task<Void, Never>?
-    // One haptics engine per hand, made on its first pulse and dropped when the system stops it.
+    // One haptics engine and active pattern player per hand, created on first pulse and dropped
+    // when the system stops the engine or controllers reconnect.
     private var engines: [CHHapticEngine?] = [nil, nil]
+    private var activePlayers: [CHHapticPatternPlayer?] = [nil, nil]
     @MainActor private var started = false
 
     private init() {}
@@ -56,12 +58,17 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
         trackConnectedControllers()
     }
 
-    /// Plays a server haptics command on that hand's controller. Core Haptics has sharpness where
-    /// OpenXR has a frequency: 0 at 50 Hz and below, 1 at 300 Hz and above, as OpenVRLink maps it.
-    /// A zero duration is OpenXR's shortest pulse.
+    /// Plays a server haptics command on that hand's controller, or stops active vibration when
+    /// `amplitude <= 0` (`xrStopHapticFeedback`). Core Haptics has sharpness where OpenXR has a
+    /// frequency: 0 at 50 Hz and below, 1 at 300 Hz and above, and neutral 0.5 when frequency is 0
+    /// (`XR_FREQUENCY_UNSPECIFIED`). A zero duration is OpenXR's shortest pulse.
     func vibrate(_ command: HapticsCommand) {
         let hand = Int(command.hand)
-        guard hand < 2, command.amplitude > 0 else { return }
+        guard hand < 2 else { return }
+        guard command.amplitude.isFinite, command.amplitude > 0 else {
+            stopActivePlayer(forHand: hand)
+            return
+        }
 
         let (existingEngine, controller) = lock.withLock {
             (engines[hand], controllers[hand])
@@ -101,24 +108,49 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
             engine = installed
         }
 
-        let sharpness = max(0, min(1, (command.frequency - 50) / 250))
-        let seconds = command.durationMs > 0 ? TimeInterval(command.durationMs) / 1000 : 0.02
+        let sharpness: Float = (command.frequency.isFinite && command.frequency > 0)
+            ? max(0, min(1, (command.frequency - 50) / 250))
+            : 0.5
+        let seconds = (command.durationMs.isFinite && command.durationMs > 0)
+            ? TimeInterval(command.durationMs) / 1000
+            : 0.02
         let event = CHHapticEvent(eventType: .hapticContinuous, parameters: [
             CHHapticEventParameter(parameterID: .hapticIntensity, value: min(1, command.amplitude)),
             CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
         ], relativeTime: 0, duration: seconds)
         guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
-              let player = try? engine.makePlayer(with: pattern),
-              (try? player.start(atTime: CHHapticTimeImmediate)) != nil else {
+              let player = try? engine.makePlayer(with: pattern) else {
             forgetEngine(engine, forHand: hand)
             return
         }
+        let (installed, previousPlayer) = lock.withLock { () -> (Bool, CHHapticPatternPlayer?) in
+            guard engines[hand] === engine else { return (false, nil) }
+            let previous = activePlayers[hand]
+            activePlayers[hand] = player
+            return (true, previous)
+        }
+        guard installed else { return }
+        try? previousPlayer?.stop(atTime: CHHapticTimeImmediate)
+        guard (try? player.start(atTime: CHHapticTimeImmediate)) != nil else {
+            forgetEngine(engine, forHand: hand)
+            return
+        }
+    }
+
+    private func stopActivePlayer(forHand hand: Int) {
+        let player = lock.withLock { () -> CHHapticPatternPlayer? in
+            let current = activePlayers[hand]
+            activePlayers[hand] = nil
+            return current
+        }
+        try? player?.stop(atTime: CHHapticTimeImmediate)
     }
 
     private func forgetEngine(_ engine: CHHapticEngine, forHand hand: Int) {
         lock.withLock {
             if engines[hand] === engine {
                 engines[hand] = nil
+                activePlayers[hand] = nil
             }
         }
     }
@@ -142,8 +174,30 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
     @MainActor
     private func trackConnectedControllers() {
         updates?.cancel()
+        updates = nil
         let spatial = GCController.controllers().filter {
             $0.productCategory == GCProductCategorySpatialController
+        }
+        // Do not request Accessory Tracking authorization until a spatial controller is actually
+        // connected, so launch without spatial controllers does not show an unprompted permission
+        // sheet. When the last spatial controller disconnects, clear state and stop the session.
+        guard !spatial.isEmpty else {
+            let (hadProvider, oldEngines) = lock.withLock { () -> (Bool, [CHHapticEngine?]) in
+                let hadProvider = self.provider != nil
+                self.provider = nil
+                self.controllers = [nil, nil]
+                self.anchors = [nil, nil]
+                let previous = self.engines
+                self.engines = [nil, nil]
+                self.activePlayers = [nil, nil]
+                return (hadProvider, previous)
+            }
+            Self.stopEngines(oldEngines)
+            if hadProvider {
+                print("[ControllerTracking] Tracking 0 controllers")
+                session.stop()
+            }
+            return
         }
         updates = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -174,6 +228,7 @@ nonisolated final class AccessoryControllerTracking: @unchecked Sendable {
                 self.anchors = [nil, nil]
                 let previous = self.engines
                 self.engines = [nil, nil]
+                self.activePlayers = [nil, nil]
                 return previous
             }
             Self.stopEngines(oldEngines)

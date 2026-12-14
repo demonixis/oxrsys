@@ -83,6 +83,8 @@ final class ControlChannelTests: XCTestCase {
         let connect = try XCTUnwrap(server.receive())
         XCTAssertEqual(connect.bytes.count, MemoryLayout<ClientConnect>.size)
         XCTAssertEqual(connect.bytes.first, MessageType.clientConnect.rawValue)
+        XCTAssertEqual(connect.bytes[1], OXRProtocol.versionMajor)
+        XCTAssertEqual(connect.bytes[2], OXRProtocol.versionMinor)
 
         // The runtime addresses its control messages to the ClientConnect source port.
         server.send([ControlType.haptics.rawValue, 0, 0, 0], to: connect.sender)
@@ -146,5 +148,81 @@ final class ControlChannelTests: XCTestCase {
         let observed = counts.withLock { $0 }
         XCTAssertEqual(observed.haptics, 0)
         XCTAssertEqual(observed.disconnects, 0)
+    }
+
+    func testConcurrentControlSendAndReconnectDoesNotRaceFileDescriptors() throws {
+        let server = try FakeServer()
+        let channel = ControlChannel()
+        let stopSending = OSAllocatedUnfairLock(initialState: false)
+        let group = DispatchGroup()
+
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                while !stopSending.withLock({ $0 }) {
+                    channel.requestKeyframe(reason: KeyframeReason.frameLoss.rawValue)
+                    channel.sendLatencyReport(LatencyReport())
+                }
+            }
+        }
+
+        for _ in 0..<40 {
+            channel.connect(serverIP: "127.0.0.1", port: server.port)
+            Thread.sleep(forTimeInterval: 0.001)
+            channel.disconnect()
+        }
+
+        stopSending.withLock { $0 = true }
+        group.wait()
+
+        // Verify the channel still works cleanly on a fresh server after heavy connect/disconnect churn.
+        let verifyServer = try FakeServer()
+        channel.connect(serverIP: "127.0.0.1", port: verifyServer.port)
+        channel.sendGoodbye()
+        channel.disconnect()
+
+        XCTAssertEqual(verifyServer.receive()?.bytes, [MessageType.serverDisconnect.rawValue])
+    }
+
+    func testTrackingSenderConcurrentSendAndReconnectDoesNotRaceFileDescriptors() throws {
+        let server = try FakeServer()
+        let sender = TrackingSender()
+        let stopSending = OSAllocatedUnfairLock(initialState: false)
+        let group = DispatchGroup()
+
+        for _ in 0..<2 {
+            group.enter()
+            DispatchQueue.global(qos: .userInteractive).async {
+                defer { group.leave() }
+                var packet = TrackingPacket()
+                packet.timestampNs = 42
+                while !stopSending.withLock({ $0 }) {
+                    sender.send(packet)
+                }
+            }
+        }
+
+        for _ in 0..<60 {
+            sender.connect(serverIP: "127.0.0.1", port: server.port)
+            Thread.sleep(forTimeInterval: 0.001)
+            sender.disconnect()
+        }
+
+        stopSending.withLock { $0 = true }
+        group.wait()
+
+        // Verify TrackingSender still delivers packets cleanly on a fresh server after churn.
+        let verifyServer = try FakeServer()
+        sender.connect(serverIP: "127.0.0.1", port: verifyServer.port)
+        var finalPacket = TrackingPacket()
+        finalPacket.timestampNs = 987_654_321
+        sender.send(finalPacket)
+        sender.disconnect()
+
+        let received = try XCTUnwrap(verifyServer.receive())
+        XCTAssertEqual(received.bytes.count, MemoryLayout<TrackingPacket>.size)
+        let decoded = received.bytes.withUnsafeBytes { $0.loadUnaligned(as: TrackingPacket.self) }
+        XCTAssertEqual(decoded.timestampNs, 987_654_321)
     }
 }

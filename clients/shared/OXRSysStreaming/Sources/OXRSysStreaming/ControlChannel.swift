@@ -77,34 +77,31 @@ public final class ControlChannel: @unchecked Sendable {
     }
 
     public func sendClientConnect(_ connect: ClientConnect) {
-        var message = connect
-        sendRaw(&message, size: MemoryLayout<ClientConnect>.size)
+        sendValue(connect)
     }
 
     public func sendLatencyReport(_ report: LatencyReport) {
-        var r = report
-        sendRaw(&r, size: MemoryLayout<LatencyReport>.size)
+        sendValue(report)
     }
 
     public func requestKeyframe(reason: UInt32 = KeyframeReason.frameLoss.rawValue, detail: UInt32 = 0) {
         var req = RequestKeyframe()
         req.reasonFlags = reason
         req.detail = detail
-        sendRaw(&req, size: MemoryLayout<RequestKeyframe>.size)
+        sendValue(req)
     }
 
     public func sendNack(_ nack: NackRequest) {
-        var request = nack
-        sendRaw(&request, size: MemoryLayout<NackRequest>.size)
+        sendValue(nack)
     }
 
     /// Tells the server this client is leaving: the one-byte ServerDisconnect message, the same
     /// one the Android client sends. UDP is best-effort, so it is sent a few times; the server
     /// acts on the first and ignores the rest once the client is gone.
     public func sendGoodbye() {
-        var message = MessageType.serverDisconnect.rawValue
+        let message = MessageType.serverDisconnect.rawValue
         for _ in 0..<3 {
-            sendRaw(&message, size: MemoryLayout<UInt8>.size)
+            sendValue(message)
         }
     }
 
@@ -169,17 +166,22 @@ public final class ControlChannel: @unchecked Sendable {
         }
     }
 
-    private func sendRaw(_ data: UnsafeMutableRawPointer, size: Int) {
-        let snapshot = state.withLock { state in
-            (socket: state.socket, serverAddr: state.serverAddr)
-        }
-        guard snapshot.socket >= 0 else { return }
-
-        var serverAddr = snapshot.serverAddr
-        withUnsafePointer(to: &serverAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                _ = sendto(snapshot.socket, data, size, 0, sa,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
+    private func sendValue<T: Sendable>(_ value: T) {
+        // Non-blocking sendto inside the lock guarantees every send using `fd` finishes before
+        // connect()/disconnect() detaches `fd` and the receive thread closes it, preventing
+        // sendto() from ever targeting a closed or reused descriptor.
+        state.withLock { state in
+            guard state.socket >= 0 else { return }
+            let fd = state.socket
+            var serverAddr = state.serverAddr
+            var copy = value
+            withUnsafeBytes(of: &copy) { raw in
+                withUnsafePointer(to: &serverAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, raw.baseAddress, raw.count, MSG_DONTWAIT, sa,
+                                   socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
             }
         }
     }

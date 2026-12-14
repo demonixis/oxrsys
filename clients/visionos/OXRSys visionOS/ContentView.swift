@@ -63,15 +63,13 @@ struct ContentView: View {
         }
         .onAppear {
             print("[Window] Control window open")
+            appModel.controlWindowDidAppear(actions: presentationActions)
             VisionTrackingManager.logLaunchDiagnostics()
             refreshNetworkAddresses()
         }
         .onDisappear {
             print("[Window] Control window closed")
-            // Keep the status visible during streaming unless the user chose to hide it.
-            guard appModel.connectionState == .streaming || appModel.connectionState == .ready,
-                  appModel.keepControlWindowVisibleInImmersive else { return }
-            openWindow(id: appModel.controlWindowID)
+            appModel.controlWindowDidDisappear()
         }
         .task {
             refreshNetworkAddresses()
@@ -80,7 +78,7 @@ struct ContentView: View {
             if appModel.connectionState == .disconnected && appModel.discoveredServer == nil {
                 appModel.startDiscovery()
             }
-            await synchronizePresentationState()
+            await appModel.synchronizePresentationState()
         }
         .task {
             await monitorNetworkInterfaces()
@@ -88,15 +86,16 @@ struct ContentView: View {
         .onChange(of: appModel.connectionState) { _, _ in
             focusRequestedAt = nil
             focusRequestFailed = false
-            Task {
-                await synchronizePresentationState()
-            }
         }
-        .onChange(of: appModel.wantsImmersiveSpace) { _, _ in
-            Task {
-                await synchronizePresentationState()
-            }
-        }
+    }
+
+    private var presentationActions: AppModel.PresentationActions {
+        AppModel.PresentationActions(
+            openImmersiveSpace: openImmersiveSpace,
+            dismissImmersiveSpace: dismissImmersiveSpace,
+            openWindow: openWindow,
+            dismissWindow: dismissWindow
+        )
     }
 
     private var controllerFocusStatus: some View {
@@ -160,7 +159,7 @@ struct ContentView: View {
         }
         .pickerStyle(.segmented)
 
-        DisclosureGroup("Developer") {
+        DisclosureGroup("Advanced") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("Emulate controllers (hands + gamepad)", isOn: $appModel.emulateControllers)
                 networkAddressDiagnostics
@@ -215,9 +214,6 @@ struct ContentView: View {
                 HStack(spacing: 10) {
                     Button("Connect") {
                         appModel.connect()
-                        Task {
-                            await synchronizePresentationState()
-                        }
                     }
                     .buttonStyle(.borderedProminent)
 
@@ -267,7 +263,7 @@ struct ContentView: View {
 
                 Button("Cancel", role: .cancel) {
                     Task {
-                        await disconnectAndDismissImmersive()
+                        await appModel.disconnectAndDismissImmersive()
                     }
                 }
             }
@@ -282,7 +278,7 @@ struct ContentView: View {
 
                 Button("Disconnect", role: .destructive) {
                     Task {
-                        await disconnectAndDismissImmersive()
+                        await appModel.disconnectAndDismissImmersive()
                     }
                 }
             }
@@ -294,97 +290,6 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             controllerFocusStatus
-        }
-    }
-
-    private func disconnectAndDismissImmersive() async {
-        // Close the space before tearing the session down, and go through the same serialized
-        // path as every other transition — dismissing here independently could overlap with a
-        // sync already in flight.
-        appModel.wantsImmersiveSpace = false
-        await synchronizePresentationState()
-        appModel.disconnect()
-    }
-
-    /// Drives the immersive space from the user's intent (`wantsImmersiveSpace`) rather than the
-    /// raw connection state, so exiting via the Digital Crown returns to this menu instead of
-    /// auto re-entering. The control window is intentionally left open: `.full` immersion hides
-    /// it while immersed, and keeping it alive makes it reappear automatically on exit.
-    private func synchronizePresentationState() async {
-        // Serialized: a single AppModel change can notify both observers below, and running two
-        // of these concurrently means two overlapping openImmersiveSpace/dismissImmersiveSpace
-        // calls. That is how a lost connection could leave the app immersed forever with a render
-        // loop spinning against a stopped ARKit session. If state changes while a sync is in
-        // flight, run once more afterwards so nothing is missed.
-        if appModel.isSynchronizingPresentation {
-            appModel.presentationSyncPending = true
-            return
-        }
-        appModel.isSynchronizingPresentation = true
-        defer { appModel.isSynchronizingPresentation = false }
-
-        repeat {
-            appModel.presentationSyncPending = false
-            await applyPresentationState()
-        } while appModel.presentationSyncPending
-    }
-
-    private func applyPresentationState() async {
-        let shouldBeImmersed = appModel.wantsImmersiveSpace &&
-            (appModel.connectionState == .ready || appModel.connectionState == .streaming)
-
-        if shouldBeImmersed {
-            guard appModel.immersiveSpaceState == .closed else { return }
-            let presentationID = appModel.beginImmersivePresentation()
-            switch await openImmersiveSpace(id: appModel.immersiveSpaceID) {
-            case .opened:
-                appModel.immersiveSpaceDidOpen(presentationID: presentationID)
-                hideControlWindowIfNeeded()
-            case .userCancelled:
-                appModel.immersiveSpaceDidClose(presentationID: presentationID)
-            case .error:
-                appModel.immersiveSpaceOpenFailed(presentationID: presentationID)
-            @unknown default:
-                appModel.immersiveSpaceDidClose(presentationID: presentationID)
-            }
-        } else {
-            guard appModel.immersiveSpaceState != .closed else { return }
-            let presentationID = appModel.immersivePresentationID
-            appModel.immersiveSpaceState = .inTransition
-            // Open the window first: visionOS terminates an app that is left without any scene.
-            restoreControlWindowIfNeeded()
-            await dismissImmersiveSpace()
-            appModel.immersiveSpaceDidClose(presentationID: presentationID)
-        }
-    }
-
-    private func hideControlWindowIfNeeded() {
-        guard !appModel.keepControlWindowVisibleInImmersive else { return }
-        appModel.shouldRestoreControlWindowOnImmersiveClose = true
-        startControlWindowRestoreWatcher()
-        dismissWindow(id: appModel.controlWindowID)
-    }
-
-    private func restoreControlWindowIfNeeded() {
-        guard appModel.shouldRestoreControlWindowOnImmersiveClose else { return }
-        appModel.shouldRestoreControlWindowOnImmersiveClose = false
-        openWindow(id: appModel.controlWindowID)
-    }
-
-    private func startControlWindowRestoreWatcher() {
-        let appModel = appModel
-        let openWindow = openWindow
-
-        Task { @MainActor in
-            while appModel.shouldRestoreControlWindowOnImmersiveClose {
-                if appModel.immersiveSpaceState == .closed {
-                    appModel.shouldRestoreControlWindowOnImmersiveClose = false
-                    openWindow(id: appModel.controlWindowID)
-                    return
-                }
-
-                try? await Task.sleep(for: .milliseconds(150))
-            }
         }
     }
 
