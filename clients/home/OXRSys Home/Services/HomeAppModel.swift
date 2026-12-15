@@ -17,6 +17,26 @@ enum HomeTab: Hashable {
     case developer
 }
 
+enum LinkLaunchMode: String {
+    case direct
+    case home
+}
+
+private struct LinkHomeSession {
+    let process: Process
+    let manifestPath: String
+    let socketPath: String
+    var stopping = false
+}
+
+private struct LinkHomeError: LocalizedError {
+    let errorDescription: String?
+
+    init(_ message: String) {
+        errorDescription = message
+    }
+}
+
 private struct UsbTransportSetupResult: Sendable {
     enum Outcome: Sendable {
         case configured
@@ -60,12 +80,25 @@ struct UsbNetworkSetupExecutionResult: Sendable {
 @MainActor
 final class HomeAppModel: ObservableObject {
     @Published var selectedTab: HomeTab = .apps
-    @Published var runtimeManifestPath: String
+    @Published var runtimeManifestPath: String {
+        didSet { stopInactiveLinkHome() }
+    }
     @Published var activeHeadset: RenderDeviceSetting = .quest3
     @Published private(set) var detectedUsbHeadset: DetectedUsbHeadset?
     @Published private(set) var passiveUsbDescriptors: [PassiveUsbDeviceDescriptor] = []
     @Published private(set) var profileStore = HeadsetProfileStore()
-    @Published var serverConfig = OXRSysServerConfig()
+    @Published var serverConfig = OXRSysServerConfig() {
+        didSet {
+            if oldValue.streamingProtocol != serverConfig.streamingProtocol {
+                stopInactiveLinkHome()
+            }
+        }
+    }
+    @Published private(set) var linkLaunchMode: LinkLaunchMode = .direct
+    private var linkHome: LinkHomeSession? {
+        willSet { objectWillChange.send() }
+    }
+    @Published private var launchedLinkApps = Set<String>()
     @Published var runtimeStatus = RuntimeRegistrationStatus()
     @Published var launcherApps: [LauncherApp] = []
     @Published var selectedLogAppID: String?
@@ -99,6 +132,7 @@ final class HomeAppModel: ObservableObject {
     private let customConfigFilePath: String?
     private let customProfilesFilePath: String?
     private let runtimeManifestPathKey = "runtimeManifestPath"
+    private let linkLaunchModeKey = "linkLaunchMode"
     private let adbModeKey = "adbMode"
     private let customAdbPathKey = "customAdbPath"
     let avpUsbLink: AVPUSBEthernetLinkModel
@@ -186,6 +220,7 @@ final class HomeAppModel: ObservableObject {
         self.customProfilesFilePath = profilesFilePath
         self.avpUsbLink = AVPUSBEthernetLinkModel(defaults: defaults)
         runtimeManifestPath = defaults.string(forKey: runtimeManifestPathKey) ?? SourceDefaults.defaultRuntimeManifestPath()
+        linkLaunchMode = LinkLaunchMode(rawValue: defaults.string(forKey: linkLaunchModeKey) ?? "") ?? .direct
         customAdbPath = defaults.string(forKey: customAdbPathKey) ?? ""
         avpUsbLinkObserver = avpUsbLink.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -198,6 +233,9 @@ final class HomeAppModel: ObservableObject {
         }
         if startBackgroundTasks {
             performStartupLoad()
+            if usesLinkHome && !Self.isHostingTests {
+                startLinkHome()
+            }
             startPolling()
         } else {
             loadConfigFromDisk()
@@ -209,6 +247,9 @@ final class HomeAppModel: ObservableObject {
         pollTask?.cancel()
         for process in launchedProcesses.values where process.isRunning {
             process.terminate()
+        }
+        if let linkHome, linkHome.process.isRunning && !linkHome.stopping {
+            linkHome.process.terminate()
         }
     }
 
@@ -272,22 +313,48 @@ final class HomeAppModel: ObservableObject {
     }
 
     var currentProfileAppDisplayName: String {
-        if let applicationName = runtimeActivity.applicationName {
-            return applicationName
-        }
         if let activeLaunchedAppID,
            let app = launcherApps.first(where: { $0.id == activeLaunchedAppID }) {
-            return app.name
+            // Link Home owns the runtime status file even while a game supplies frames.
+            if linkHome != nil && launchedLinkApps.contains(activeLaunchedAppID) {
+                return app.name
+            }
+            return runtimeActivity.applicationName ?? app.name
         }
-        return "None"
+        return runtimeActivity.applicationName ?? "None"
     }
 
+    var usesLinkEmulation: Bool {
+        serverConfig.streamingProtocol == .linkEmulation
+    }
+
+    var usesLinkHome: Bool {
+        usesLinkEmulation && linkLaunchMode == .home
+    }
+
+    var isLinkHomeRunning: Bool { linkHome?.process.isRunning == true }
+    var isLinkHomeStopping: Bool { linkHome?.stopping == true }
+    var hasRunningLinkApp: Bool { !launchedLinkApps.isEmpty }
+    // A Direct game opened from Terminal is not a child of Home. Its
+    // process-validated runtime status still identifies the USB owner.
+    private var externalLinkActive: Bool {
+        linkHome == nil && (runtimeActivity.linkPhase != nil || runtimeActivity.transport == .linkUsb)
+    }
+    var linkHomeBusy: Bool { hasRunningLinkApp || externalLinkActive }
+    var linkLaunchBlocked: Bool {
+        (usesLinkHome && linkHomeBusy) || (linkHome != nil && (!usesLinkHome || isLinkHomeStopping))
+    }
+    var terminalLaunchBlocked: Bool { linkHome != nil || (usesLinkHome && linkHomeBusy) }
+
     var allowedMainTransports: [HomePrimaryTransport] {
-        activeHeadset.allowedPrimaryTransports
+        usesLinkEmulation ? [] : activeHeadset.allowedPrimaryTransports
     }
 
     var runtimeGuidance: HomeRuntimeGuidance? {
-        runtimeActivity.guidance(hasLaunchedApp: activeLaunchedAppID != nil)
+        if !usesLinkEmulation && runtimeActivity.linkPhase != nil {
+            return HomeRuntimeGuidance(severity: .info, message: "Restart the OpenXR app to switch from Link to OXRSys.")
+        }
+        return runtimeActivity.guidance(hasLaunchedApp: activeLaunchedAppID != nil, usingLinkEmulation: usesLinkEmulation)
     }
 
     var displayedMacNetworkAddresses: [MacNetworkAddress] {
@@ -299,7 +366,7 @@ final class HomeAppModel: ObservableObject {
     }
 
     var canRestoreQuestUsbMode: Bool {
-        !isUsbNetworkSetupInProgress && !isUsbSetupInProgress && activeUsableQuestSerial() != nil
+        !usesLinkEmulation && !isUsbNetworkSetupInProgress && !isUsbSetupInProgress && activeUsableQuestSerial() != nil
     }
 
     private var isDetectedUsbHeadsetMismatched: Bool {
@@ -354,18 +421,94 @@ final class HomeAppModel: ObservableObject {
     }
 
     var isUsbAdbApplicableForDynamicResolution: Bool {
-        activeHeadset.supportsDynamicResolution
+        !usesLinkEmulation && activeHeadset.supportsDynamicResolution
             && serverConfig.renderDevice.supportsDynamicResolution
             && mainTransportSelection == .usbAdb
     }
 
     var isQuestWifiBitrateCapApplicable: Bool {
-        serverConfig.renderDevice.hasQuestWifiBitrateCap
+        !usesLinkEmulation && serverConfig.renderDevice.hasQuestWifiBitrateCap
             && serverConfig.bitrateMbps > 100
             && mainTransportSelection == .wifi
     }
 
     var mainTransportReadiness: HomeTransportReadiness {
+        if usesLinkEmulation {
+            if linkHome != nil && (!usesLinkHome || isLinkHomeStopping) {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: hasRunningLinkApp ? "Link Home will stop when the app closes." : "Stopping Link Home…",
+                    pillTitle: "Link Home",
+                    tone: .configuring
+                )
+            }
+            if usesLinkHome && linkHome == nil {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: linkHomeBusy
+                        ? "Close the current Link app before starting Link Home."
+                        : "Start Link Home now or launch an app to start it automatically.",
+                    pillTitle: "Home stopped",
+                    tone: .configuring
+                )
+            }
+            if runtimeActivity.state == .streaming && runtimeActivity.transport != .linkUsb {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: "Restart the OpenXR app to switch to Link over USB.",
+                    pillTitle: "Restart app",
+                    tone: .configuring
+                )
+            }
+            let phase = runtimeActivity.linkPhase
+            if phase == .discoLaunching {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: RuntimeLinkPhase.discoLaunching.message,
+                    pillTitle: "Waiting for video",
+                    tone: .configuring
+                )
+            }
+            if phase == .discoConnected {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: RuntimeLinkPhase.discoConnected.message,
+                    pillTitle: "Video unavailable",
+                    tone: .actionNeeded,
+                    secondaryCaption: "For video, use OXRSys with USB ADB or USB Net and the OXRSys app on your Quest."
+                )
+            }
+            if phase == .disco {
+                return HomeTransportReadiness(
+                    isReady: false,
+                    message: RuntimeLinkPhase.disco.message,
+                    pillTitle: "Video unavailable",
+                    tone: .actionNeeded,
+                    secondaryCaption: "Switch to OXRSys, select USB ADB or USB Net, restart the game and open the OXRSys app on your Quest."
+                )
+            }
+            let connected = runtimeActivity.isStreamingVideo
+            let hint: String?
+            if phase == .ready {
+                hint = "If no PC appears, this version of Quest Link may be unable to discover OXRSys over USB."
+            } else if !connected && (phase == nil || phase == .waitingUsb) && serverConfig.transport == .usbNcm {
+                hint = "If you used USB Net, unplug and reconnect the cable to restore Link."
+            } else if !connected && (phase == nil || phase == .discoPairing) {
+                hint = "Select OXRSys USB in Quest Link. Your Quest may remember this Mac for future sessions."
+            } else {
+                hint = nil
+            }
+            return HomeTransportReadiness(
+                isReady: connected,
+                message: phase?.message ?? (connected
+                    ? "Connected to the Quest over USB."
+                    : isLinkHomeRunning ? "Connect your Quest by USB and launch Link in the headset."
+                    : "Connect your Quest by USB, start an OpenXR app on this Mac, then launch Link in the headset."),
+                pillTitle: "Link USB · Experimental",
+                tone: connected ? .ready : .configuring,
+                secondaryCaption: hint
+            )
+        }
         let wifiReady = wifiStatus.isPoweredOn == true
         let wifiFallbackDetail = "USB cable disconnected — streaming falls back to Wi-Fi and will reconnect on USB automatically."
         let usbFallbackCaption = "Wi-Fi fallback & auto-reconnect active"
@@ -680,6 +823,7 @@ final class HomeAppModel: ObservableObject {
     }
 
     func configureUsbOnStartupIfNeeded() {
+        guard !usesLinkEmulation else { return }
         switch serverConfig.transport {
         case .usbAdb:
             startUsbTransportSetup(
@@ -756,6 +900,15 @@ final class HomeAppModel: ObservableObject {
         autoConfiguredUsbSignature = nil
         isUsbNetworkAutoRestoreSuppressed = false
         resetAutoRestoreBackoffState()
+    }
+
+    private func invalidatePendingProtocolWork() {
+        invalidatePendingTransportWorkForContextChange()
+        latestAdbDetectRequestID += 1
+        latestNetworkProbeRequestID += 1
+        isNetworkProbeInProgress = false
+        isAdbInstallGuidancePresented = false
+        lastTransportHealthRefreshDate = .distantPast
     }
 
     private static func normalizedUsbSerial(_ serial: String?) -> String? {
@@ -841,6 +994,9 @@ final class HomeAppModel: ObservableObject {
                 lastKnownConfigModificationDate = nil
             }
             let diskConfig = OXRSysServerConfig.parse(from: currentConfigText)
+            if diskConfig.streamingProtocol != serverConfig.streamingProtocol {
+                invalidatePendingProtocolWork()
+            }
             serverConfig = diskConfig
             syncTransportSelectionWithConfig()
 
@@ -1023,7 +1179,8 @@ final class HomeAppModel: ObservableObject {
                 acknowledgedUsbIdentity = currentIdentity
             }
         }
-        let message = customMessage ?? "Selected \(headset.shortName) (\(effectiveTransport.displayName))."
+        let transportName = usesLinkEmulation ? "Link USB" : effectiveTransport.displayName
+        let message = customMessage ?? "Selected \(headset.shortName) (\(transportName))."
         materializeActiveProfile(persist: true, statusMessage: message)
     }
 
@@ -1104,6 +1261,7 @@ final class HomeAppModel: ObservableObject {
         }
         avpUsbLink.cancelPendingTest()
         avpUsbLink.setSelected(false)
+        serverConfig.streamingProtocol = .oxrsys
         serverConfig.transport = .wifi
         profileStore.resetProfile(for: activeHeadset, transport: effectiveTransport)
         materializeActiveProfile(persist: true, statusMessage: "Restored default streaming configuration.")
@@ -1148,6 +1306,7 @@ final class HomeAppModel: ObservableObject {
         force: Bool = false,
         adoptConnectedDeviceAsManualOverride: Bool = false
     ) {
+        guard !usesLinkEmulation else { return }
         let now = currentDate()
         guard force || now.timeIntervalSince(lastTransportHealthRefreshDate) >= 5 else {
             return
@@ -1179,6 +1338,7 @@ final class HomeAppModel: ObservableObject {
         force: Bool,
         adoptConnectedDeviceAsManualOverride: Bool
     ) {
+        guard !usesLinkEmulation else { return }
         if isNetworkProbeInProgress && !force {
             return
         }
@@ -1268,6 +1428,7 @@ final class HomeAppModel: ObservableObject {
         adoptConnectedDeviceAsManualOverride: Bool = false,
         reverseReadFailed: Bool = false
     ) {
+        guard !usesLinkEmulation else { return }
         let detected = HeadsetDetector.detect(
             adbDevices: questUsbDevices,
             selectedSerial: selectedQuestUsbSerial,
@@ -1516,7 +1677,7 @@ final class HomeAppModel: ObservableObject {
     }
 
     func restoreQuestUsbMode() {
-        guard !isUsbNetworkSetupInProgress, !isUsbSetupInProgress else {
+        guard !usesLinkEmulation, !isUsbNetworkSetupInProgress, !isUsbSetupInProgress else {
             return
         }
         isUsbRefreshInProgress = false
@@ -1565,7 +1726,21 @@ final class HomeAppModel: ObservableObject {
         }
     }
 
+    func setStreamingProtocol(_ setting: StreamingProtocolSetting) {
+        guard serverConfig.streamingProtocol != setting else { return }
+        configAutosaveTask?.cancel()
+        invalidatePendingProtocolWork()
+        // Keep the user's OXRSys transport and profile while Link owns the USB connection.
+        serverConfig.streamingProtocol = setting
+        saveStructuredConfig(statusMessage: "The new protocol applies on the next OpenXR app launch.")
+        if !usesLinkEmulation {
+            refreshTransportHealth(force: true, adoptConnectedDeviceAsManualOverride: true)
+            testAvpUsbConnection()
+        }
+    }
+
     func setMainTransportSelection(_ selection: HomePrimaryTransport) {
+        guard !usesLinkEmulation else { return }
         let resolvedSelection = activeHeadset.allowedPrimaryTransports.contains(selection) ? selection : .wifi
         configAutosaveTask?.cancel()
         invalidateUsbRequests()
@@ -1622,13 +1797,13 @@ final class HomeAppModel: ObservableObject {
 
     func setAvpUsbHostAddress(_ hostAddress: String) {
         avpUsbLink.setHostAddress(hostAddress)
-        if mainTransportSelection == .avpUsb {
+        if !usesLinkEmulation && mainTransportSelection == .avpUsb {
             avpUsbLink.scheduleTestAfterAddressEntry()
         }
     }
 
     func testAvpUsbConnection() {
-        guard mainTransportSelection == .avpUsb else {
+        guard !usesLinkEmulation, mainTransportSelection == .avpUsb else {
             return
         }
         avpUsbLink.test()
@@ -1744,7 +1919,7 @@ final class HomeAppModel: ObservableObject {
         force: Bool = false,
         adoptConnectedDeviceAsManualOverride: Bool = false
     ) {
-        if isUsbSetupInProgress || isUsbNetworkSetupInProgress {
+        if usesLinkEmulation || isUsbSetupInProgress || isUsbNetworkSetupInProgress {
             return
         }
         if isUsbRefreshInProgress && !force {
@@ -2114,7 +2289,7 @@ final class HomeAppModel: ObservableObject {
         adoptDiscoveredDeviceAsManualOverride: Bool = false,
         isAutomatic: Bool = false
     ) {
-        guard !isUsbNetworkSetupInProgress else {
+        guard !usesLinkEmulation, !isUsbNetworkSetupInProgress else {
             return
         }
         isUsbRefreshInProgress = false
@@ -2243,7 +2418,7 @@ final class HomeAppModel: ObservableObject {
         adoptDiscoveredDeviceAsManualOverride: Bool = false,
         isAutomatic: Bool = false
     ) {
-        guard !isUsbSetupInProgress else {
+        guard !usesLinkEmulation, !isUsbSetupInProgress else {
             return
         }
 
@@ -2777,8 +2952,111 @@ final class HomeAppModel: ObservableObject {
         launchedProcesses[app.id]?.isRunning == true
     }
 
+    func setLinkLaunchMode(_ mode: LinkLaunchMode) {
+        guard linkLaunchMode != mode else { return }
+        linkLaunchMode = mode
+        defaults.set(mode.rawValue, forKey: linkLaunchModeKey)
+        stopInactiveLinkHome()
+    }
+
+    func startLinkHome() {
+        guard usesLinkHome, linkHome == nil else { return }
+        do {
+            _ = try ensureLinkHome(manifestPath: runtimeManifestForLaunch())
+            statusMessage = "Started Link Home."
+        } catch {
+            errorMessage = "Could not start Link Home. \(error.localizedDescription)"
+        }
+    }
+
+    func stopLinkHome() {
+        guard let session = linkHome, !session.stopping, !hasRunningLinkApp else { return }
+        linkHome?.stopping = true
+        if session.process.isRunning {
+            session.process.terminate()
+        }
+    }
+
+    private func stopInactiveLinkHome() {
+        guard let session = linkHome else { return }
+        let manifest = URL(fileURLWithPath: activeLaunchRuntimeManifestPath).resolvingSymlinksInPath()
+        if !usesLinkHome || session.manifestPath != manifest.path {
+            stopLinkHome()
+        }
+    }
+
+    private func launchEnvironment(manifestPath: String) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        environment["XR_RUNTIME_JSON"] = manifestPath
+        environment["OXRSYS_LINK_HOME_HOST"] = nil
+        environment["OXRSYS_LINK_HOME_CLIENT"] = nil
+        return environment
+    }
+
+    private func ensureLinkHome(manifestPath: String) throws -> String {
+        let manifest = URL(fileURLWithPath: manifestPath).resolvingSymlinksInPath()
+        guard !linkHomeBusy else {
+            throw LinkHomeError("Close the current Link app first.")
+        }
+        if let session = linkHome {
+            guard !session.stopping, session.process.isRunning, session.manifestPath == manifest.path else {
+                throw LinkHomeError("Wait for Link Home to stop, then try again.")
+            }
+            return session.socketPath
+        }
+        let executable = manifest.deletingLastPathComponent().appendingPathComponent("oxrsys-link-home")
+        guard fileManager.isExecutableFile(atPath: executable.path) else {
+            throw LinkHomeError("The selected runtime has no executable Link Home helper. Choose Direct or select a runtime that includes oxrsys-link-home.")
+        }
+
+        // Keep the socket below the macOS Unix-domain path limit, even with a long per-user TMPDIR.
+        let directory = "/tmp/oxrsys-link-\(UUID().uuidString)"
+        try fileManager.createDirectory(atPath: directory, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+        let socket = directory + "/session.sock"
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = []
+        var environment = launchEnvironment(manifestPath: manifest.path)
+        environment["OXRSYS_LINK_HOME_HOST"] = socket
+        process.environment = environment
+        process.terminationHandler = { [weak self] process in
+            // This process owns a unique directory. Cleanup must survive model teardown.
+            try? FileManager.default.removeItem(atPath: directory)
+            Task { @MainActor [weak self] in
+                guard let self, let session = self.linkHome, session.process === process else { return }
+                self.clearLinkActivity(for: process)
+                self.linkHome = nil
+                // Exit Link in the headset closes an idle room normally,
+                // without first going through the Mac's Stop button.
+                let exitedFromRoom = process.terminationReason == .exit && process.terminationStatus == 0
+                    && !self.hasRunningLinkApp
+                if session.stopping || exitedFromRoom {
+                    self.statusMessage = "Link Home stopped."
+                } else {
+                    let recovery = self.hasRunningLinkApp
+                        ? "Close the running Link app and launch it again to reconnect."
+                        : "Check the runtime logs before restarting."
+                    self.errorMessage = "Link Home exited unexpectedly (status \(process.terminationStatus)). \(recovery)"
+                }
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            try? fileManager.removeItem(atPath: directory)
+            throw error
+        }
+        linkHome = LinkHomeSession(process: process, manifestPath: manifest.path, socketPath: socket)
+        return socket
+    }
+
     func launchApp(_ app: LauncherApp) {
         if isAppRunning(app) {
+            return
+        }
+        guard !linkLaunchBlocked else {
+            errorMessage = linkHomeBusy ? "Close the current Link app before launching another." : "Wait for Link Home to stop before launching an app."
             return
         }
 
@@ -2795,8 +3073,10 @@ final class HomeAppModel: ObservableObject {
             process.executableURL = URL(fileURLWithPath: app.executablePath)
             process.currentDirectoryURL = URL(fileURLWithPath: app.bundlePath).deletingLastPathComponent()
             process.arguments = try LauncherArguments.parse(launchArguments(for: app))
-            var environment = ProcessInfo.processInfo.environment
-            environment["XR_RUNTIME_JSON"] = manifestPath
+            var environment = launchEnvironment(manifestPath: manifestPath)
+            if usesLinkHome {
+                environment["OXRSYS_LINK_HOME_CLIENT"] = try ensureLinkHome(manifestPath: manifestPath)
+            }
             process.environment = environment
             process.standardOutput = outputPipe
             process.standardError = errorPipe
@@ -2805,7 +3085,8 @@ final class HomeAppModel: ObservableObject {
             errorPipe.fileHandleForReading.readabilityHandler = logHandler(for: appID)
             process.terminationHandler = { [weak self] process in
                 Task { @MainActor [weak self] in
-                    self?.finishLaunchedApp(appID: appID, status: process.terminationStatus)
+                    guard let self, self.launchedProcesses[appID] === process else { return }
+                    self.finishLaunchedApp(appID: appID, status: process.terminationStatus)
                 }
             }
 
@@ -2821,6 +3102,9 @@ final class HomeAppModel: ObservableObject {
             }
 
             activeLaunchedAppID = appID
+            if usesLinkEmulation {
+                launchedLinkApps.insert(appID)
+            }
             statusMessage = "Launched \(app.name)."
         } catch {
             errorMessage = "Failed to launch \(app.name): \(error.localizedDescription)"
@@ -2836,6 +3120,10 @@ final class HomeAppModel: ObservableObject {
     }
 
     func runAppInTerminal(_ app: LauncherApp) {
+        guard !terminalLaunchBlocked else {
+            errorMessage = "Terminal uses Direct mode. Close the Link app and stop Link Home first."
+            return
+        }
         do {
             let manifestPath = try runtimeManifestForLaunch()
             guard fileManager.fileExists(atPath: app.executablePath) else {
@@ -2847,6 +3135,8 @@ final class HomeAppModel: ObservableObject {
             try fileManager.createDirectory(at: scriptsDirectory, withIntermediateDirectories: true)
             let scriptURL = scriptsDirectory.appendingPathComponent("\(terminalSafeName(app.name)).command")
             let script = TerminalLaunchScriptBuilder.script(app: app, runtimeManifestPath: manifestPath, arguments: arguments)
+                .replacingOccurrences(of: "#!/bin/zsh\n", with: "#!/bin/zsh\nunset OXRSYS_LINK_HOME_HOST OXRSYS_LINK_HOME_CLIENT\n",
+                                      options: .anchored)
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
@@ -2967,7 +3257,16 @@ final class HomeAppModel: ObservableObject {
         }
     }
 
+    private func clearLinkActivity(for process: Process) {
+        guard runtimeActivity.processID == Int(process.processIdentifier) else { return }
+        runtimeActivity = .idle
+        resetRuntimeStatsHistory()
+    }
+
     private func finishLaunchedApp(appID: String, status: Int32) {
+        if launchedLinkApps.contains(appID), let process = launchedProcesses[appID] {
+            clearLinkActivity(for: process)
+        }
         cleanupLaunchState(for: appID)
         appendLog("\nProcess exited with code \(status).\n", for: appID)
     }
@@ -2980,6 +3279,8 @@ final class HomeAppModel: ObservableObject {
         }
         launchPipes[appID] = nil
         launchedProcesses[appID] = nil
+        launchedLinkApps.remove(appID)
+        stopInactiveLinkHome()
         if activeLaunchedAppID == appID {
             activeLaunchedAppID = launchedProcesses.first(where: { $0.value.isRunning })?.key
         }
@@ -3012,8 +3313,8 @@ final class HomeAppModel: ObservableObject {
                 guard !Task.isCancelled else { break }
                 self.refreshRuntimeStatus()
                 self.refreshRuntimeActivity()
-                self.refreshTransportHealth()
                 self.pollConfigChangesIfNeeded()
+                self.refreshTransportHealth()
             }
         }
     }

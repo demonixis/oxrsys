@@ -450,6 +450,32 @@ final class HomeLauncherTests: XCTestCase {
         try expect(merged.contains("anchors = true"), "Expected spatial anchor serialization")
     }
 
+    func testStreamingProtocolIsIndependentOfTransport() {
+        XCTAssertEqual(OXRSysServerConfig.parse(from: "[streaming]\ntransport = \"usb_adb\"").streamingProtocol, .oxrsys)
+        XCTAssertEqual(OXRSysServerConfig.parse(from: "[streaming]\nprotocol = \"unknown\"").streamingProtocol, .oxrsys)
+        for transport in StreamingTransportSetting.allCases {
+            let original = """
+            [general]
+            protocol = "foreign"
+            [streaming]
+            protocol = "link_emulation"
+            transport = "\(transport.rawValue)"
+            wifi_peer_to_peer = true
+            """
+            var parsed = OXRSysServerConfig.parse(from: original)
+            XCTAssertEqual(parsed.streamingProtocol, .linkEmulation)
+            XCTAssertEqual(parsed.transport, transport)
+            let merged = parsed.merged(into: original)
+            XCTAssertTrue(merged.contains("protocol = \"foreign\""))
+            XCTAssertEqual(OXRSysServerConfig.parse(from: merged), parsed)
+            parsed.streamingProtocol = .oxrsys
+            let restored = OXRSysServerConfig.parse(from: parsed.merged(into: merged))
+            XCTAssertEqual(restored.streamingProtocol, .oxrsys)
+            XCTAssertEqual(restored.transport, transport)
+            XCTAssertTrue(restored.wifiPeerToPeer)
+        }
+    }
+
     func testServerConfigMediumPlusFoveationRoundTrip() throws {
         let original = """
         [streaming]
@@ -1647,6 +1673,463 @@ final class HomeLauncherTests: XCTestCase {
             AbrModeSetting.full.displayName == "Adaptive Bitrate + Resolution (Quest USB ADB)",
             "Expected Adaptive Bitrate + Resolution label"
         )
+    }
+
+    func testLinkHomeModeIsGlobalAndDefaultsToDirect() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "link-session-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let config = root.appendingPathComponent("config.toml")
+        try "[streaming]\nprotocol = \"link_emulation\"\ntransport = \"usb_adb\"\n"
+            .write(to: config, atomically: true, encoding: .utf8)
+        func load() -> HomeAppModel {
+            HomeAppModel(defaults: defaults, configFilePath: config.path, startBackgroundTasks: false)
+        }
+        let model = load()
+        let original = try Data(contentsOf: config)
+        XCTAssertEqual(model.linkLaunchMode, .direct)
+        XCTAssertFalse(model.usesLinkHome)
+        model.setLinkLaunchMode(.home)
+        XCTAssertTrue(model.usesLinkHome)
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertEqual(try Data(contentsOf: config), original)
+        let restored = load()
+        XCTAssertEqual(restored.linkLaunchMode, .home)
+        XCTAssertEqual(restored.serverConfig.transport, .usbAdb)
+        restored.serverConfig.streamingProtocol = .oxrsys
+        XCTAssertFalse(restored.usesLinkHome)
+        restored.startLinkHome()
+        XCTAssertNil(restored.errorMessage)
+        XCTAssertFalse(restored.isLinkHomeRunning)
+        restored.setLinkLaunchMode(.direct)
+        XCTAssertEqual(load().linkLaunchMode, .direct)
+        defaults.set("unknown", forKey: "linkLaunchMode")
+        XCTAssertEqual(load().linkLaunchMode, .direct)
+    }
+
+    func testLinkHomeSupervisesOneGameAndRoutesPrivateSocket() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "link-session-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let runtime = root.appendingPathComponent("Runtime Folder")
+        let files = FileManager.default
+        try files.createDirectory(at: runtime, withIntermediateDirectories: false)
+        let manifest = runtime.appendingPathComponent("runtime.json")
+        try Data("{}".utf8).write(to: manifest)
+        let alias = root.appendingPathComponent("manifest.json")
+        try files.createSymbolicLink(at: alias, withDestinationURL: manifest)
+        let model = HomeAppModel(defaults: defaults, configFilePath: root.appendingPathComponent("config.toml").path,
+                                 startBackgroundTasks: false)
+        model.runtimeManifestPath = alias.path
+        model.serverConfig.streamingProtocol = .linkEmulation
+        let helper = runtime.appendingPathComponent("oxrsys-link-home")
+        let game = root.appendingPathComponent("game")
+        let hostReport = helper.appendingPathExtension("env")
+        let gameReport = game.appendingPathExtension("env")
+        let script = """
+        #!/bin/sh
+        trap 'exit 0' TERM
+        echo "$$" > "$0.pid"
+        printf '%s\\n' "$XR_RUNTIME_JSON" "${OXRSYS_LINK_HOME_HOST-unset}" "${OXRSYS_LINK_HOME_CLIENT-unset}" "$#" > "$0.tmp"
+        /bin/mv "$0.tmp" "$0.env"
+        while [ -e "$0" ]; do /bin/sleep 0.05; done
+        """
+        try makeExecutableScript(at: game, contents: script)
+        let app = LauncherApp(name: "First", bundleIdentifier: nil, bundlePath: root.appendingPathComponent("A.app").path,
+                              executablePath: game.path, kind: .custom, source: .manual, lastSeen: Date())
+        let other = LauncherApp(name: "Second", bundleIdentifier: nil, bundlePath: root.appendingPathComponent("B.app").path,
+                                executablePath: game.path, kind: .custom, source: .manual, lastSeen: Date())
+        model.launcherApps = [app, other]
+        defer {
+            model.stopApp(app)
+            model.stopApp(other)
+            model.stopLinkHome()
+        }
+        func report(_ url: URL) async throws -> [String] {
+            try await waitUntil("Expected child environment at \(url.path)") { files.fileExists(atPath: url.path) }
+            let result = try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map(String.init)
+            try files.removeItem(at: url)
+            return result
+        }
+        func publishActivity(_ executable: URL, name: String) throws {
+            let pid = try String(contentsOf: executable.appendingPathExtension("pid"), encoding: .utf8)
+            model.runtimeActivity = HomeRuntimeActivity(
+                state: .streaming, transport: .linkUsb, applicationName: name,
+                processID: try XCTUnwrap(Int(pid.trimmingCharacters(in: .whitespacesAndNewlines))),
+                linkPhase: .streaming
+            )
+        }
+
+        model.launchApp(app)
+        let direct = try await report(gameReport)
+        XCTAssertEqual(direct, [model.activeLaunchRuntimeManifestPath, "unset", "unset", "0"])
+        try publishActivity(game, name: "Direct runtime name")
+        XCTAssertEqual(model.currentProfileAppDisplayName, "Direct runtime name")
+        model.stopApp(app)
+        try await waitUntil("Direct game should exit") { !model.hasRunningLinkApp }
+        XCTAssertFalse(model.linkHomeBusy)
+        XCTAssertEqual(model.runtimeActivity, .idle)
+        model.setLinkLaunchMode(.home)
+        model.launchApp(app)
+        XCTAssertFalse(model.isAppRunning(app))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("oxrsys-link-home"))
+        model.errorMessage = nil
+        try makeExecutableScript(at: helper, contents: script)
+        model.launchApp(app)
+        let host = try await report(hostReport)
+        let socket = try XCTUnwrap(host.dropFirst().first)
+        XCTAssertEqual(host, [manifest.resolvingSymlinksInPath().path, socket, "unset", "0"])
+        XCTAssertTrue(socket.hasPrefix("/tmp/oxrsys-link-"))
+        XCTAssertTrue(socket.hasSuffix("/session.sock"))
+        XCTAssertLessThan(socket.utf8.count, 104)
+        let directory = (socket as NSString).deletingLastPathComponent
+        let attributes = try files.attributesOfItem(atPath: directory)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
+        let first = try await report(gameReport)
+        XCTAssertEqual(first, [model.activeLaunchRuntimeManifestPath, "unset", socket, "0"])
+        try publishActivity(helper, name: "OXRSys Home")
+        XCTAssertEqual(model.currentProfileAppDisplayName, app.name)
+        XCTAssertTrue(model.terminalLaunchBlocked)
+        model.launchApp(other)
+        XCTAssertFalse(model.isAppRunning(other))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.errorMessage = nil
+        model.stopApp(app)
+        try await waitUntil("First game should exit") { !model.hasRunningLinkApp }
+        XCTAssertTrue(model.isLinkHomeRunning)
+        XCTAssertFalse(model.linkHomeBusy)
+        XCTAssertFalse(model.linkLaunchBlocked)
+        XCTAssertEqual(model.currentProfileAppDisplayName, "OXRSys Home")
+        model.launchApp(other)
+        let second = try await report(gameReport)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(model.currentProfileAppDisplayName, other.name)
+        XCTAssertFalse(files.fileExists(atPath: hostReport.path))
+        model.setLinkLaunchMode(.direct)
+        XCTAssertTrue(model.isLinkHomeRunning)
+        XCTAssertFalse(model.isLinkHomeStopping)
+        XCTAssertTrue(model.linkLaunchBlocked)
+        model.stopApp(other)
+        try await waitUntil("Home should exit after the final game") { !model.terminalLaunchBlocked }
+        XCTAssertFalse(files.fileExists(atPath: directory))
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertEqual(model.runtimeActivity, .idle)
+        XCTAssertEqual(model.currentProfileAppDisplayName, "None")
+
+        model.setLinkLaunchMode(.home)
+        model.startLinkHome()
+        let restarted = try await report(hostReport)
+        XCTAssertNotEqual(restarted, host)
+        model.stopLinkHome()
+        model.startLinkHome()
+        try await waitUntil("Manual stop should win") { !model.terminalLaunchBlocked }
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertFalse(files.fileExists(atPath: hostReport.path))
+        XCTAssertNil(model.errorMessage)
+
+        model.launchApp(app)
+        _ = try await report(hostReport)
+        _ = try await report(gameReport)
+        try publishActivity(helper, name: "OXRSys Home")
+        try files.removeItem(at: helper) // The fake host exits, while the game stays open.
+        try await waitUntil("Unexpected exit during a game should be reported") { model.errorMessage != nil }
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the running Link app"))
+        XCTAssertTrue(model.isAppRunning(app))
+        XCTAssertEqual(model.currentProfileAppDisplayName, app.name)
+        XCTAssertEqual(model.runtimeActivity, .idle)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertTrue(model.linkLaunchBlocked)
+        model.stopApp(app)
+        try await waitUntil("Home should be available again after the game exits") { !model.linkHomeBusy }
+        XCTAssertEqual(model.currentProfileAppDisplayName, "None")
+    }
+
+    func testLinkHomeRespectsExternalUSBSessionAndUnexpectedHelperExit() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "link-session-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let manifest = root.appendingPathComponent("runtime.json")
+        try Data("{}".utf8).write(to: manifest)
+        let model = HomeAppModel(defaults: defaults, configFilePath: root.appendingPathComponent("config.toml").path,
+                                 startBackgroundTasks: false)
+        model.runtimeManifestPath = manifest.path
+        model.serverConfig.streamingProtocol = .linkEmulation
+        model.setLinkLaunchMode(.home)
+        let helper = root.appendingPathComponent("oxrsys-link-home")
+        try makeExecutableScript(at: helper, contents: "#!/bin/sh\nexec /bin/sleep 15\n")
+        defer { model.stopLinkHome() }
+        model.runtimeActivity.linkPhase = .ready
+        model.startLinkHome()
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertTrue(model.linkLaunchBlocked)
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.runtimeActivity = .idle
+        model.errorMessage = nil
+        model.startLinkHome()
+        XCTAssertTrue(model.isLinkHomeRunning)
+        model.serverConfig.streamingProtocol = .oxrsys
+        try await waitUntil("Leaving Link should release USB") { !model.terminalLaunchBlocked }
+        XCTAssertNil(model.errorMessage)
+        model.serverConfig.streamingProtocol = .linkEmulation
+        XCTAssertFalse(model.isLinkHomeRunning)
+
+        try makeExecutableScript(at: helper, contents: "#!/bin/sh\nexit 0\n")
+        model.startLinkHome()
+        try await waitUntil("Exit Link in the headset should stop the room normally") { !model.terminalLaunchBlocked }
+        XCTAssertEqual(model.statusMessage, "Link Home stopped.")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.linkLaunchBlocked)
+
+        try makeExecutableScript(at: helper, contents: "#!/bin/sh\necho \"$OXRSYS_LINK_HOME_HOST\" > \"$0.socket\"\nexit 29\n")
+        model.startLinkHome()
+        try await waitUntil("An unexpected helper exit should be visible") { model.errorMessage != nil }
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("29"))
+        let socket = try String(contentsOf: helper.appendingPathExtension("socket"), encoding: .utf8)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (socket as NSString).deletingLastPathComponent))
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertFalse(model.linkLaunchBlocked)
+    }
+
+    func testLinkEmulationSkipsTransportWorkAndKeepsOXRSysProfile() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let suiteName = "oxrsys-home-link-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(HomeAdbMode.custom.rawValue, forKey: "adbMode")
+        defaults.set(root.appendingPathComponent("missing-adb").path, forKey: "customAdbPath")
+        try """
+        [streaming]
+        protocol = "link_emulation"
+        transport = "usb_adb"
+        render_device = "quest2"
+        bitrate_mbps = 87
+        wifi_peer_to_peer = true
+        """.write(to: configURL, atomically: true, encoding: .utf8)
+        let model = HomeAppModel(defaults: defaults, configFilePath: configURL.path, startBackgroundTasks: false)
+        let savedProfile = model.profileStore
+        let networkProbe = DispatchSemaphore(value: 0)
+        model.networkProbeOperation = {
+            networkProbe.signal()
+            return (.unknown, false)
+        }
+        model.macNetworkAddressesOperation = { _ in [] }
+        model.avpHostAddressesOperation = { _ in [] }
+        model.passiveUsbProbeOperation = { [] }
+        model.configureUsbOnStartupIfNeeded()
+        model.refreshTransportHealth(force: true)
+        model.setMainTransportSelection(.wifi)
+        model.applyDetectedUsbState(adbDevices: [
+            QuestUsbDevice(serial: "LINK", state: "device", details: "product:eureka model:Quest_3 device:eureka")
+        ], adbStatus: .nativeServer)
+        XCTAssertTrue(model.allowedMainTransports.isEmpty)
+        XCTAssertFalse(model.isUsbSetupInProgress)
+        XCTAssertFalse(model.isUsbNetworkSetupInProgress)
+        XCTAssertEqual(model.activeHeadset, .quest2)
+        XCTAssertEqual(model.serverConfig.transport, .usbAdb)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertFalse(model.mainTransportReadiness.canConfigureUsb)
+        XCTAssertTrue(model.mainTransportReadiness.message.contains("launch Link"))
+        XCTAssertEqual(model.mainTransportReadiness.pillTitle, "Link USB · Experimental")
+        XCTAssertTrue(try XCTUnwrap(model.mainTransportReadiness.secondaryCaption).contains("remember this Mac"))
+        model.runtimeActivity = HomeRuntimeActivity(applicationName: "Godot", waitingForClient: true)
+        XCTAssertNil(model.runtimeGuidance)
+        model.runtimeActivity = try XCTUnwrap(HomeRuntimeActivity.parse(Data("""
+        {"state":"streaming", "transport":"link_usb", "device_type":"quest"}
+        """.utf8)))
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Streaming (Link USB)")
+        XCTAssertTrue(model.mainTransportReadiness.isReady)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(networkProbe.wait(timeout: .now()), .timedOut)
+        model.setStreamingProtocol(.oxrsys)
+        XCTAssertEqual(model.allowedMainTransports, [.wifi, .usbAdb, .usbNetwork])
+        XCTAssertEqual(model.mainTransportSelection, .usbAdb)
+        XCTAssertEqual(model.profileStore, savedProfile)
+        let restored = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        XCTAssertEqual(restored.streamingProtocol, .oxrsys)
+        XCTAssertEqual(restored.transport, .usbAdb)
+        XCTAssertEqual(restored.bitrateMbps, 87)
+        XCTAssertTrue(restored.wifiPeerToPeer)
+        try await waitForSemaphore(networkProbe, message: "Expected transport polling to resume")
+    }
+
+    func testLinkProgressTracksHeadsetApprovalAndFirstVideoFrame() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        try """
+        [streaming]
+        protocol = "link_emulation"
+        transport = "usb_ncm"
+        """.write(to: configURL, atomically: true, encoding: .utf8)
+        let suiteName = "oxrsys-home-link-progress-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = HomeAppModel(defaults: defaults, configFilePath: configURL.path, startBackgroundTasks: false)
+        let statusURL = root.appendingPathComponent("runtime_status.json")
+        func update(_ phase: String, streaming: Bool = false, error: String = "") throws {
+            try Data("""
+            {
+              "state": "\(streaming ? "streaming" : "idle")",
+              "transport": "\(streaming ? "link_usb" : "")",
+              "waiting_for_client": \(!streaming),
+              "process_id": \(ProcessInfo.processInfo.processIdentifier),
+              "link_phase": "\(phase)",
+              "last_disconnect_reason": "Previous session ended",
+              "last_error": "\(error)"
+            }
+            """.utf8).write(to: statusURL)
+            model.runtimeActivity = HomeRuntimeActivity.read(from: statusURL.path)
+        }
+
+        try update("waiting_usb")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Waiting for USB")
+        XCTAssertNotNil(model.mainTransportReadiness.secondaryCaption)
+        XCTAssertEqual(model.runtimeGuidance?.severity, .warning)
+        try update("handshake")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Connecting to Quest")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "None")
+        XCTAssertNil(model.mainTransportReadiness.secondaryCaption)
+        XCTAssertNil(model.runtimeGuidance)
+        try update("ready")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Quest detected")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "Quest")
+        XCTAssertEqual(model.runtimeActivity.deviceSymbolName, RuntimeDeviceType.quest.systemImageName)
+        XCTAssertEqual(model.mainTransportReadiness.message, "USB detected. If the wired PC appears in Quest Link, select it and press Launch.")
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        let hint = try XCTUnwrap(model.mainTransportReadiness.secondaryCaption)
+        XCTAssertTrue(hint.contains("If no PC appears"))
+        XCTAssertFalse(hint.contains("reconnect"))
+        XCTAssertNil(model.runtimeGuidance)
+        try update("disco")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "Quest")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Quest detected")
+        XCTAssertFalse(model.runtimeActivity.isStreamingVideo)
+        XCTAssertNil(model.runtimeGuidance)
+        let disco = model.mainTransportReadiness
+        XCTAssertFalse(disco.isReady)
+        XCTAssertEqual(disco.tone, .actionNeeded)
+        XCTAssertEqual(disco.pillTitle, "Video unavailable")
+        XCTAssertTrue(disco.message.contains("Quest detected over USB"))
+        XCTAssertFalse(disco.message.contains("Launch"))
+        let fallback = try XCTUnwrap(disco.secondaryCaption)
+        XCTAssertTrue(fallback.contains("USB ADB or USB Net"))
+        XCTAssertTrue(fallback.contains("OXRSys app on your Quest"))
+        XCTAssertFalse(fallback.contains("reconnect"))
+        XCTAssertTrue(model.usesLinkEmulation)
+        try update("disco_pairing")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Pairing Quest")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "Quest")
+        XCTAssertFalse(model.runtimeActivity.isStreamingVideo)
+        XCTAssertNil(model.runtimeGuidance)
+        let pairing = model.mainTransportReadiness
+        XCTAssertFalse(pairing.isReady)
+        XCTAssertEqual(pairing.tone, .configuring)
+        XCTAssertEqual(pairing.message, "Setting up Quest Link over USB.")
+        XCTAssertTrue(try XCTUnwrap(pairing.secondaryCaption).contains("OXRSys USB"))
+        XCTAssertTrue(try XCTUnwrap(pairing.secondaryCaption).contains("remember this Mac"))
+        try update("disco_connected")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "USB control connected")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "Quest")
+        XCTAssertEqual(model.runtimeActivity.deviceSymbolName, RuntimeDeviceType.quest.systemImageName)
+        XCTAssertFalse(model.runtimeActivity.isStreamingVideo)
+        XCTAssertNil(model.runtimeGuidance)
+        let connected = model.mainTransportReadiness
+        XCTAssertFalse(connected.isReady)
+        XCTAssertEqual(connected.pillTitle, "Video unavailable")
+        XCTAssertTrue(connected.message.contains("OXRSys is connected in Quest Link"))
+        XCTAssertTrue(connected.message.contains("not available yet"))
+        XCTAssertTrue(try XCTUnwrap(connected.secondaryCaption).contains("USB ADB or USB Net"))
+        try update("disco_connected", streaming: true)
+        XCTAssertFalse(model.runtimeActivity.isStreamingVideo)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        try update("disco_launching")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Video requested")
+        XCTAssertEqual(model.runtimeActivity.deviceDisplayName, "Quest")
+        XCTAssertFalse(model.runtimeActivity.isStreamingVideo)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertEqual(model.mainTransportReadiness.pillTitle, "Waiting for video")
+        XCTAssertTrue(model.mainTransportReadiness.message.contains("10 seconds"))
+        try update("disco", error: "Quest Link did not start video. Exit Link in the headset.")
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertTrue(try XCTUnwrap(model.runtimeGuidance).message.contains("Exit Link in the headset"))
+        try update("starting")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Starting Link")
+        XCTAssertNil(model.mainTransportReadiness.secondaryCaption)
+        try update("waiting_frame", streaming: true, error: "Encoder failed")
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Waiting for video")
+        XCTAssertEqual(model.runtimeGuidance?.message, "Runtime error: Encoder failed")
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertNil(model.mainTransportReadiness.secondaryCaption)
+        try update("streaming", streaming: true)
+        XCTAssertEqual(model.runtimeActivity.stateDisplayName, "Streaming (Link USB)")
+        XCTAssertTrue(model.mainTransportReadiness.isReady)
+        XCTAssertNil(model.runtimeGuidance)
+        XCTAssertNil(model.mainTransportReadiness.secondaryCaption)
+
+        model.runtimeActivity = HomeRuntimeActivity(state: .streaming, transport: .usbNcm)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        XCTAssertTrue(model.mainTransportReadiness.message.contains("Restart"))
+    }
+
+    func testLinkProgressIgnoresStaleOrUnrelatedRuntimeStatus() throws {
+        let stale = HomeRuntimeActivity.parse(Data("""
+        {"state":"idle","process_id":2147483647,"waiting_for_client":true,"link_phase":"ready"}
+        """.utf8), validateProcess: true)
+        XCTAssertEqual(stale, .idle)
+        for json in [
+            #"{"state":"idle","waiting_for_client":false,"link_phase":"ready"}"#,
+            #"{"state":"idle","waiting_for_client":true,"link_phase":"streaming"}"#,
+            #"{"state":"idle","waiting_for_client":true,"link_phase":"unknown"}"#,
+            #"{"state":"streaming","transport":"wifi","link_phase":"ready"}"#
+        ] {
+            let activity = try XCTUnwrap(HomeRuntimeActivity.parse(Data(json.utf8)))
+            XCTAssertNil(activity.linkPhase)
+        }
+    }
+
+    func testLinkEmulationRejectsPendingUsbNetworkSetup() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "oxrsys-home-link-ncm-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let model = HomeAppModel(defaults: defaults, configFilePath: configURL.path, startBackgroundTasks: false)
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        model.usbNetworkSetupOperation = { _, _ in
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+            defer { finished.signal() }
+            return (QuestUsbNetworkStatus(interfaceName: "en16", isReady: true, message: "USB network ready."), true)
+        }
+        model.setMainTransportSelection(.usbNetwork)
+        try await waitForSemaphore(entered, message: "Expected USB Net setup to begin")
+        model.setStreamingProtocol(.linkEmulation)
+        XCTAssertFalse(model.isUsbNetworkSetupInProgress)
+        XCTAssertTrue(model.mainTransportReadiness.secondaryCaption?.contains("reconnect") == true)
+        release.signal()
+        try await waitForSemaphore(finished, message: "Expected USB Net setup to finish")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(model.usbNetworkStatus.isReady)
+        XCTAssertFalse(model.mainTransportReadiness.isReady)
+        let saved = OXRSysServerConfig.parse(from: try String(contentsOf: configURL, encoding: .utf8))
+        XCTAssertEqual(saved.streamingProtocol, .linkEmulation)
+        XCTAssertEqual(saved.transport, .usbNcm)
+        model.loadConfigFromDisk()
+        model.configureUsbOnStartupIfNeeded()
+        XCTAssertTrue(model.usesLinkEmulation)
+        XCTAssertFalse(model.isUsbNetworkSetupInProgress)
     }
 
     func testUsbNetworkSetupRejectsStaleResultsOnTransportChangeAndReset() async throws {

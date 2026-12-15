@@ -479,6 +479,49 @@ enum RuntimeActivityTransport: String {
     case usbAdb = "usb_adb"
     case usbNcm = "usb_ncm"
     case avpUsb = "avp_usb"
+    case linkUsb = "link_usb"
+}
+
+enum RuntimeLinkPhase: String {
+    case waitingUsb = "waiting_usb"
+    case handshake
+    case ready
+    case disco
+    case discoPairing = "disco_pairing"
+    case discoConnected = "disco_connected"
+    case discoLaunching = "disco_launching"
+    case starting
+    case waitingFrame = "waiting_frame"
+    case streaming
+
+    var displayName: String {
+        switch self {
+        case .waitingUsb: return "Waiting for USB"
+        case .handshake: return "Connecting to Quest"
+        case .ready, .disco: return "Quest detected"
+        case .discoPairing: return "Pairing Quest"
+        case .discoConnected: return "USB control connected"
+        case .discoLaunching: return "Video requested"
+        case .starting: return "Starting Link"
+        case .waitingFrame: return "Waiting for video"
+        case .streaming: return "Streaming (Link USB)"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .waitingUsb: return "Connect your Quest by USB and wake the headset."
+        case .handshake: return "USB detected. Waiting for the headset to respond."
+        case .ready: return "USB detected. If the wired PC appears in Quest Link, select it and press Launch."
+        case .disco: return "Quest detected over USB. The Link control session ended before video started."
+        case .discoPairing: return "Setting up Quest Link over USB."
+        case .discoConnected: return "OXRSys is connected in Quest Link. Video streaming with this version of Link is not available yet."
+        case .discoLaunching: return "Your Quest requested video. Link will disconnect if video does not start within 10 seconds."
+        case .starting: return "The headset accepted Link. Setting up video over USB."
+        case .waitingFrame: return "Link is connected. Waiting for the first video frame."
+        case .streaming: return "Sending video to your Quest over USB."
+        }
+    }
 }
 
 nonisolated enum RuntimeDeviceType: String, Sendable {
@@ -740,6 +783,7 @@ struct HomeRuntimeActivity: Equatable {
     var streamingStats: HomeRuntimeStreamingStats?
     // Connection diagnostics; older runtimes omit them.
     var waitingForClient = false
+    var linkPhase: RuntimeLinkPhase?
     var lastRefusedClient: String?
     var lastDisconnectReason: String?
     var lastError: String?
@@ -750,8 +794,8 @@ struct HomeRuntimeActivity: Equatable {
 
     /// What the user should do next to get a headset streaming, or nil when nothing is needed.
     /// `hasLaunchedApp` covers a Home-launched app before the runtime has written its status.
-    func guidance(hasLaunchedApp: Bool) -> HomeRuntimeGuidance? {
-        if state == .streaming {
+    func guidance(hasLaunchedApp: Bool, usingLinkEmulation: Bool = false) -> HomeRuntimeGuidance? {
+        if isStreamingVideo {
             guard let lastRefusedClient else {
                 return nil
             }
@@ -760,7 +804,7 @@ struct HomeRuntimeActivity: Equatable {
                 message: "Refused \(lastRefusedClient): already streaming to another headset."
             )
         }
-        if localNetworkError != nil {
+        if !usingLinkEmulation && localNetworkError != nil {
             return HomeRuntimeGuidance(
                 severity: .error,
                 message: "macOS blocked local network access for \(applicationName ?? "the OpenXR app"). Allow it in System Settings › Privacy & Security › Local Network."
@@ -770,6 +814,14 @@ struct HomeRuntimeActivity: Equatable {
             return HomeRuntimeGuidance(severity: .error, message: "Runtime error: \(lastError)")
         }
         if waitingForClient {
+            if usingLinkEmulation {
+                guard linkPhase == nil || linkPhase == .waitingUsb,
+                      let lastDisconnectReason else { return nil }
+                return HomeRuntimeGuidance(
+                    severity: .warning,
+                    message: "Quest disconnected (\(lastDisconnectReason)). Reconnect the cable and launch Link again."
+                )
+            }
             guard let lastDisconnectReason else {
                 return HomeRuntimeGuidance(
                     severity: .info,
@@ -781,7 +833,7 @@ struct HomeRuntimeActivity: Equatable {
                 message: "Headset disconnected: \(lastDisconnectReason). Waiting for headset. Open OXRSys on the headset."
             )
         }
-        if applicationName == nil && !hasLaunchedApp {
+        if !usingLinkEmulation && applicationName == nil && !hasLaunchedApp {
             return HomeRuntimeGuidance(
                 severity: .info,
                 message: "No OpenXR app is running. Start one to stream."
@@ -803,7 +855,13 @@ struct HomeRuntimeActivity: Equatable {
         peerToPeerInterfaceName != nil
     }
 
+    // Link negotiates an encoder before the first frame is written to USB.
+    var isStreamingVideo: Bool {
+        state == .streaming && (linkPhase == nil || linkPhase == .streaming)
+    }
+
     var stateDisplayName: String {
+        if let linkPhase { return linkPhase.displayName }
         switch (state, transport) {
         case (.streaming, .wifi):
             return isPeerToPeerConnected ? "Streaming (WiFi · AWDL)" : "Streaming (WiFi)"
@@ -813,6 +871,8 @@ struct HomeRuntimeActivity: Equatable {
             return "Streaming (USB Network)"
         case (.streaming, .avpUsb):
             return "Streaming (AVP USB)"
+        case (.streaming, .linkUsb):
+            return RuntimeLinkPhase.streaming.displayName
         case (.streaming, _):
             return "Streaming"
         case (.idle, _):
@@ -820,9 +880,16 @@ struct HomeRuntimeActivity: Equatable {
         }
     }
 
+    // The Link handshake or DISCO greeting confirms a Quest before streaming starts.
+    private var hasLinkedQuest: Bool {
+        linkPhase == .ready || linkPhase == .disco || linkPhase == .discoPairing
+            || linkPhase == .discoConnected || linkPhase == .discoLaunching
+            || linkPhase == .starting || linkPhase == .waitingFrame
+    }
+
     var deviceDisplayName: String {
         guard state == .streaming else {
-            return "None"
+            return hasLinkedQuest ? RuntimeDeviceType.quest.displayName : "None"
         }
         let baseName = deviceType?.displayName ?? "Unknown"
         guard let trimmedClientName = clientName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -840,7 +907,7 @@ struct HomeRuntimeActivity: Equatable {
 
     var deviceSymbolName: String {
         guard state == .streaming else {
-            return "view.3d"
+            return hasLinkedQuest ? RuntimeDeviceType.quest.systemImageName : "view.3d"
         }
         return deviceType?.systemImageName ?? "view.3d"
     }
@@ -869,6 +936,10 @@ struct HomeRuntimeActivity: Equatable {
             .flatMap(RuntimeActivityTransport.init(rawValue:))
         let deviceType = stringValue(object["device_type"])
             .flatMap(RuntimeDeviceType.init(rawValue:))
+        let waitingForClient = object["waiting_for_client"] as? Bool ?? false
+        let linkPhase = stringValue(object["link_phase"]).flatMap(RuntimeLinkPhase.init(rawValue:))
+        let linkActive = state == .streaming && transport == .linkUsb
+        let linkPending = state == .idle && waitingForClient && transport == nil && linkPhase != .streaming
 
         return HomeRuntimeActivity(
             state: state,
@@ -880,7 +951,8 @@ struct HomeRuntimeActivity: Equatable {
             updatedAtUnixMilliseconds: int64Value(object["updated_at_unix_ms"]),
             streamingStats: state == .streaming ?
                 HomeRuntimeStreamingStats.parse(object["streaming_stats"]) : nil,
-            waitingForClient: object["waiting_for_client"] as? Bool ?? false,
+            waitingForClient: waitingForClient,
+            linkPhase: linkActive || linkPending ? linkPhase : nil,
             lastRefusedClient: nonEmptyStringValue(object["last_refused_client"]),
             lastDisconnectReason: nonEmptyStringValue(object["last_disconnect_reason"]),
             lastError: nonEmptyStringValue(object["last_error"]),

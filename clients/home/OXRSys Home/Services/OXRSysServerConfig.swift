@@ -2,6 +2,11 @@
 
 import Foundation
 
+nonisolated enum StreamingProtocolSetting: String, Sendable {
+    case oxrsys
+    case linkEmulation = "link_emulation"
+}
+
 nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     static let minBitrateMbps = 1
     static let maxBitrateMbps = 200
@@ -28,6 +33,7 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     var sendPacingKeyframeMs = 0.0
     var encoderHelper: EncoderHelperSetting = .auto
     var encoderHelperPath = ""
+    var streamingProtocol: StreamingProtocolSetting = .oxrsys
     var transport: StreamingTransportSetting = .wifi
     var wifiPeerToPeer = false
     var foveatedEncodingPreset: FoveationPresetSetting = .off
@@ -115,7 +121,10 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
     # Optional path to oxrsys-encoder-helper (empty = next to runtime dylib).
     encoder_helper_path = ""
 
-    # Streaming transport: "wifi", "usb_adb", or "usb_ncm".
+    # Link Emulation uses the Quest's built-in USB Link mode.
+    protocol = "oxrsys"
+
+    # OXRSys transport: "wifi", "usb_adb", or "usb_ncm".
     # "wifi" uses Wi-Fi only; "usb_adb" enables USB ADB reverse with Wi-Fi fallback;
     # "usb_ncm" enables USB Network (CDC-NCM) with USB ADB and Wi-Fi fallback.
     transport = "wifi"
@@ -273,6 +282,10 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
         if let value = stringValue("encoder_helper_path", in: text) {
             config.encoderHelperPath = value
         }
+        if let value = stringValue("protocol", in: text, section: "streaming"),
+           let setting = StreamingProtocolSetting(rawValue: value) {
+            config.streamingProtocol = setting
+        }
         if let value = stringValue("transport", in: text), let transport = StreamingTransportSetting(rawValue: value) {
             config.transport = transport
         }
@@ -368,6 +381,7 @@ nonisolated struct OXRSysServerConfig: Equatable, Sendable {
                 ("send_pacing_keyframe_ms", decimalString(min(max(normalized.sendPacingKeyframeMs, 0.0), 20.0))),
                 ("encoder_helper", "\"\(normalized.encoderHelper.rawValue)\""),
                 ("encoder_helper_path", "\"\(normalized.encoderHelperPath)\""),
+                ("protocol", "\"\(normalized.streamingProtocol.rawValue)\""),
                 ("transport", "\"\(normalized.transport.rawValue)\""),
                 ("wifi_peer_to_peer", boolString(normalized.wifiPeerToPeer)),
                 ("foveated_encoding_preset", "\"\(normalized.foveatedEncodingPreset.rawValue)\""),
@@ -437,7 +451,16 @@ nonisolated private func doubleValue(_ key: String, in text: String) -> Double? 
     return Double(strippingInlineComment(raw))
 }
 
-nonisolated private func stringValue(_ key: String, in text: String) -> String? {
+nonisolated private func stringValue(_ key: String, in text: String, section: String? = nil) -> String? {
+    if let section {
+        let lines = text.components(separatedBy: .newlines)
+        guard let start = lines.firstIndex(where: { strippingInlineComment($0) == "[\(section)]" }) else {
+            return nil
+        }
+        let body = lines[(start + 1)...].prefix { !isSectionHeader(strippingInlineComment($0)) }
+        guard let line = body.first(where: { matchesKey(key, line: $0) }) else { return nil }
+        return stringValue(key, in: line)
+    }
     guard let value = rawValue(key, in: text) else {
         return nil
     }

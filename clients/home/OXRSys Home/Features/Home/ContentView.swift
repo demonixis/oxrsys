@@ -36,9 +36,11 @@ struct ContentView: View {
                     .padding(.bottom, 4)
             }
 
-            macAddressesRow
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
+            if !model.usesLinkEmulation {
+                macAddressesRow
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+            }
 
             TabView(selection: $model.selectedTab) {
                 appsTab
@@ -170,8 +172,8 @@ struct ContentView: View {
                 RuntimeStatusItem(
                     title: "State",
                     value: model.runtimeActivity.stateDisplayName,
-                    systemImage: model.runtimeActivity.state == .streaming ? "dot.radiowaves.left.and.right" : "pause.circle",
-                    color: model.runtimeActivity.state == .streaming ? .green : .secondary
+                    systemImage: model.runtimeActivity.isStreamingVideo ? "dot.radiowaves.left.and.right" : "pause.circle",
+                    color: model.runtimeActivity.isStreamingVideo ? .green : .secondary
                 )
                 Divider()
                     .frame(height: 28)
@@ -190,7 +192,7 @@ struct ContentView: View {
                     color: model.currentProfileAppDisplayName == "None" ? .secondary : .accentColor
                 )
                 Spacer(minLength: 8)
-                transportSelectionPicker
+                connectionPickers
             }
 
             Divider()
@@ -286,6 +288,50 @@ struct ContentView: View {
         }
     }
 
+    private var connectionPickers: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Picker("Protocol", selection: Binding(
+                get: { model.serverConfig.streamingProtocol },
+                set: { setting in
+                    deferModelUpdate { model.setStreamingProtocol(setting) }
+                }
+            )) {
+                Text("OXRSys").tag(StreamingProtocolSetting.oxrsys)
+                Text("Link Emulation").tag(StreamingProtocolSetting.linkEmulation)
+            }
+            .help("Link Emulation uses the built-in Quest Link client over USB. Video has been verified on Quest 1 only.")
+
+            if !model.usesLinkEmulation {
+                transportSelectionPicker
+            } else if model.usesLinkHome {
+                linkHomeControl
+            }
+        }
+        .pickerStyle(.segmented)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var linkHomeControl: some View {
+        HStack(spacing: 8) {
+            Text(model.isLinkHomeStopping ? "Stopping…" : model.isLinkHomeRunning ? "Home running" : "Home stopped")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                if model.isLinkHomeRunning {
+                    model.stopLinkHome()
+                } else {
+                    model.startLinkHome()
+                }
+            } label: {
+                Label(model.isLinkHomeRunning ? "Stop Link Home" : "Start Link Home",
+                      systemImage: model.isLinkHomeRunning ? "stop.fill" : "house")
+            }
+            .disabled(model.isLinkHomeStopping || model.linkHomeBusy)
+            .help(model.linkHomeBusy ? "Close the Link app before changing the Home session." :
+                    "Start or stop the USB waiting environment on this Mac.")
+        }
+    }
+
     private var transportSelectionPicker: some View {
         Picker("Transport", selection: Binding(
             get: { model.mainTransportSelection },
@@ -303,16 +349,14 @@ struct ContentView: View {
                 Text(transport.displayName).tag(transport)
             }
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .fixedSize(horizontal: true, vertical: false)
         .help("Select streaming transport. USB modes include built-in Wi-Fi fallback and automatic USB reconnection.")
     }
 
     private var transportHealthRow: some View {
         let readiness = model.mainTransportReadiness
+        let isAvpUsb = !model.usesLinkEmulation && model.mainTransportSelection == .avpUsb
         return HStack(spacing: 8) {
-            if model.mainTransportSelection == .avpUsb {
+            if isAvpUsb {
                 avpUsbStatusPills(readiness: readiness)
             } else {
                 StatusPill(
@@ -325,7 +369,7 @@ struct ContentView: View {
                 Text(readiness.message)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.tail)
                 if let secondaryCaption = readiness.secondaryCaption {
                     Text(secondaryCaption)
@@ -337,7 +381,7 @@ struct ContentView: View {
 
             Spacer(minLength: 8)
 
-            if model.mainTransportSelection == .avpUsb {
+            if isAvpUsb {
                 TextField("Vision Pro IP", text: Binding(
                     get: { model.avpUsbLink.hostAddress },
                     set: { model.setAvpUsbHostAddress($0) }
@@ -517,17 +561,54 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Global Settings")
                         .font(.headline)
-                    Text("Host-wide OpenXR runtime registration, logging, diagnostics, and USB/ADB tools shared across all headsets.")
+                    Text("Host-wide OpenXR runtime registration, logging and diagnostics.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 openXRRuntimeSection
+                if model.usesLinkEmulation {
+                    linkSessionSection
+                }
                 loggingDiagnosticsSection
-                usbAdbHostToolsSection
+                if !model.usesLinkEmulation {
+                    usbAdbHostToolsSection
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 14)
+        }
+    }
+
+    private var linkSessionSection: some View {
+        GroupBox("Link Emulation") {
+            VStack(alignment: .leading, spacing: 10) {
+                Picker("Session", selection: Binding(
+                    get: { model.linkLaunchMode },
+                    set: { mode in deferModelUpdate { model.setLinkLaunchMode(mode) } }
+                )) {
+                    Text("Direct").tag(LinkLaunchMode.direct)
+                    Text("Home").tag(LinkLaunchMode.home)
+                }
+                .pickerStyle(.segmented)
+                .fixedSize()
+                Text(model.usesLinkHome
+                     ? "Keep a USB session open between apps. Link Home starts with OXRSys Home or when you launch an app. Only one Link app can run at a time."
+                     : "Each app opens its own USB session. Closing the app ends the session.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if model.usesLinkHome {
+                    linkHomeControl
+                    Text("To launch in Terminal, stop Link Home first.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("USB video has been verified on Quest 1 only. Passthrough is unavailable in Link Emulation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
         }
     }
 
@@ -579,11 +660,13 @@ struct ContentView: View {
         GroupBox("Logging & Diagnostics") {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("Write server log file", isOn: globalBinding(\.fileLogging))
-                VStack(alignment: .leading, spacing: 4) {
-                    Toggle("Capture Quest logcat", isOn: globalBinding(\.questLogcat))
-                    Text("Requires adb in PATH and a connected Android/Quest headset.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if !model.usesLinkEmulation {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Capture Quest logcat", isOn: globalBinding(\.questLogcat))
+                        Text("Requires adb in PATH and a connected Android/Quest headset.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Divider()
@@ -722,8 +805,10 @@ struct ContentView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headsetProfileCard
-                headsetSimpleSection
-                headsetAdvancedSection
+                if !model.usesLinkEmulation {
+                    headsetSimpleSection
+                    headsetAdvancedSection
+                }
 
                 HStack {
                     Button("Reload From Disk") {
@@ -748,7 +833,7 @@ struct ContentView: View {
         return GroupBox("Headset Profile") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 10) {
-                    Picker("Headset", selection: Binding(
+                    Picker(model.usesLinkEmulation ? "Render preset" : "Headset", selection: Binding(
                         get: { model.activeHeadset },
                         set: { headset in
                             guard headset != model.activeHeadset else { return }
@@ -762,7 +847,9 @@ struct ContentView: View {
                         }
                     }
 
-                    headsetDetectionBadges
+                    if !model.usesLinkEmulation {
+                        headsetDetectionBadges
+                    }
                 }
 
                 if model.activeHeadset == .custom {
@@ -775,16 +862,22 @@ struct ContentView: View {
 
                 Divider()
 
-                HStack(spacing: 10) {
-                    Label(model.activeProfileSummary, systemImage: "slider.horizontal.3")
-                        .font(.subheadline)
+                if model.usesLinkEmulation {
+                    Label("On supported Quest Link versions, USB streaming uses 72 Hz and 8-bit video up to 32 Mbps. The runtime adjusts the encoded size automatically.", systemImage: "cable.connector")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Reset Profile") {
-                        model.resetActiveHeadsetProfile()
+                } else {
+                    HStack(spacing: 10) {
+                        Label(model.activeProfileSummary, systemImage: "slider.horizontal.3")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reset Profile") {
+                            model.resetActiveHeadsetProfile()
+                        }
+                        .disabled(!model.isActiveProfileCustomized)
+                        .help("Reset only the active headset and transport profile to its built-in preset.")
                     }
-                    .disabled(!model.isActiveProfileCustomized)
-                    .help("Reset only the active headset and transport profile to its built-in preset.")
                 }
 
                 if let mismatch = model.streamingHeadsetMismatch {
@@ -1611,7 +1704,8 @@ private struct LauncherAppCard: View {
                 } label: {
                     Label("Launch", systemImage: "play.fill")
                 }
-                .disabled(model.isAppRunning(app))
+                .disabled(model.isAppRunning(app) || model.linkLaunchBlocked)
+                .help(model.linkLaunchBlocked ? "Wait for the current Link session to close." : "Launch")
 
                 Button {
                     model.stopApp(app)
@@ -1625,6 +1719,10 @@ private struct LauncherAppCard: View {
                 } label: {
                     Label("Terminal", systemImage: "terminal")
                 }
+                .disabled(model.terminalLaunchBlocked)
+                .help(model.usesLinkHome || model.terminalLaunchBlocked
+                      ? "Terminal uses Direct mode. Close the Link app and stop Link Home first."
+                      : "Open in Terminal")
 
                 Spacer()
 
