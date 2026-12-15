@@ -380,13 +380,18 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     bool hasLegacyMixedRealityMode = false;
     bool legacyPassthroughEnabled = false;
     bool legacyAppAlphaBlendPassthrough = false;
+    bool inStreaming = false;
     while (std::getline(input, line))
     {
         line = Trim(line);
 
-        // Skip empty lines, comments, section headers
-        if (line.empty() || line[0] == '#' || line[0] == '[')
+        if (line.empty() || line[0] == '#')
         {
+            continue;
+        }
+        if (line[0] == '[')
+        {
+            inStreaming = Trim(line.substr(0, line.find('#'))) == "[streaming]";
             continue;
         }
 
@@ -553,6 +558,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
         {
             values.encoderHelperPath = ParseString(value);
         }
+        else if (inStreaming && key == "protocol")
+        {
+            values.linkEmulation = ParseString(value.substr(0, value.find('#'))) == "link_emulation";
+        }
         else if (key == "transport")
         {
             value = ParseString(value);
@@ -677,6 +686,14 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults)
     if (!IsValidStreamingTransport(values.streamingTransport))
     {
         values.streamingTransport = "wifi";
+    }
+    if (values.linkEmulation)
+    {
+        // Keep the user's OXRSys settings on disk. A Link session never uses
+        // ADB or the Android client's packed-alpha compositor.
+        values.questLogcat = false;
+        values.passthroughEnabled = false;
+        values.appAlphaBlendPassthrough = false;
     }
     values.customRenderWidth = NormalizeCustomRenderDimension(values.customRenderWidth);
     values.customRenderHeight = NormalizeCustomRenderDimension(values.customRenderHeight);

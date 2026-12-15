@@ -82,6 +82,7 @@ public:
         return false;
     }
     bool SupportsPassthroughBlendMode() const { return passthroughBlendModeEnabled_; }
+    bool UsesLinkEmulation() const { return linkEmulation_; }
     void MarkMetalGraphicsRequirementsQueried();
     bool HasQueriedMetalGraphicsRequirements() const;
     void MarkVulkanGraphicsRequirementsQueried();
@@ -123,6 +124,7 @@ private:
     XrVersion apiVersion_ = XR_CURRENT_API_VERSION;
     std::vector<std::string> enabledExtensions_;
     bool passthroughBlendModeEnabled_ = false;
+    bool linkEmulation_ = false;
 
     std::mutex eventMutex_;
     std::deque<XrEventDataBuffer> eventQueue_;

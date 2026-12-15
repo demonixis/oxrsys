@@ -11,6 +11,9 @@
 runtime_enabled = true
 
 [streaming]
+# "oxrsys" uses the transport below. Experimental "link_emulation" uses only wired Quest Link.
+protocol = "oxrsys"
+
 # Video encoding bitrate in Mbps. Lower = less latency but more artifacts.
 # Try 20-30 for lower latency, 50+ for quality.
 bitrate_mbps = 50

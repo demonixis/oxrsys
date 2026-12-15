@@ -13,6 +13,7 @@
 #include "InputManager.h"
 #include "RuntimePlatform.h"
 #include "StreamingServer.h"
+#include "LinkServer.h"
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <atomic>
@@ -262,7 +263,7 @@ XrResult Session::BeginSession(const XrSessionBeginInfo* beginInfo)
 
     running_ = true;
 
-    // Start streaming server (broadcasts on LAN, waits for headset connection)
+    // Start only the protocol selected for this instance.
     StartStreamingIfNeeded();
 
     spdlog::info("OXRSys: Session begun");
@@ -284,7 +285,7 @@ XrResult Session::EndSession()
 
     // Stop streaming so it can be restarted on next BeginSession. Frame and space calls may still
     // be running on other threads: take the server away from them first, then stop it here.
-    std::unique_ptr<StreamingServer> streamingServer;
+    std::unique_ptr<StreamingBackend> streamingServer;
     {
         std::unique_lock streamingLock(streamingServerMutex_);
         streamingServer = std::move(streamingServer_);
@@ -373,7 +374,7 @@ XrResult Session::Shutdown()
         inputManager_->SetTrackingReceiver(nullptr);
     }
 
-    std::unique_ptr<StreamingServer> streamingServer;
+    std::unique_ptr<StreamingBackend> streamingServer;
     {
         std::unique_lock streamingLock(streamingServerMutex_);
         streamingServer = std::move(streamingServer_);
@@ -1546,7 +1547,17 @@ void Session::StartStreamingIfNeeded()
         return;
     }
 
-    auto streamingServer = std::make_unique<StreamingServer>();
+    std::unique_ptr<StreamingBackend> streamingServer;
+    if (instance_->UsesLinkEmulation())
+    {
+        using oxrsys::link::LinkServer;
+        if (const char* path = std::getenv("OXRSYS_LINK_HOME_CLIENT"))
+            streamingServer = std::make_unique<LinkServer>(LinkServer::Role::Game, path);
+        else
+            streamingServer = std::make_unique<LinkServer>();
+    }
+    else
+        streamingServer = std::make_unique<StreamingServer>();
     streamingServer->SetGraphicsContext(graphicsContext_);
 
     // Per-eye render resolution for the configured render_device — this must match the

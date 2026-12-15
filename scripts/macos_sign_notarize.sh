@@ -20,6 +20,7 @@ HOME_ENTITLEMENTS="${DEFAULT_HOME_ENTITLEMENTS}"
 RUNTIME_DIR=""
 RUNTIME_DYLIB=""
 RUNTIME_HELPER=""
+RUNTIME_LINK_HOME=""
 RUNTIME_MANIFEST=""
 RUNTIME_CONFIG=""
 ARCHIVE_DIR="${DEFAULT_ARCHIVE_DIR}"
@@ -44,11 +45,12 @@ usage() {
 Usage:
   ${SCRIPT_NAME} [options]
 
-Signs the macOS runtime dylib, its encoder helper and OXRSys Home app, then creates a single zip archive containing:
+Signs the macOS runtime, encoder helper, Link Home and OXRSys Home app, then creates a single zip archive containing:
   OXRSys-macOS/
     OXRSys Home.app
     runtime/liboxrsys-runtime.dylib
     runtime/oxrsys-encoder-helper
+    runtime/oxrsys-link-home
     runtime/oxrsys-runtime.json
     runtime/oxrsys-runtime.toml
 
@@ -262,6 +264,7 @@ apply_defaults() {
     if [[ -z "${RUNTIME_HELPER}" ]]; then
         RUNTIME_HELPER="${RUNTIME_DIR}/oxrsys-encoder-helper"
     fi
+    RUNTIME_LINK_HOME="${RUNTIME_DIR}/oxrsys-link-home"
     if [[ -z "${RUNTIME_MANIFEST}" ]]; then
         RUNTIME_MANIFEST="${RUNTIME_DIR}/oxrsys-runtime.json"
     fi
@@ -350,11 +353,13 @@ validate_inputs() {
     [[ -f "${RUNTIME_DYLIB}" ]] || fail "Runtime dylib not found: ${RUNTIME_DYLIB}"
     [[ -f "${RUNTIME_MANIFEST}" ]] || fail "Runtime manifest not found: ${RUNTIME_MANIFEST}"
     [[ -x "${RUNTIME_HELPER}" ]] || fail "Encoder helper not found: ${RUNTIME_HELPER}"
+    [[ -x "${RUNTIME_LINK_HOME}" ]] || fail "Link Home executable not found: ${RUNTIME_LINK_HOME}"
     [[ -d "${HOME_APP}" ]] || fail "Home app not found: ${HOME_APP}"
     [[ -f "$(home_executable_path)" ]] || fail "Home executable not found: $(home_executable_path)"
 
     validate_binary_architectures "${RUNTIME_DYLIB}" "Runtime dylib"
     validate_helper_architecture "${RUNTIME_HELPER}"
+    validate_binary_architectures "${RUNTIME_LINK_HOME}" "Link Home executable"
     validate_binary_architectures "$(home_executable_path)" "Home executable"
 
     if [[ -n "${HOME_ENTITLEMENTS}" && ! -f "${HOME_ENTITLEMENTS}" ]]; then
@@ -445,19 +450,18 @@ sign_runtime() {
 
     run /usr/bin/codesign --verify --strict --verbose=2 "${RUNTIME_DYLIB}"
 
-    # The helper is a separate executable the runtime spawns, so notarization
-    # needs it signed with the hardened runtime like everything else shipped.
-    echo "Signing encoder helper:"
-    echo "  ${RUNTIME_HELPER}"
-
-    run /usr/bin/codesign \
-        --force \
-        --timestamp \
-        --options runtime \
-        --sign "${SIGN_IDENTITY}" \
-        "${RUNTIME_HELPER}"
-
-    run /usr/bin/codesign --verify --strict --verbose=2 "${RUNTIME_HELPER}"
+    # Both standalone executables need their own hardened runtime signatures.
+    local executable
+    for executable in "${RUNTIME_HELPER}" "${RUNTIME_LINK_HOME}"; do
+        echo "Signing ${executable}"
+        run /usr/bin/codesign \
+            --force \
+            --timestamp \
+            --options runtime \
+            --sign "${SIGN_IDENTITY}" \
+            "${executable}"
+        run /usr/bin/codesign --verify --strict --verbose=2 "${executable}"
+    done
 }
 
 sign_home() {
@@ -510,6 +514,10 @@ create_archive() {
     run /usr/bin/ditto "${RUNTIME_DYLIB}" "${package_runtime_dir}/$(basename "${RUNTIME_DYLIB}")"
     # Beside the dylib, under the name the runtime looks for by default.
     run /usr/bin/ditto "${RUNTIME_HELPER}" "${package_runtime_dir}/oxrsys-encoder-helper"
+    run /usr/bin/ditto "${RUNTIME_LINK_HOME}" "${package_runtime_dir}/oxrsys-link-home"
+    for notice in QuestBridge-LICENSE QuestBridge-NOTICE; do
+        run /usr/bin/ditto "${RUNTIME_DIR}/${notice}" "${package_runtime_dir}/${notice}"
+    done
 
     local packaged_manifest="${package_runtime_dir}/$(basename "${RUNTIME_MANIFEST}")"
     run /usr/bin/ditto "${RUNTIME_MANIFEST}" "${packaged_manifest}"

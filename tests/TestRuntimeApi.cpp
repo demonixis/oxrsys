@@ -28,6 +28,10 @@
 #include <vector>
 
 #include <arpa/inet.h>
+#include <CoreFoundation/CFNumber.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/usb/IOUSBLib.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <poll.h>
@@ -5305,4 +5309,119 @@ TEST_CASE("Streaming transport modes expose expected Wi-Fi and USB ADB failover 
         tcpPeer.Disconnect();
         CHECK(tcpPeer.WaitForDisconnect());
     }
+}
+
+// Explicit manual gate only. Requires the connected USB Quest and allows
+// it to remember this Mac. Reuse the same isolated HOME for repeat runs.
+TEST_CASE("A physical USB Quest confirms the Link control session without video",
+          "[.quest-usb-control]")
+{
+    RuntimeConfigRestore restoreConfig;
+    const auto path = RuntimeConfigPath();
+    std::filesystem::create_directories(path.parent_path());
+    {
+        std::ofstream file(path);
+        file << "[streaming]\nprotocol = \"link_emulation\"\n[logging]\nfile_logging = false\n";
+        REQUIRE(file.good());
+    }
+
+    RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto confirmed = std::chrono::steady_clock::time_point{};
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        PumpTrackingFrame(context.session);
+        std::ifstream status(path.parent_path() / "runtime_status.json");
+        const std::string json{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
+        REQUIRE(json.find("\"state\": \"streaming\"") == std::string::npos);
+        if (json.find("\"link_phase\": \"disco_connected\"") != std::string::npos)
+        {
+            REQUIRE(json.find("\"waiting_for_client\": true") != std::string::npos);
+            if (confirmed == std::chrono::steady_clock::time_point{})
+                confirmed = std::chrono::steady_clock::now();
+            if (std::chrono::steady_clock::now() - confirmed >= std::chrono::seconds(6))
+                return; // Longer than the control session's clock timeout.
+        }
+        else
+            REQUIRE(confirmed == std::chrono::steady_clock::time_point{});
+    }
+    FAIL("No sustained USB pre-stream session was confirmed");
+}
+
+TEST_CASE("Wired Link starts an opaque session without the OXRSys listeners",
+          "[runtime][transport][link]")
+{
+    // Use the same interface enumeration as the runtime. On composite Quest
+    // devices a vendor-filtered host-device query can miss the XRSP interface.
+    auto devices = IOServiceMatching(kIOUSBInterfaceClassName);
+    REQUIRE(devices != nullptr);
+    io_iterator_t matches = IO_OBJECT_NULL;
+    REQUIRE(IOServiceGetMatchingServices(kIOMainPortDefault, devices, &matches) == kIOReturnSuccess);
+    bool headset = false;
+    while (io_service_t service = IOIteratorNext(matches))
+    {
+        const auto vendor = IORegistryEntryCreateCFProperty(service, CFSTR("idVendor"), kCFAllocatorDefault, 0);
+        IOObjectRelease(service);
+        if (!vendor)
+            continue;
+        int number = 0;
+        headset = CFGetTypeID(vendor) == CFNumberGetTypeID() &&
+                  CFNumberGetValue(static_cast<CFNumberRef>(vendor), kCFNumberIntType, &number) && number == 0x2833;
+        CFRelease(vendor);
+        if (headset)
+            break;
+    }
+    IOObjectRelease(matches);
+    if (headset)
+        SKIP("Disconnect the Meta USB device before testing Link startup");
+
+    RuntimeConfigRestore restoreConfig;
+    const auto path = RuntimeConfigPath();
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream file(path);
+    file << R"([streaming]
+protocol = "link_emulation"
+transport = "usb_adb"
+wifi_peer_to_peer = true
+passthrough_enabled = true
+app_alpha_blend_passthrough = true
+[logging]
+file_logging = false
+)";
+    file.close();
+    REQUIRE(file.good());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    RuntimeSessionContext context({XR_KHR_METAL_ENABLE_EXTENSION_NAME});
+    const auto modes = EnumerateBlendModes(context.instance, context.systemId);
+    CHECK(modes == std::vector<XrEnvironmentBlendMode>{XR_ENVIRONMENT_BLEND_MODE_OPAQUE});
+    PumpTrackingFrame(context.session);
+
+    std::ifstream status(path.parent_path() / "runtime_status.json");
+    const std::string json{std::istreambuf_iterator<char>(status), std::istreambuf_iterator<char>()};
+    CHECK(json.find("\"waiting_for_client\": true") != std::string::npos);
+    CHECK(json.find("\"peer_to_peer_link\": \"off\"") != std::string::npos);
+
+    // Inspect only this process. Other apps can own these ports, and an earlier
+    // loopback test may have left a TCP connection in TIME_WAIT.
+    std::array<proc_fdinfo, 1024> descriptors;
+    const int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, descriptors.data(), sizeof(descriptors));
+    REQUIRE(bytes > 0);
+    REQUIRE(static_cast<size_t>(bytes) < sizeof(descriptors));
+    for (size_t i = 0; i < bytes / sizeof(proc_fdinfo); ++i)
+    {
+        if (descriptors[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+        sockaddr_in address = {};
+        socklen_t size = sizeof(address);
+        if (getsockname(descriptors[i].proc_fd, reinterpret_cast<sockaddr*>(&address), &size) != 0 ||
+            address.sin_family != AF_INET)
+        {
+            continue;
+        }
+        const auto port = ntohs(address.sin_port);
+        CAPTURE(port);
+        CHECK_FALSE((port >= oxr::protocol::DISCOVERY_PORT && port <= oxr::protocol::SPATIAL_PORT));
+    }
+    XR_CHECK(xrRequestExitSession(context.session));
+    XR_CHECK(xrEndSession(context.session));
 }

@@ -85,6 +85,8 @@ public:
     // Connection diagnostics for Home. Each setter writes the file only when its value changes.
     // waiting_for_client: the streaming server is running and waiting for a headset.
     static void SetWaitingForClient(bool waiting);
+    // Present only while a wired Link session owns the USB connection attempt.
+    static void SetLinkPhase(const std::string& phase);
     // last_refused_client: the address (and device name) of the last refused ClientConnect.
     static void SetLastRefusedClient(const std::string& client);
     // last_disconnect_reason: why the last headset session ended, in short readable words.

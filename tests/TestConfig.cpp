@@ -7,6 +7,32 @@
 #include <chrono>
 #include <sstream>
 
+TEST_CASE("Wired Link is opt-in and preserves the OXRSys transport", "[config][link]")
+{
+    for (const char* text : {"", "[streaming]\nprotocol = \"oxrsys\"",
+                             "[streaming]\nprotocol = \"other\"",
+                             "[general]\nprotocol = \"link_emulation\""})
+    {
+        std::istringstream input(text);
+        CHECK_FALSE(ParseConfigToml(input).linkEmulation);
+    }
+    std::istringstream input(R"(
+[streaming]
+protocol = "link_emulation" # Wired Link
+transport = "usb_ncm"
+passthrough_enabled = true
+app_alpha_blend_passthrough = true
+[logging]
+quest_logcat = true
+)");
+    const auto config = ParseConfigToml(input);
+    CHECK(config.linkEmulation);
+    CHECK(config.streamingTransport == "usb_ncm");
+    CHECK_FALSE(config.questLogcat);
+    CHECK_FALSE(config.passthroughEnabled);
+    CHECK_FALSE(config.appAlphaBlendPassthrough);
+}
+
 TEST_CASE("Config parser accepts quoted presets and keeps defaults for invalid values", "[config]")
 {
     std::istringstream input(R"TOML(

@@ -20,6 +20,9 @@ add_library(oxrsys_runtime SHARED
     src/InputManager.cpp
     src/HandTracker.cpp
     src/StreamingServer.cpp
+    src/LinkServer.cpp
+    src/LinkHomeBridge.cpp
+    src/LinkUsbTransport.cpp
     src/PacketPacer.cpp
     src/TrackingReceiver.cpp
     src/VulkanDispatch.cpp
@@ -55,6 +58,8 @@ target_compile_definitions(oxrsys_runtime PRIVATE
 # function through the application-provided loader dispatch (with the existing
 # process-local vkGetInstanceProcAddr fallback) and never links a Vulkan loader.
 target_link_libraries(oxrsys_runtime PRIVATE
+    oxrsys_xrsp
+    oxrsys_link_discovery
     spdlog::spdlog
     glm::glm
     OXRSYS::VulkanHeaders
@@ -93,6 +98,10 @@ file(GENERATE
     OUTPUT $<TARGET_FILE_DIR:oxrsys_runtime>/oxrsys-runtime.json
     INPUT ${CMAKE_CURRENT_BINARY_DIR}/oxrsys-runtime.json.in.configured
 )
+
+foreach(notice IN ITEMS LICENSE NOTICE)
+    configure_file("${questbridge_SOURCE_DIR}/${notice}" "QuestBridge-${notice}" COPYONLY)
+endforeach()
 
 add_custom_command(TARGET oxrsys_runtime POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -61,6 +62,7 @@ bool& HasStreamingStats()
 struct ConnectionDiagnostics
 {
     bool waitingForClient = false;
+    std::string linkPhase;
     std::string lastRefusedClient;
     std::string lastDisconnectReason;
     std::string lastError;
@@ -242,6 +244,10 @@ void WriteStatusLocked(const std::string& state,
                        const std::string& clientName)
 {
     const Config& config = Config::Get();
+    // The persistent Link Home process owns the headset and status file,
+    // including while a launched game is shutting its OpenXR instance down.
+    if (std::getenv("OXRSYS_LINK_HOME_CLIENT"))
+        return;
     std::error_code ec;
     std::filesystem::create_directories(config.appSupportDir, ec);
     if (ec)
@@ -267,6 +273,8 @@ void WriteStatusLocked(const std::string& state,
     file << "  \"process_id\": "
          << static_cast<long long>(oxrsys::runtime_platform::ProcessId()) << ",\n";
     const ConnectionDiagnostics& diagnostics = CurrentDiagnostics();
+    if (!diagnostics.linkPhase.empty())
+        file << "  \"link_phase\": \"" << JsonEscape(diagnostics.linkPhase) << "\",\n";
     file << "  \"waiting_for_client\": " << (diagnostics.waitingForClient ? "true" : "false")
          << ",\n";
     file << "  \"last_refused_client\": \"" << JsonEscape(diagnostics.lastRefusedClient) << "\",\n";
@@ -312,6 +320,7 @@ void WriteCurrentStatusLocked()
 void RuntimeStatus::SetApplicationName(const std::string& applicationName)
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().linkPhase.clear();
     CurrentDiagnostics().waitingForClient = false;
     ApplicationName() = applicationName;
     CurrentState() = "idle";
@@ -324,6 +333,7 @@ void RuntimeStatus::SetApplicationName(const std::string& applicationName)
 void RuntimeStatus::ClearApplicationName()
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().linkPhase.clear();
     CurrentDiagnostics().waitingForClient = false;
     ApplicationName().clear();
     CurrentState() = "idle";
@@ -336,6 +346,7 @@ void RuntimeStatus::ClearApplicationName()
 void RuntimeStatus::SetIdle()
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    CurrentDiagnostics().linkPhase.clear();
     CurrentState() = "idle";
     CurrentTransport().clear();
     CurrentClientName().clear();
@@ -346,6 +357,8 @@ void RuntimeStatus::SetIdle()
 void RuntimeStatus::SetStreaming(const std::string& transport, const std::string& clientName)
 {
     std::lock_guard<std::mutex> lock(StatusMutex());
+    if (transport != "link_usb")
+        CurrentDiagnostics().linkPhase.clear();
     CurrentDiagnostics().waitingForClient = false;
     CurrentState() = "streaming";
     CurrentTransport() = transport;
@@ -379,6 +392,15 @@ void RuntimeStatus::SetWaitingForClient(bool waiting)
         return;
     }
     CurrentDiagnostics().waitingForClient = waiting;
+    WriteCurrentStatusLocked();
+}
+
+void RuntimeStatus::SetLinkPhase(const std::string& phase)
+{
+    std::lock_guard<std::mutex> lock(StatusMutex());
+    if (CurrentDiagnostics().linkPhase == phase)
+        return;
+    CurrentDiagnostics().linkPhase = phase;
     WriteCurrentStatusLocked();
 }
 

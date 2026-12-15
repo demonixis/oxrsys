@@ -22,7 +22,7 @@ class Instance;
 class Swapchain;
 class Space;
 class InputManager;
-class StreamingServer;
+class StreamingBackend;
 
 class Session
 {
@@ -283,7 +283,7 @@ private:
     uint64_t lastLocalReferenceGeneration_ = 0;
 
     std::unique_ptr<InputManager> inputManager_;
-    std::unique_ptr<StreamingServer> streamingServer_;
+    std::unique_ptr<StreamingBackend> streamingServer_;
     // Frame, space and haptics calls hold this shared for their short, non-blocking use of
     // streamingServer_. EndSession and Shutdown hold it exclusively only to take the server out,
     // then stop and destroy it on their own thread, so no frame call ever waits on Stop().

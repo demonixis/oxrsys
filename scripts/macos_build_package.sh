@@ -30,6 +30,7 @@ Builds the macOS runtime and OXRSys Home, then assembles one local package direc
     OXRSys Home.app
     runtime/liboxrsys-runtime.dylib
     runtime/oxrsys-encoder-helper   (always arm64, whatever --architectures says)
+    runtime/oxrsys-link-home
     runtime/oxrsys-runtime.json
     runtime/oxrsys-runtime.toml
 
@@ -152,6 +153,10 @@ runtime_dylib_path() {
 # is built by the oxrsys_runtime target (a dependency) into the same directory.
 runtime_helper_path() {
     print -r -- "$(runtime_dir)/oxrsys-encoder-helper"
+}
+
+runtime_link_home_path() {
+    print -r -- "$(runtime_dir)/oxrsys-link-home"
 }
 
 runtime_manifest_path() {
@@ -285,11 +290,13 @@ validate_build_outputs() {
     [[ -f "$(runtime_dylib_path)" ]] || fail "Runtime dylib not found: $(runtime_dylib_path)"
     [[ -f "$(runtime_manifest_path)" ]] || fail "Runtime manifest not found: $(runtime_manifest_path)"
     [[ -x "$(runtime_helper_path)" ]] || fail "Encoder helper not found: $(runtime_helper_path)"
+    [[ -x "$(runtime_link_home_path)" ]] || fail "Link Home executable not found: $(runtime_link_home_path)"
     [[ -d "$(home_app_path)" ]] || fail "Home app not found: $(home_app_path)"
     [[ -f "$(home_executable_path)" ]] || fail "Home executable not found: $(home_executable_path)"
 
     validate_binary_architectures "$(runtime_dylib_path)" "Runtime dylib"
     validate_helper_architecture "$(runtime_helper_path)"
+    validate_binary_architectures "$(runtime_link_home_path)" "Link Home executable"
     validate_binary_architectures "$(home_executable_path)" "Home executable"
 }
 
@@ -320,6 +327,10 @@ assemble_package() {
     run /usr/bin/ditto "$(runtime_dylib_path)" "${output_runtime_dir}/liboxrsys-runtime.dylib"
     # Beside the dylib: that is where the runtime looks for it by default.
     run /usr/bin/ditto "$(runtime_helper_path)" "${output_runtime_dir}/oxrsys-encoder-helper"
+    run /usr/bin/ditto "$(runtime_link_home_path)" "${output_runtime_dir}/oxrsys-link-home"
+    for notice in QuestBridge-LICENSE QuestBridge-NOTICE; do
+        run /usr/bin/ditto "$(runtime_dir)/${notice}" "${output_runtime_dir}/${notice}"
+    done
 
     local packaged_manifest="${output_runtime_dir}/oxrsys-runtime.json"
     run /usr/bin/ditto "$(runtime_manifest_path)" "${packaged_manifest}"

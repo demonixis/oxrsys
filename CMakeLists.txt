@@ -106,6 +106,56 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(OpenXR)
 
+# Wired Link only. Build the protocol core without the Unity plugin, libusb
+# or the upstream encoders. OXRSys supplies IOKit and VideoToolbox.
+FetchContent_Declare(QuestBridge
+    GIT_REPOSITORY https://github.com/ElasticSea/questbridge.git
+    GIT_TAG 41efb61b59b99d8a0926e62ba8e9b5d06a2ace8e
+    SOURCE_SUBDIR native/src
+)
+FetchContent_MakeAvailable(QuestBridge)
+set(QUESTBRIDGE_SRC "${questbridge_SOURCE_DIR}/native/src")
+add_library(oxrsys_xrsp STATIC
+    ${QUESTBRIDGE_SRC}/audio.cpp
+    ${QUESTBRIDGE_SRC}/capnp.cpp
+    ${QUESTBRIDGE_SRC}/controllers.cpp
+    ${QUESTBRIDGE_SRC}/frame.cpp
+    ${QUESTBRIDGE_SRC}/hands.cpp
+    ${QUESTBRIDGE_SRC}/pose.cpp
+    ${QUESTBRIDGE_SRC}/session.cpp
+    ${QUESTBRIDGE_SRC}/templates_data.cpp
+    ${QUESTBRIDGE_SRC}/xrsp.cpp
+    runtime/src/LinkProtocol.cpp
+    runtime/src/LinkTracking.cpp
+)
+target_include_directories(oxrsys_xrsp PUBLIC ${QUESTBRIDGE_SRC} PRIVATE common)
+set_target_properties(oxrsys_xrsp PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# The runtime and manual probe use the same wired pre-stream handshake.
+add_library(oxrsys_link_discovery STATIC
+    runtime/src/LinkDiscovery.cpp
+    runtime/src/LinkIdentity.cpp
+    runtime/src/LinkIpc.cpp
+    runtime/src/LinkUsbSession.cpp
+)
+set_target_properties(oxrsys_link_discovery PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(oxrsys_link_discovery PUBLIC runtime/src)
+target_compile_definitions(oxrsys_link_discovery PRIVATE OXRSYS_LINK_VERSION="${PROJECT_VERSION}")
+target_link_libraries(oxrsys_link_discovery PRIVATE spdlog::spdlog "-framework Security" "-framework CoreFoundation")
+add_executable(oxrsys_link_usb_probe
+    tools/LinkUsbProbe.cpp
+    runtime/src/LinkUsbTransport.cpp
+)
+target_link_libraries(oxrsys_link_usb_probe PRIVATE oxrsys_link_discovery "-framework IOKit")
+
+# Manual, real-device rendering check. This is an OpenXR client of the
+# selected loader runtime, so it exercises the same path as a game.
+add_executable(oxrsys_link_video_test tools/LinkVideoTest.mm)
+target_include_directories(oxrsys_link_video_test PRIVATE runtime/src common ${openxr_SOURCE_DIR}/include)
+target_compile_definitions(oxrsys_link_video_test PRIVATE XR_USE_GRAPHICS_API_METAL)
+target_link_libraries(oxrsys_link_video_test PRIVATE OpenXR::openxr_loader "-framework Foundation" "-framework Metal")
+add_dependencies(oxrsys_link_video_test oxrsys_runtime)
+
 # Header-only Vulkan discovery. OXRSys must use the application's Vulkan
 # dispatch and therefore intentionally does not link a Vulkan loader.
 find_path(OXRSYS_VULKAN_INCLUDE_DIR
@@ -178,6 +228,13 @@ add_executable(oxrsys_runtime_tests
     tests/TestEncoderPathPolicy.cpp
     tests/TestInputManager.cpp
     tests/TestKeyframeRequestPolicy.cpp
+    tests/TestLinkDiscovery.cpp
+    tests/TestLinkIdentity.cpp
+    tests/TestLinkIpc.cpp
+    tests/TestLinkProtocol.cpp
+    tests/TestLinkTracking.cpp
+    tests/TestLinkUsbTransport.cpp
+    ${QUESTBRIDGE_SRC}/json.cpp
     tests/TestNackRetransmitCache.cpp
     tests/TestTrackingReceiver.cpp
     tests/TestSpaceVelocity.cpp
@@ -225,6 +282,8 @@ target_include_directories(oxrsys_runtime_tests PRIVATE
     ${openxr_SOURCE_DIR}/include
 )
 target_link_libraries(oxrsys_runtime_tests PRIVATE
+    oxrsys_link_discovery
+    oxrsys_xrsp
     Catch2::Catch2WithMain
     glm::glm
     spdlog::spdlog
@@ -232,6 +291,7 @@ target_link_libraries(oxrsys_runtime_tests PRIVATE
     ${CMAKE_DL_LIBS}
 )
 target_compile_definitions(oxrsys_runtime_tests PRIVATE
+    OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
     XR_USE_GRAPHICS_API_METAL
     XR_USE_GRAPHICS_API_VULKAN
 )
@@ -308,6 +368,8 @@ target_include_directories(oxrsys_runtime_api_tests PRIVATE
 target_link_libraries(oxrsys_runtime_api_tests PRIVATE
     Catch2::Catch2WithMain
     OpenXR::openxr_loader
+    "-framework IOKit"
+    "-framework CoreFoundation"
     "-framework Metal"
     "-framework Foundation"
 )
@@ -326,10 +388,15 @@ set_tests_properties(oxrsys_runtime_api_tests PROPERTIES
 )
 list(APPEND OXRSYS_RUNTIME_TEST_TARGETS oxrsys_runtime_api_tests)
 
-add_executable(oxrsys_videotoolbox_encoder_tests
-    tests/TestVideoToolboxEncoder.mm
-    tests/TestEncoderHelperClient.mm
-    tests/TestOverlayCompositor.mm
+# The Link Home helper and the encoder tests use the same media stack.
+# Tests supply their own recorded USB interface.
+add_library(oxrsys_link_media STATIC
+    runtime/src/LinkHomeBridge.cpp
+    runtime/src/LinkServer.cpp
+    runtime/src/RuntimeStatus.cpp
+    runtime/src/StreamingFrameQueue.cpp
+    runtime/src/TrackingReceiver.cpp
+    runtime/src/RuntimeSockets.cpp
     runtime/src/VideoEncoder.mm
     runtime/src/OverlayCompositor.mm
     runtime/src/EncoderHelperClient.mm
@@ -341,14 +408,15 @@ add_executable(oxrsys_videotoolbox_encoder_tests
     runtime/src/SwapchainMetal.mm
     runtime/src/SwapchainVulkan.cpp
 )
-target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE
+target_include_directories(oxrsys_link_media PUBLIC
     runtime/src
     runtime/encoder_helper
     common
     ${openxr_SOURCE_DIR}/include
 )
-target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE
-    Catch2::Catch2WithMain
+target_link_libraries(oxrsys_link_media PUBLIC
+    oxrsys_xrsp
+    oxrsys_link_discovery
     spdlog::spdlog
     glm::glm
     OXRSYS::VulkanHeaders
@@ -360,12 +428,46 @@ target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE
     "-framework CoreVideo"
     "-framework IOSurface"
 )
-target_compile_definitions(oxrsys_videotoolbox_encoder_tests PRIVATE
+target_compile_definitions(oxrsys_link_media PUBLIC
     XR_USE_GRAPHICS_API_METAL
     XR_USE_GRAPHICS_API_VULKAN
     OXRSYS_VERSION_MAJOR=${OXRSYS_VERSION_MAJOR}
     OXRSYS_VERSION_MINOR=${OXRSYS_VERSION_MINOR}
     OXRSYS_VERSION_PATCH=${OXRSYS_VERSION_PATCH}
+)
+
+set(OXRSYS_QUEST_SHELL clients/android-vr/app/src/main/cpp)
+add_library(oxrsys_link_scene STATIC
+    tools/LinkHomeScene.mm
+    ${OXRSYS_QUEST_SHELL}/QuestShellInteraction.cpp
+)
+target_include_directories(oxrsys_link_scene PUBLIC tools ${OXRSYS_QUEST_SHELL} ${openxr_SOURCE_DIR}/include)
+target_link_libraries(oxrsys_link_scene PUBLIC
+    "-framework Foundation" "-framework Metal" "-framework CoreGraphics" "-framework CoreText")
+
+add_executable(oxrsys-link-home
+    tools/LinkHome.mm
+    runtime/src/LinkUsbTransport.cpp
+)
+target_link_libraries(oxrsys-link-home PRIVATE oxrsys_link_media oxrsys_link_scene "-framework IOKit")
+set_target_properties(oxrsys-link-home PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:oxrsys_runtime>"
+)
+add_dependencies(oxrsys_runtime oxrsys-link-home)
+
+add_executable(oxrsys_videotoolbox_encoder_tests
+    tests/TestLinkHomeBridge.cpp
+    tests/TestLinkHomeScene.mm
+    tests/TestLinkServer.mm
+    ${QUESTBRIDGE_SRC}/json.cpp
+    tests/TestVideoToolboxEncoder.mm
+    tests/TestEncoderHelperClient.mm
+    tests/TestOverlayCompositor.mm
+)
+target_include_directories(oxrsys_videotoolbox_encoder_tests PRIVATE ${questbridge_SOURCE_DIR}/native/tests)
+target_link_libraries(oxrsys_videotoolbox_encoder_tests PRIVATE oxrsys_link_media oxrsys_link_scene Catch2::Catch2WithMain)
+target_compile_definitions(oxrsys_videotoolbox_encoder_tests PRIVATE
+    OXRSYS_LINK_FIXTURES="${questbridge_SOURCE_DIR}/tests/fixtures"
 )
 add_test(NAME oxrsys_videotoolbox_encoder_tests
     COMMAND oxrsys_videotoolbox_encoder_tests
