@@ -234,11 +234,11 @@ nonisolated enum RenderDeviceSetting: String, CaseIterable, Identifiable, Codabl
     }
 
     var supportsQuestPassthrough: Bool {
-        isQuestFamily || self == .custom
+        (isQuestFamily && self != .quest1) || self == .custom
     }
 
     var supportsAppAlphaBlendPassthrough: Bool {
-        isQuestFamily || self == .custom
+        supportsQuestPassthrough
     }
 
     var supportsClientFoveation: Bool {

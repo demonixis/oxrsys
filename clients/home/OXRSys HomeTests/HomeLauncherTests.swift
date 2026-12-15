@@ -2713,6 +2713,14 @@ final class HomeLauncherTests: XCTestCase {
         try expect(q1Adb.refreshRateHz == 72 && q1Adb.bitrateMbps == 80 && q1Adb.resolutionScale == 1.0
             && q1Adb.foveatedEncodingPreset == .off && q1Adb.keyframeIntervalSec == 5
             && q1Adb.sendPacingMs == 0.0 && q1Adb.sendPacingKeyframeMs == 0.0, "Expected Quest 1 USB ADB preset")
+        for profile in [q1Wifi, q1Adb] {
+            XCTAssertFalse(profile.passthroughEnabled)
+            XCTAssertFalse(profile.appAlphaBlendPassthrough)
+            var saved = profile
+            saved.passthroughEnabled = true
+            saved.appAlphaBlendPassthrough = true
+            XCTAssertEqual(saved.normalized(for: .quest1), profile)
+        }
 
         let q2Wifi = HeadsetProfilePresets.defaults(for: .quest2, transport: .wifi)
         try expect(q2Wifi.refreshRateHz == 72 && q2Wifi.bitrateMbps == 50 && q2Wifi.foveatedEncodingPreset == .medium, "Expected Quest 2 Wi-Fi preset")
@@ -2862,8 +2870,9 @@ final class HomeLauncherTests: XCTestCase {
         for quest in [RenderDeviceSetting.quest1, .quest2, .quest3, .quest3s, .questPro] {
             try expect(!quest.supportsTenBitHEVC && !quest.supportsVisionProSharpening && !quest.supportsAvpUsb,
                        "Expected \(quest.rawValue) to hide AVP-only features")
-            try expect(quest.supportsQuestPassthrough && quest.supportsAppAlphaBlendPassthrough
-                && quest.supportsClientFoveation && quest.supportsClientUpscaling
+            XCTAssertEqual(quest.supportsQuestPassthrough, quest != .quest1)
+            XCTAssertEqual(quest.supportsAppAlphaBlendPassthrough, quest != .quest1)
+            try expect(quest.supportsClientFoveation && quest.supportsClientUpscaling
                 && quest.supportsPoseWarpReprojection && quest.hasQuestWifiBitrateCap
                 && quest.supportsDynamicResolution,
                 "Expected \(quest.rawValue) to expose Quest capabilities")
