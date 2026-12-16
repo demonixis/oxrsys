@@ -255,6 +255,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
     tests/TestProtocolLayout.cpp
+    tests/TestQuestDisplayRefresh.cpp
     tests/TestQuestPassthroughAlphaPolicy.cpp
     tests/TestQuestShellInteraction.cpp
     tests/TestQuestFoveation.cpp

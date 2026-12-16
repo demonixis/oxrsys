@@ -132,8 +132,8 @@ codec negotiation or encoded bandwidth.
 
 The runtime announces the configured preferred headset refresh rate. Current Home-supported values
 are `60`, `72`, `80`, `90`, and `120` Hz. Quest clients request the announced value through
-`XR_FB_display_refresh_rate` when available, read the active headset rate again immediately before
-`ClientConnect`, and report that value in `ClientConnect.refreshRateHz`; the runtime uses the
+`XR_FB_display_refresh_rate` when available, hold `ClientConnect` until that rate is active or
+500 ms have passed, and report the active rate in `ClientConnect.refreshRateHz`; the runtime uses the
 reported value for encode cadence and pose prediction.
 
 Foveated encoding uses an ALVR-style axis-aligned distortion transform before video encode on
