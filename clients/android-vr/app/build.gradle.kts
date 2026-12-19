@@ -60,6 +60,12 @@ android {
 
     defaultConfig {
         applicationId = "net.demonixis.oxrsys.android"
+        manifestPlaceholders["appLabel"] = "@string/app_name"
+        if (providers.gradleProperty("dualEye").orNull == "true") {
+            applicationIdSuffix = ".dual"
+            manifestPlaceholders["appLabel"] = "OXRSys Dual"
+            externalNativeBuild.cmake.cppFlags += "-DOXRSYS_DUAL_EYE=1"
+        }
         minSdk = 29          // Quest 1 minimum
         targetSdk = 32       // Meta recommends targetSdk 32 for Quest
         versionCode = oxrsysBuild

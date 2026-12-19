@@ -25,6 +25,10 @@
 #include "QuestStreamLink.h"
 #include "TrackingSender.h"
 #include "VideoDecoder.h"
+#include "EyePair.h"
+#ifdef OXRSYS_DUAL_EYE
+#include "QuestHudLayer.h"
+#endif
 
 struct android_app;
 
@@ -53,6 +57,13 @@ public:
     bool Initialize(struct android_app* app);
     void RunFrame();
     void Shutdown();
+#ifdef OXRSYS_DUAL_EYE
+    void SetHudResumed(bool resumed)
+    {
+        hudResumed_ = resumed;
+        if (!resumed) hud_.Reset();
+    }
+#endif
 
     bool IsRunning() const { return running_; }
     bool IsSessionActive() const { return sessionRunning_; }
@@ -127,6 +138,7 @@ private:
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
+    void FinishClientConnect();
     void SendClientConnect(const char* serverIp);
     void StartControlReceiver();
     void StopControlReceiver();
@@ -146,6 +158,9 @@ private:
     void OnNalUnitReceived(const uint8_t* data, size_t size,
                            int64_t timestampNs, int64_t receiveTimeNs, uint8_t flags, uint8_t codec);
 
+    void FallbackToPacked(const char* reason);
+    bool BindVideoBuffer(GLuint texture, AHardwareBuffer* buffer);
+    bool AcquireVideo(VideoDecoder::DecodedFrame& frame);
     bool RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady = nullptr);
     void BlitVideoToSwapchain(int eye);
     bool CreateShellResources();
@@ -178,6 +193,11 @@ private:
     XrSession session_ = XR_NULL_HANDLE;
     XrSpace appSpace_ = XR_NULL_HANDLE;
     XrSpace viewSpace_ = XR_NULL_HANDLE;  // For velocity-based tracking
+#ifdef OXRSYS_DUAL_EYE
+    QuestHudLayer hud_;
+    bool hudResumed_ = false;
+    uint32_t maxLayerCount_ = 0;
+#endif
     bool handTrackingExtensionAvailable_ = false;
     bool handTrackingSupported_ = false;
     PFN_xrCreateHandTrackerEXT xrCreateHandTrackerEXT_ = nullptr;
@@ -255,6 +275,7 @@ private:
     PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES_ = nullptr;
 
     // Video rendering (GL resources)
+    GLuint rightTexture_ = 0, nextLeftTexture_ = 0, nextRightTexture_ = 0;
     GLuint videoTexture_ = 0;       // GL_TEXTURE_EXTERNAL_OES for decoded video
     GLuint blitProgram_ = 0;
     GLuint blitVao_ = 0;
@@ -289,6 +310,12 @@ private:
     std::unique_ptr<TrackingSender> trackingSender_;
     std::unique_ptr<VideoDecoder> videoDecoder_;
     std::mutex videoDecoderMutex_;
+    std::unique_ptr<VideoDecoder> rightDecoder_;
+    std::atomic<bool> dualOffered_{false}, dualActive_{false};
+    DualRecovery dualRecovery_;
+    DualWatchdog dualWatchdog_;
+    int64_t lastPairPts_ = 0;
+    uint32_t pairedFrames_ = 0, unpairedImages_ = 0;
     int controlSocket_ = -1;
     mutable std::mutex controlTcpSendMutex_;
     int controlTcpSocket_ = -1;
@@ -353,6 +380,8 @@ private:
     uint32_t videoContentHeight_ = 0;
     std::atomic<bool> streamHasPackedAlpha_{false};
     uint32_t clientRefreshRateHz_ = 90;
+    uint32_t pendingUsbRefreshHz_ = 0;
+    int remainingRefreshFrames_ = 0;
     protocol::ClientFoveationPreset clientFoveationPreset_ =
         protocol::ClientFoveationPreset::Off;
     // Foveation preset requested by the server, applied on the render thread in RunFrame().
@@ -461,7 +490,7 @@ private:
     std::atomic<uint64_t> nalUnitsReceived_{0};
     std::atomic<uint32_t> pendingDecoderSubmitFailures_{0};
     // Set when a NAL unit could not be queued to the decoder; cleared by the next keyframe.
-    std::atomic<bool> decoderAwaitingKeyframe_{false};
+    std::atomic<uint8_t> waitingForKeyframeMask_{0};
     uint32_t decodedFrameCount_ = 0;
 
     struct ShellControllerInput

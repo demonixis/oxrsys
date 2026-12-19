@@ -680,7 +680,8 @@ private:
                      uint32_t frameIndex, const uint8_t* data, size_t size,
                      bool isKeyframe, bool alphaBlend, bool packedAlpha, int64_t timestampNs,
                      oxr::protocol::VideoCodec codec,
-                     oxrsys::streaming::PacketPacer* pacer = nullptr);
+                     oxrsys::streaming::PacketPacer* pacer = nullptr,
+                     uint8_t eyes = oxr::protocol::VIDEO_FLAG_STEREO);
     // Sends one UDP datagram of the video stream after the pacer says it is due,
     // and counts a failed send (EAGAIN/ENOBUFS drops the packet before the radio).
     void SendPacedVideoDatagram(SocketHandle socket, const uint8_t* data, size_t size,

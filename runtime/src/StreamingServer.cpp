@@ -30,6 +30,8 @@
 #include <bit>
 #include <numeric>
 #include <system_error>
+#include <cstdlib>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -1761,10 +1763,8 @@ void StreamingServer::EncodeThread()
         }
 
         const uint32_t submittedFrameIndex = frame.frameIndex;
-        bool encoded = encoder->EncodeStereo(
-            std::move(frame.source),
-            frame.timestampNs,
-            [encodedFrame](const uint8_t* nalData, size_t nalSize, bool isKeyframe, int64_t /*pts*/)
+        auto collect = [encodedFrame](uint8_t eyes) -> VideoEncoder::OnNalUnitCallback {
+            return [encodedFrame, eyes](const uint8_t* nalData, size_t nalSize, bool isKeyframe, int64_t /*pts*/)
             {
                 if (nalData == nullptr || nalSize == 0 ||
                     nalSize > oxr::protocol::TCP_MAX_RECORD_PAYLOAD - sizeof(oxr::protocol::TcpVideoNalHeader))
@@ -1780,7 +1780,7 @@ void StreamingServer::EncodeThread()
                 nalHeader.presentationTimeNs = encodedFrame->timestampNs;
                 nalHeader.frameIndex = encodedFrame->frameIndex;
                 nalHeader.payloadSize = static_cast<uint32_t>(nalSize);
-                nalHeader.flags = oxr::protocol::VIDEO_FLAG_STEREO;
+                nalHeader.flags = eyes;
                 if (encodedFrame->alphaBlend)
                 {
                     nalHeader.flags |= oxr::protocol::VIDEO_FLAG_ALPHA_BLEND;
@@ -1798,7 +1798,13 @@ void StreamingServer::EncodeThread()
                 memcpy(nal.tcpPayload.data(), &nalHeader, sizeof(nalHeader));
                 memcpy(nal.tcpPayload.data() + sizeof(nalHeader), nalData, nalSize);
                 encodedFrame->nals.push_back(std::move(nal));
-            },
+            };
+        };
+        const bool dual = encoder->IsDualEye();
+        bool encoded = encoder->EncodeStereo(
+            std::move(frame.source),
+            frame.timestampNs,
+            collect(dual ? oxr::protocol::VIDEO_FLAG_LEFT_EYE : oxr::protocol::VIDEO_FLAG_STEREO),
             [callbackAccess, telemetry, queueWaitMs, encoder, config, encodedFrame](
                 const VideoEncoder::FrameMetrics& metrics)
             {
@@ -2012,7 +2018,7 @@ void StreamingServer::EncodeThread()
                 }
                 replacedFrameCount_.fetch_add(1);
                 return true;
-            });
+            }, dual ? collect(oxr::protocol::VIDEO_FLAG_RIGHT_EYE) : VideoEncoder::OnNalUnitCallback{});
 
         ReleaseStreamingFrame(frame);
 
@@ -2707,8 +2713,13 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         appSubmittedAlphaBlendFrame_.load());
                     packedAlphaActive_.store(usePackedAlpha);
                     encoder_->SetPackedAlpha(usePackedAlpha);
+                    const char* split = std::getenv("OXRSYS_SPLIT_EYES");
+                    const bool requestDual = split && std::string_view(split) == "1" &&
+                        config.abrMode == "off" && config.encoderPreset == "speed" &&
+                        !usePackedAlpha && !requestTenBit && selectedCodec == oxr::protocol::VideoCodec::H265 &&
+                        HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_DUAL_EYE);
                     if (encoder_->Initialize(layoutState.encodedWidth, layoutState.encodedHeight, negotiatedRefresh,
-                                             bitrateMbps, graphicsContext_, selectedCodec))
+                                             bitrateMbps, graphicsContext_, selectedCodec, requestDual))
                     {
                         const bool activeTenBit = encoder_->IsTenBitActive();
                         tenBitEncodingActive_.store(activeTenBit);
@@ -2731,6 +2742,8 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
                         }
                         frameIndex_.store(0, std::memory_order_relaxed);
                         encoderReady = true;
+                        if (requestDual && !encoder_->EnableDualEye())
+                            spdlog::warn("Dual HEVC unavailable, using packed stereo");
                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} tenBit={} backend={}",
                                       clientName, negotiatedRefresh,
                                       VideoCodecName(selectedCodec), activeTenBit, backendCapabilities.backendName);
@@ -3974,7 +3987,8 @@ void StreamingServer::SendEncodedVideoFrame(const EncodedVideoFrame& frame)
             nalHeader->payloadSize,
             nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader));
         SendNalUnit(packetDispatchState_, frame.frameIndex, nalData, nalSize,
-                    nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec, &pacer);
+                    nal.isKeyframe, frame.alphaBlend, frame.packedAlpha, frame.timestampNs, frame.codec, &pacer,
+                    nalHeader->flags & oxr::protocol::VIDEO_FLAG_STEREO);
     }
 
     if (pacer.Flushed())
@@ -4083,7 +4097,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
                                   uint32_t frameIndex, const uint8_t* data, size_t size,
                                   bool isKeyframe, bool alphaBlend, bool packedAlpha, int64_t timestampNs,
                                   oxr::protocol::VideoCodec codec,
-                                  oxrsys::streaming::PacketPacer* pacer)
+                                  oxrsys::streaming::PacketPacer* pacer, uint8_t eyes)
 {
     std::string clientIp;
     SocketHandle videoSocket = oxrsys::runtime_socket::InvalidSocket;
@@ -4120,7 +4134,7 @@ void StreamingServer::SendNalUnit(const std::shared_ptr<PacketDispatchState>& di
         nalHeader.presentationTimeNs = timestampNs;
         nalHeader.frameIndex = frameIndex;
         nalHeader.payloadSize = static_cast<uint32_t>(size);
-        nalHeader.flags = oxr::protocol::VIDEO_FLAG_STEREO;
+        nalHeader.flags = eyes;
         if (alphaBlend)
         {
             nalHeader.flags |= oxr::protocol::VIDEO_FLAG_ALPHA_BLEND;

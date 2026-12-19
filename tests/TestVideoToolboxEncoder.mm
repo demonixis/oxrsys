@@ -1364,3 +1364,143 @@ TEST_CASE("In-process VideoToolbox shutdown drains rapid in-flight frames exactl
     [queue release];
     [device release];
 }
+
+TEST_CASE("Two HEVC hardware sessions share each stereo timestamp", "[dual-eye]")
+{
+    @autoreleasepool
+    {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        REQUIRE(device);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        REQUIRE(queue);
+        const auto graphics = GraphicsContext::Metal((void*)device, (void*)queue);
+        std::atomic<int> completed{0}, dropped{0}, slices[2]{};
+        std::atomic<int64_t> pts[2]{};
+        std::mutex output;
+        const char* capture = getenv("OXRSYS_DUAL_CAPTURE");
+        FILE* file = capture ? fopen(capture, "wb") : nullptr;
+        if (capture) REQUIRE(file);
+        VideoEncoder encoder;
+        REQUIRE(encoder.Initialize(3328, 1568, 72, 105, graphics, oxr::protocol::VideoCodec::H265, true));
+        if (!encoder.EnableDualEye())
+        {
+            if (capture) FAIL("Dual hardware encoder unavailable");
+            SKIP("Requires two hardware HEVC sessions");
+        }
+        auto record = [&](unsigned eye) {
+            return [&, eye](const uint8_t* data, size_t size, bool, int64_t timestamp) {
+                if (size > 5 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+                {
+                    pts[eye] = timestamp;
+                    ++slices[eye];
+                }
+                if (!file) return;
+                std::lock_guard<std::mutex> lock(output);
+                const uint32_t bytes = size;
+                fwrite(&eye, 4, 1, file);
+                fwrite(&bytes, 4, 1, file);
+                fwrite(&timestamp, 8, 1, file);
+                fwrite(data, 1, size, file);
+            };
+        };
+        const auto start = std::chrono::steady_clock::now();
+        const int count = capture ? 900 : 8;
+        for (int i = 0; i < count; ++i)
+        {
+            if (capture)
+            {
+                const auto due = start + std::chrono::nanoseconds(i * 1000000000LL / 72);
+                std::this_thread::sleep_until(due);
+                while (i - completed >= 4 && std::chrono::steady_clock::now() < due + std::chrono::milliseconds(250))
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            FrameSource frame{};
+            frame.left = MakeSource(device, 256, 256, MTLPixelFormatBGRA8Unorm, 0xffb03000u + (i % 240));
+            frame.right = MakeSource(device, 256, 256, MTLPixelFormatBGRA8Unorm, 0xff0030b0u + (i % 240) * 65536u);
+            // Simulate a long scene change. Both eyes still carry the original pose time.
+            const int64_t pause = !capture && i >= 4 ? 3000000000LL : 0;
+            const int64_t sourceTime = 1000000000LL + i * 1000000000LL / 72 + pause;
+            REQUIRE(encoder.EncodeStereo(std::move(frame), sourceTime,
+                record(0), [&, sourceTime](const VideoEncoder::FrameMetrics& metrics) {
+                    if (metrics.frameDropped || pts[0] != pts[1] || pts[0] != sourceTime) ++dropped;
+                    ++completed;
+                }, {}, record(1)));
+            if (!capture) REQUIRE(encoder.FlushPendingFrames(std::chrono::seconds(3)));
+        }
+        REQUIRE(encoder.FlushPendingFrames(std::chrono::seconds(3)));
+        CHECK(completed == count);
+        CHECK(dropped == 0);
+        CHECK(slices[0] == count);
+        CHECK(slices[1] == count);
+        if (file) fclose(file);
+        encoder.Shutdown();
+        [queue release];
+        [device release];
+    }
+}
+
+#include "../clients/android-vr/app/src/main/cpp/EyePair.h"
+
+TEST_CASE("Dual eye pairing never uses stale or unequal timestamps", "[dual-eye]")
+{
+    using namespace oxr;
+    CHECK(SelectEyePair(0, 0, 0) == EyePair::DiscardLeft);
+    CHECK(SelectEyePair(10, 10, 10) == EyePair::DiscardLeft);
+    CHECK(SelectEyePair(15, 14, 10) == EyePair::DiscardRight);
+    CHECK(SelectEyePair(14, 15, 10) == EyePair::DiscardLeft);
+    CHECK(SelectEyePair(15, 15, 10) == EyePair::Present);
+}
+
+TEST_CASE("Dual eye acquisition preserves fresh pairs and bounds catch-up", "[dual-eye]")
+{
+    CHECK_FALSE(oxr::ShouldCatchUp(1000000000LL, 1000000000LL));
+    CHECK_FALSE(oxr::ShouldCatchUp(1000000000LL, 1027999999LL));
+    CHECK(oxr::ShouldCatchUp(1000000000LL, 1028000000LL));
+    CHECK(oxr::ShouldCatchUp(1000000000LL, 1500000000LL));
+    CHECK(oxr::ShouldCatchUp(0, 1000000000LL));
+    CHECK(oxr::ShouldCatchUp(1000000000LL, 999999999LL));
+}
+
+TEST_CASE("Dual eye recovery needs continuous playback and can retry only once", "[dual-eye]")
+{
+    oxr::DualRecovery state;
+    REQUIRE(state.CanOffer());
+    REQUIRE(state.Fail());
+    CHECK_FALSE(state.CanOffer());
+    CHECK_FALSE(state.Fail());
+    for (int i = 100; i <= 29900; i += 100) REQUIRE_FALSE(state.OnPackedFrame(i));
+    for (int i = 31000; i < 61000; i += 100) REQUIRE_FALSE(state.OnPackedFrame(i));
+    CHECK(state.OnPackedFrame(61000));
+    CHECK(state.CanOffer());
+    REQUIRE(state.Fail());
+    for (int i = 62000; i <= 95000; i += 100) REQUIRE_FALSE(state.OnPackedFrame(i));
+    CHECK_FALSE(state.CanOffer());
+}
+
+TEST_CASE("Map loading silence does not trigger a dual decoder fallback", "[dual-eye]")
+{
+    oxr::DualWatchdog monitor;
+    monitor.Input(100);
+    monitor.Presented(120);
+    CHECK_FALSE(monitor.Stalled(53000));
+    monitor.Input(53010);
+    CHECK_FALSE(monitor.Stalled(53011));
+    for (int i = 53110; i <= 54510; i += 100) monitor.Input(i);
+    CHECK(monitor.Stalled(54511));
+    monitor.Presented(54512);
+    CHECK_FALSE(monitor.Stalled(54513));
+}
+
+TEST_CASE("A keyframe in one eye cannot repair a lost frame in the other", "[dual-eye]")
+{
+    using namespace oxr::protocol;
+    auto missing = oxr::UpdateKeyframeMask(0, VIDEO_FLAG_LEFT_EYE, true, false);
+    REQUIRE(missing == VIDEO_FLAG_LEFT_EYE);
+    missing = oxr::UpdateKeyframeMask(missing, VIDEO_FLAG_RIGHT_EYE, true, true);
+    REQUIRE(missing == VIDEO_FLAG_LEFT_EYE);
+    missing = oxr::UpdateKeyframeMask(missing, VIDEO_FLAG_RIGHT_EYE, false, false);
+    REQUIRE(missing == VIDEO_FLAG_STEREO);
+    missing = oxr::UpdateKeyframeMask(missing, VIDEO_FLAG_LEFT_EYE, true, true);
+    REQUIRE(missing == VIDEO_FLAG_RIGHT_EYE);
+    CHECK(oxr::UpdateKeyframeMask(missing, VIDEO_FLAG_RIGHT_EYE, true, true) == 0);
+}

@@ -40,12 +40,12 @@ public:
 
     // The decoder keeps decoding a stream whose size changes within maxWidth x maxHeight.
     bool Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
-                    protocol::VideoCodec codec);
+                    protocol::VideoCodec codec, bool paired = false);
     void Shutdown();
 
     // Feed an encoded video NAL unit to the decoder.
     bool SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
-                       int64_t receiveTimeNs, bool alphaBlend);
+                       int64_t receiveTimeNs, bool alphaBlend, int64_t inputWaitUs = 0);
 
     // Decoded frame providing an AHardwareBuffer for GPU rendering
     struct DecodedFrame
@@ -69,6 +69,10 @@ public:
     // Get the next decoded frame (returns false if no frame ready).
     // The AHardwareBuffer remains owned until a successful acquire or ReleaseFrame().
     // beforeReleasePrevious must complete GPU reads of the previous frame.
+    bool HasStaged() const { return stagedImage_ != nullptr; }
+    bool StageFrame(DecodedFrame* outFrame, bool latest = true);
+    void PromoteStaged();
+    void DiscardStaged();
     bool AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrevious)());
     void ReleaseFrame();
 
@@ -99,6 +103,15 @@ private:
     protocol::VideoCodec activeCodec_ = protocol::VideoCodec::H265;
     AImageReader* imageReader_ = nullptr;
     ANativeWindow* outputWindow_ = nullptr;     // Owned by AImageReader, do not release
+    // Only paired playback takes a spare image off the Android surface early.
+    // The output thread hands it to the render thread without waiting for its peer.
+    bool paired_ = false;
+    std::mutex imageMutex_;
+    AImage* readyImage_ = nullptr;
+    void LatchOutput();
+    AImage* TakeOutput(bool latest);
+    AImage* stagedImage_ = nullptr;
+    DecodedFrame stagedFrame_{};
     AImage* currentImage_ = nullptr;
     std::thread outputThread_;
     std::atomic<bool> outputThreadRunning_{false};

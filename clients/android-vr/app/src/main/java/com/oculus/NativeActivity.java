@@ -21,6 +21,7 @@ import android.util.Log;
  */
 public class NativeActivity extends android.app.NativeActivity
 {
+    private QuestAudio gameAudio;
     private static final String TAG = "OXRSys-NativeActivity";
     // OXRSys Home's fixed headset address on the USB network link (UsbNetworkLink.h).
     private static final String USB_NETWORK_HEADSET_ADDRESS = "192.168.42.2";
@@ -94,6 +95,11 @@ public class NativeActivity extends android.app.NativeActivity
     {
         Log.i(TAG, "onResume");
         super.onResume();
+        if (getPackageName().endsWith(".dual") && gameAudio == null)
+        {
+            gameAudio = new QuestAudio();
+            gameAudio.start();
+        }
         acquireWifiLocks();
     }
 
@@ -101,6 +107,11 @@ public class NativeActivity extends android.app.NativeActivity
     protected void onPause()
     {
         Log.i(TAG, "onPause");
+        if (gameAudio != null)
+        {
+            gameAudio.close();
+            gameAudio = null;
+        }
         releaseWifiLocks();
         super.onPause();
     }

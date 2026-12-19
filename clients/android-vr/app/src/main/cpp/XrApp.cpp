@@ -1242,6 +1242,9 @@ bool XrApp::CreateInstance(struct android_app* app)
     systemProperties.next = systemPropertiesNext;
     if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &systemProperties)))
     {
+#ifdef OXRSYS_DUAL_EYE
+        maxLayerCount_ = systemProperties.graphicsProperties.maxLayerCount;
+#endif
         strncpy(headsetSystemName_, systemProperties.systemName, sizeof(headsetSystemName_) - 1);
         headsetSystemName_[sizeof(headsetSystemName_) - 1] = '\0';
         if (handTrackingExtensionAvailable_)
@@ -2145,12 +2148,15 @@ bool XrApp::CreateSwapchains()
 
     // Create video texture as GL_TEXTURE_EXTERNAL_OES
     // (bound to decoded video frames via EGLImage from AHardwareBuffer)
-    glGenTextures(1, &videoTexture_);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    for (auto* texture : {&videoTexture_, &rightTexture_, &nextLeftTexture_, &nextRightTexture_})
+    {
+        glGenTextures(1, texture);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, *texture);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
     LOGI("GL resources created for video rendering (external OES texture)");
@@ -2182,6 +2188,9 @@ bool XrApp::CreateSwapchains()
 
 void XrApp::DestroySwapchains()
 {
+#ifdef OXRSYS_DUAL_EYE
+    hud_.Reset();
+#endif
     ShutdownFoveation();
     appliedFoveationPreset_ = -1;  // fresh swapchains must re-apply foveation
 
@@ -2250,13 +2259,10 @@ void XrApp::DestroySwapchains()
         }
         fbo_ = 0;
     }
-    if (videoTexture_ != 0)
+    for (auto* texture : {&videoTexture_, &rightTexture_, &nextLeftTexture_, &nextRightTexture_})
     {
-        if (hasContext)
-        {
-            glDeleteTextures(1, &videoTexture_);
-        }
-        videoTexture_ = 0;
+        if (*texture && hasContext) glDeleteTextures(1, texture);
+        *texture = 0;
     }
     hasVideoTexture_ = false;
     presentedVideoFrame_ = {};
@@ -2430,6 +2436,12 @@ void XrApp::StartNetworking()
     }
     lastUsbAdbRetryTime_ = std::chrono::steady_clock::now();
 
+#ifdef OXRSYS_DUAL_EYE
+    // Keep the experimental package on the cable during host startup.
+    connectionState_.store(ConnectionState::Discovering);
+    SetShellStatusText("Waiting for USB host");
+    return;
+#endif
     LOGI("USB ADB transport unavailable, starting WiFi discovery mode");
     connectionState_.store(ConnectionState::Discovering);
     SetShellStatusText("Waiting for server");
@@ -2487,6 +2499,10 @@ void XrApp::StopNetworking()
 
 void XrApp::ResetConnection(const char* reason)
 {
+#ifdef OXRSYS_DUAL_EYE
+    hud_.Reset();
+#endif
+    remainingRefreshFrames_ = 0;
     LOGI("Resetting connection: %s", reason != nullptr ? reason : "unspecified");
     // Stop and join discovery before tearing down receive/control threads so no discovery event
     // can be queued or race teardown.
@@ -2513,6 +2529,13 @@ void XrApp::ResetConnection(const char* reason)
     if (videoDecoder_)
     {
         std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
+        dualActive_ = false;
+        dualOffered_ = false;
+        dualRecovery_.ResetStreak();
+        dualWatchdog_ = {};
+        lastPairPts_ = 0;
+        pairedFrames_ = unpairedImages_ = 0;
+        rightDecoder_.reset();
         videoDecoder_->Shutdown();
         videoDecoder_.reset();
     }
@@ -2609,7 +2632,7 @@ void XrApp::ResetConnection(const char* reason)
     latencySamples_ = {};
     nalUnitsReceived_.store(0);
     pendingDecoderSubmitFailures_.store(0);
-    decoderAwaitingKeyframe_.store(false);
+    waitingForKeyframeMask_.store(0);
     decodedFrameCount_ = 0;
 }
 
@@ -2913,7 +2936,8 @@ bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
         close(previousTcpSocket);
     }
     ConfigureServerConnection(probe.server, "127.0.0.1", TransportMode::UsbAdbTcp);
-    return IsConnected();
+    // A pending refresh handshake already owns this USB transport.
+    return IsConnected() || remainingRefreshFrames_ > 0;
 }
 
 void XrApp::DiscardUsbAdbProbe()
@@ -2939,6 +2963,7 @@ bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
 
 void XrApp::RetryUsbAdbTransportIfNeeded()
 {
+    if (remainingRefreshFrames_ > 0) return;
     // The probe connects and waits up to 250 ms for a ServerAnnounce, so it runs off the XR frame
     // thread; its result is adopted here once it is ready.
     if (usbAdbProbe_.valid())
@@ -3219,6 +3244,30 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         }
     }
 
+#ifdef OXRSYS_DUAL_EYE
+    if (usbAdb && decoderWidth && decoderHeight && decoderWidth % 4 == 0)
+    {
+        std::lock_guard<std::mutex> lock(videoDecoderMutex_);
+        const auto width = decoderWidth / 2;
+        if (dualRecovery_.CanOffer())
+        {
+            auto right = std::make_unique<VideoDecoder>();
+            if (videoDecoder_->Initialize(width, decoderHeight, width, decoderHeight, protocol::VideoCodec::H265, true) &&
+                right->Initialize(width, decoderHeight, width, decoderHeight, protocol::VideoCodec::H265, true))
+            {
+                rightDecoder_ = std::move(right);
+                dualOffered_ = true;
+                LOGI("Dual HEVC available: two %ux%u decoders started", width, decoderHeight);
+            }
+            else
+            {
+                videoDecoder_->Shutdown();
+                dualRecovery_.Fail();
+                LOGW("Dual HEVC unavailable, requesting packed stereo");
+            }
+        }
+    }
+#endif
     // Start receiving video packets (bind socket BEFORE telling server we're ready)
     bool receivingStarted = false;
     if (networkReceiver_)
@@ -3337,9 +3386,23 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     }
 
     RefreshCurrentDisplayRate("ClientConnect", true);
+#ifdef OXRSYS_DUAL_EYE
+    // An accepted rate change takes effect across XR frames. Sleeping here
+    // would delay those frames and leave the server paced at the old rate.
+    if (usbAdb && server.refreshRateHz && clientRefreshRateHz_ != server.refreshRateHz)
+    {
+        pendingUsbRefreshHz_ = server.refreshRateHz;
+        remainingRefreshFrames_ = 8;
+        return;
+    }
+#endif
+    FinishClientConnect();
+}
 
-    // NOW send ClientConnect — server will start sending video, and we're already listening
-    SendClientConnect(serverIp);
+void XrApp::FinishClientConnect()
+{
+    const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+    SendClientConnect(serverIp_);
     StartControlReceiver();
     ConnectionState expectedConnecting = ConnectionState::Connecting;
     if (connectionState_.compare_exchange_strong(expectedConnecting, ConnectionState::Connected))
@@ -3386,6 +3449,11 @@ void XrApp::SendClientConnect(const char* serverIp)
         protocol::CLIENT_CAPABILITY_CLIENT_UPSCALING |
         protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE |
         protocol::CLIENT_CAPABILITY_CONTROL_REPLIES;
+    if (usbAdb && dualOffered_)
+    {
+        connect.clientCapabilities &= ~protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE;
+        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_DUAL_EYE;
+    }
     if (foveationAvailable_ && foveationConfigurationAvailable_ && swapchainUpdateAvailable_)
     {
         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CLIENT_FOVEATION;
@@ -4250,7 +4318,33 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     }
 
     std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
-    if (videoDecoder_ && (!videoDecoder_->IsInitialized() || videoDecoder_->GetCodec() != videoCodec))
+    const auto eye = flags & protocol::VIDEO_FLAG_STEREO;
+    const bool split = eye == protocol::VIDEO_FLAG_LEFT_EYE || eye == protocol::VIDEO_FLAG_RIGHT_EYE;
+    if (split)
+    {
+        if (!dualOffered_ || !rightDecoder_ || videoCodec != protocol::VideoCodec::H265 ||
+            (flags & protocol::VIDEO_FLAG_PACKED_ALPHA))
+        {
+            FallbackToPacked("unexpected stream layout");
+            return;
+        }
+        dualActive_.store(true);
+        dualWatchdog_.Input(SteadyClockNowNs() / 1000000);
+    }
+    else if (rightDecoder_)
+    {
+        if (dualActive_)
+        {
+            FallbackToPacked("layout changed mid-stream");
+            return;
+        }
+        LOGI("Server selected packed stereo");
+        rightDecoder_.reset();
+        videoDecoder_->Shutdown();
+        dualOffered_.store(false);
+    }
+    auto& decoder = (split && eye == protocol::VIDEO_FLAG_RIGHT_EYE) ? rightDecoder_ : videoDecoder_;
+    if (decoder && (!decoder->IsInitialized() || decoder->GetCodec() != videoCodec))
     {
         const uint32_t currentVideoWidth = videoWidth_.load();
         const uint32_t currentVideoHeight = videoHeight_.load();
@@ -4259,36 +4353,38 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
         const uint32_t decoderMaxWidth = std::max(decoderWidth, currentVideoWidth);
         const uint32_t decoderMaxHeight =
             std::max(decoderHeight, currentVideoHeight + protocol::PackedAlphaRows(currentVideoHeight));
-        if (videoDecoder_->IsInitialized())
+        if (decoder->IsInitialized())
         {
             LOGW("Video codec changed from %u to %u; recreating decoder",
-                 static_cast<uint32_t>(videoDecoder_->GetCodec()),
+                 static_cast<uint32_t>(decoder->GetCodec()),
                  static_cast<uint32_t>(videoCodec));
         }
-        if (!videoDecoder_->Initialize(decoderWidth, decoderHeight,
+        if (!decoder->Initialize(decoderWidth, decoderHeight,
                                        decoderMaxWidth, decoderMaxHeight, videoCodec))
         {
             LOGE("Failed to initialize decoder for codec=%u (%s)",
                  codec, VideoCodecName(videoCodec));
             return;
         }
-        activeVideoCodec_.store(videoCodec);
     }
 
+    activeVideoCodec_.store(videoCodec);
     const bool keyframe = (flags & protocol::VIDEO_FLAG_KEYFRAME) != 0;
-    if (decoderAwaitingKeyframe_.load() && !keyframe)
+    const uint8_t streamMask = split ? static_cast<uint8_t>(eye) : static_cast<uint8_t>(protocol::VIDEO_FLAG_STEREO);
+    const uint8_t missing = waitingForKeyframeMask_.load();
+    if ((missing & streamMask) && !keyframe)
     {
         // A frame the decoder never received is referenced by this one.
         return;
     }
 
-    if (videoDecoder_ && videoDecoder_->IsInitialized())
+    if (decoder && decoder->IsInitialized())
     {
         const bool alphaBlend = (flags & protocol::VIDEO_FLAG_ALPHA_BLEND) != 0;
         streamHasPackedAlpha_.store((flags & protocol::VIDEO_FLAG_PACKED_ALPHA) != 0);
-        bool submitted = videoDecoder_->SubmitNalUnit(
-            data, size, timestampNs / 1000, receiveTimeNs, alphaBlend);
-        decoderAwaitingKeyframe_.store(!submitted);
+        bool submitted = decoder->SubmitNalUnit(
+            data, size, timestampNs / 1000, receiveTimeNs, alphaBlend, split ? 1200 : 0);
+        waitingForKeyframeMask_.store(UpdateKeyframeMask(missing, streamMask, keyframe, submitted));
         if (!submitted)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
@@ -4437,6 +4533,9 @@ void XrApp::RunFrame()
 
     if (!running_ || !sessionRunning_)
     {
+#ifdef OXRSYS_DUAL_EYE
+        hud_.Reset();
+#endif
         return;
     }
 
@@ -4447,6 +4546,9 @@ void XrApp::RunFrame()
     if (XR_FAILED(waitResult))
     {
         LOGE("xrWaitFrame failed: %d", waitResult);
+#ifdef OXRSYS_DUAL_EYE
+        hud_.Reset();
+#endif
         return;
     }
 
@@ -4464,12 +4566,26 @@ void XrApp::RunFrame()
         }
     }
 
+    if (remainingRefreshFrames_ > 0 &&
+        (--remainingRefreshFrames_ == 0 || clientRefreshRateHz_ == pendingUsbRefreshHz_))
+    {
+        remainingRefreshFrames_ = 0;
+        if (connectionState_.load() == ConnectionState::Connecting)
+        {
+            LOGI("USB frame timing confirmed %uHz (requested %uHz)", clientRefreshRateHz_, pendingUsbRefreshHz_);
+            FinishClientConnect();
+        }
+    }
+
     // xrBeginFrame
     XrFrameBeginInfo beginInfo = {XR_TYPE_FRAME_BEGIN_INFO};
     XrResult beginResult = xrBeginFrame(session_, &beginInfo);
     if (XR_FAILED(beginResult))
     {
         LOGE("xrBeginFrame failed: %d", beginResult);
+#ifdef OXRSYS_DUAL_EYE
+        hud_.Reset();
+#endif
         return;
     }
 
@@ -4488,8 +4604,9 @@ void XrApp::RunFrame()
     };
     XrCompositionLayerPassthroughFB passthroughCompositionLayer = {
         XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
-    const XrCompositionLayerBaseHeader* layers[2] = {};
+    const XrCompositionLayerBaseHeader* layers[3] = {};
     uint32_t layerCount = 0;
+    bool renderedVideo = false;
 
     if (frameState.shouldRender == XR_TRUE)
     {
@@ -4537,7 +4654,7 @@ void XrApp::RunFrame()
 
         // Render to swapchains
         bool swapchainsReady = false;
-        const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
+        renderedVideo = RenderFrame(frameState.predictedDisplayTime, &swapchainsReady);
         bool submitPassthroughLayer = false;
         if (renderedVideo)
         {
@@ -4633,6 +4750,20 @@ void XrApp::RunFrame()
         SendTracking(trackingPacket);
     }
 
+#ifdef OXRSYS_DUAL_EYE
+    bool hudSubmitted = false;
+    if (renderedVideo && hudResumed_ && layerCount < maxLayerCount_ &&
+        transportMode_ == TransportMode::UsbAdbTcp && IsConnected() && !needsReconnect_ &&
+        (sessionState_ == XR_SESSION_STATE_VISIBLE || sessionState_ == XR_SESSION_STATE_FOCUSED))
+    {
+        hudSubmitted = hud_.Submit(session_, viewSpace_, frameState.predictedDisplayTime, layers, layerCount);
+    }
+    else
+    {
+        hud_.Reset();
+    }
+#endif
+
     // xrEndFrame
     XrFrameEndInfo endInfo = {XR_TYPE_FRAME_END_INFO};
     endInfo.displayTime = frameState.predictedDisplayTime;
@@ -4641,6 +4772,9 @@ void XrApp::RunFrame()
     endInfo.layers = (layerCount > 0) ? layers : nullptr;
 
     XrResult endResult = xrEndFrame(session_, &endInfo);
+#ifdef OXRSYS_DUAL_EYE
+    if (hudSubmitted) hud_.OnEndFrame(endResult);
+#endif
     if (XR_FAILED(endResult))
     {
         LOGE("xrEndFrame failed: %d", endResult);
@@ -4667,7 +4801,7 @@ void XrApp::RunFrame()
         auto now = std::chrono::steady_clock::now();
         // A lost frame breaks the reference chain: frames are held back until a keyframe, so keep
         // asking for one (spaced by the cooldown) in case a request or the IDR itself is lost.
-        if ((decoderAwaitingKeyframe_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
+        if ((waitingForKeyframeMask_.load() || networkReceiver_->IsAwaitingKeyframe()) &&
             now - lastKeyframeRequestTime_ >= kKeyframeRequestCooldown)
         {
             const uint32_t losses = pendingDecoderSubmitFailures_.exchange(0) +
@@ -4680,31 +4814,16 @@ void XrApp::RunFrame()
     SendLatencyReport();
 }
 
+#include "DualVideo.inc"
+
 bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
 {
     // Try to get a decoded frame from the video decoder
     bool hasVideo = false;
     bool reusingPresentedFrame = false;
-    bool decoderReady = false;
-    bool acquiredFrame = false;
-    VideoDecoder::DecodedFrame frame;
     {
-        std::lock_guard<std::mutex> decoderLock(videoDecoderMutex_);
-        if (videoDecoder_ && videoDecoder_->IsInitialized())
-        {
-            decoderReady = true;
-            acquiredFrame = videoDecoder_->AcquireFrame(&frame, []() { glFinish(); });
-            if (acquiredFrame && frame.hardwareBuffer != nullptr)
-            {
-                // Hold an independent reference so a concurrent decoder reconfiguration cannot
-                // free the underlying AImage before EGLImage binds the buffer to videoTexture_.
-                AHardwareBuffer_acquire(frame.hardwareBuffer);
-            }
-        }
-    }
-    if (decoderReady)
-    {
-        if (acquiredFrame)
+        VideoDecoder::DecodedFrame frame;
+        if (AcquireVideo(frame))
         {
             decodedFrameCount_++;
             if (decodedFrameCount_ <= 5 || decodedFrameCount_ % 300 == 0)
@@ -4758,148 +4877,107 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime, bool* swapchainsReady)
                     (double)(frame.localAcquireTimeNs - frame.localSubmitTimeNs) / 1.0e6);
             }
 
-            // Import AHardwareBuffer as EGLImage and bind to GL_TEXTURE_EXTERNAL_OES.
-            // The GPU handles YUV→RGB conversion natively — zero CPU copy.
-            if (frame.hardwareBuffer != nullptr)
+            uint32_t sampleWidth = frame.bufferWidth;
+            uint32_t sampleHeight = frame.bufferHeight;
+            if (sampleWidth == 0)
             {
-                EGLClientBuffer clientBuf =
-                    eglGetNativeClientBufferANDROID_(frame.hardwareBuffer);
+                sampleWidth = 1;
+            }
+            if (sampleHeight == 0)
+            {
+                sampleHeight = 1;
+            }
 
-                if (clientBuf != nullptr)
-                {
-                    EGLint imageAttribs[] = {
-                        EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
-                        EGL_NONE
-                    };
+            uint32_t visibleWidth = frame.bufferWidth > 0 ? frame.bufferWidth : sampleWidth;
+            uint32_t visibleHeight = frame.bufferHeight > 0 ? frame.bufferHeight : sampleHeight;
 
-                    EGLImageKHR eglImage = eglCreateImageKHR_(
-                        eglDisplay_, EGL_NO_CONTEXT,
-                        EGL_NATIVE_BUFFER_ANDROID,
-                        clientBuf, imageAttribs);
+            int32_t cropLeft = 0;
+            int32_t cropRight = static_cast<int32_t>(visibleWidth);
+            int32_t cropTop = 0;
+            int32_t cropBottom = static_cast<int32_t>(visibleHeight);
 
-                    if (eglImage != EGL_NO_IMAGE_KHR)
-                    {
-                        glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
-                        glEGLImageTargetTexture2DOES_(GL_TEXTURE_EXTERNAL_OES, eglImage);
-                        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+            int32_t requestedCropWidth = frame.cropRight - frame.cropLeft;
+            int32_t requestedCropHeight = frame.cropBottom - frame.cropTop;
+            bool useCropWidth = IsNearlyFullExtent(visibleWidth, requestedCropWidth);
+            bool useCropHeight = IsNearlyFullExtent(visibleHeight, requestedCropHeight);
 
-                        uint32_t sampleWidth = frame.bufferWidth;
-                        uint32_t sampleHeight = frame.bufferHeight;
-                        if (sampleWidth == 0)
-                        {
-                            sampleWidth = 1;
-                        }
-                        if (sampleHeight == 0)
-                        {
-                            sampleHeight = 1;
-                        }
+            if (useCropWidth)
+            {
+                cropLeft = std::clamp(frame.cropLeft, 0, (int32_t)visibleWidth - 1);
+                cropRight = std::clamp(frame.cropRight, cropLeft + 1,
+                                      (int32_t)visibleWidth);
+            }
 
-                        uint32_t visibleWidth = frame.bufferWidth > 0 ? frame.bufferWidth : sampleWidth;
-                        uint32_t visibleHeight = frame.bufferHeight > 0 ? frame.bufferHeight : sampleHeight;
+            if (useCropHeight)
+            {
+                cropTop = std::clamp(frame.cropTop, 0, (int32_t)visibleHeight - 1);
+                cropBottom = std::clamp(frame.cropBottom, cropTop + 1,
+                                       (int32_t)visibleHeight);
+            }
 
-                        int32_t cropLeft = 0;
-                        int32_t cropRight = static_cast<int32_t>(visibleWidth);
-                        int32_t cropTop = 0;
-                        int32_t cropBottom = static_cast<int32_t>(visibleHeight);
+            videoContentUMin_ = ClampNormalized(
+                static_cast<float>(cropLeft) / static_cast<float>(sampleWidth));
+            videoContentUMax_ = ClampNormalized(
+                static_cast<float>(cropRight) / static_cast<float>(sampleWidth));
+            videoContentVMin_ = ClampNormalized(
+                static_cast<float>(cropTop) / static_cast<float>(sampleHeight));
+            videoContentVMax_ = ClampNormalized(
+                static_cast<float>(cropBottom) / static_cast<float>(sampleHeight));
+            videoContentWidth_ = static_cast<uint32_t>(cropRight - cropLeft);
+            videoContentHeight_ = static_cast<uint32_t>(cropBottom - cropTop);
 
-                        int32_t requestedCropWidth = frame.cropRight - frame.cropLeft;
-                        int32_t requestedCropHeight = frame.cropBottom - frame.cropTop;
-                        bool useCropWidth = IsNearlyFullExtent(visibleWidth, requestedCropWidth);
-                        bool useCropHeight = IsNearlyFullExtent(visibleHeight, requestedCropHeight);
+            hasVideo = true;
+            // The update's encodedHeight is the eyes only; packed alpha rows sit below them.
+            const uint32_t deferredFrameHeight = streamHasPackedAlpha_.load()
+                ? frameDeferredStreamConfig_.encodedHeight +
+                      protocol::PackedAlphaRows(frameDeferredStreamConfig_.encodedHeight)
+                : frameDeferredStreamConfig_.encodedHeight;
+            const bool frameHasDeferredSize = hasFrameDeferredStreamConfig_ &&
+                static_cast<uint32_t>(cropRight - cropLeft) == frameDeferredStreamConfig_.encodedWidth &&
+                static_cast<uint32_t>(cropBottom - cropTop) == deferredFrameHeight;
+            if (frameHasDeferredSize ||
+                (hasFrameDeferredStreamConfig_ &&
+                 std::chrono::steady_clock::now() - frameDeferredStreamConfigSince_ >
+                     std::chrono::milliseconds(500)))
+            {
+                hasFrameDeferredStreamConfig_ = false;
+                ApplyStreamConfigParameters(frameDeferredStreamConfig_);
+            }
+            hasVideoTexture_ = true;
+            lastVideoFrameTime_ = std::chrono::steady_clock::now();
+            shellHint_ = {};
+            if (transportMode_ == TransportMode::WifiUdp)
+            {
+                RememberWifiServer(serverIp_);
+            }
+            presentedVideoFrame_.valid = true;
+            presentedVideoFrame_.texture = videoTexture_;
+            presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;
+            presentedVideoFrame_.localReceiveTimeNs = frame.localReceiveTimeNs;
+            presentedVideoFrame_.localSubmitTimeNs = frame.localSubmitTimeNs;
+            presentedVideoFrame_.localAcquireTimeNs = frame.localAcquireTimeNs;
+            presentedVideoFrame_.renderPose = matchedRenderPose;
+            presentedVideoFrame_.hasRenderPose = hasMatchedRenderPose;
+            presentedVideoFrame_.alphaBlend = frame.alphaBlend;
+            if (frame.alphaBlend && !hasObservedProtocolAlphaFrame_)
+            {
+                LOGI("First alpha-blend video frame received");
+            }
+            hasObservedProtocolAlphaFrame_ =
+                hasObservedProtocolAlphaFrame_ || frame.alphaBlend;
+            presentedVideoFrame_.headsetPoseAtPresentation = BuildCurrentHeadPose();
+            presentedVideoFrame_.consecutiveReuses = 0;
+            (void)usedRenderPoseFallback;
 
-                        if (useCropWidth)
-                        {
-                            cropLeft = std::clamp(frame.cropLeft, 0, (int32_t)visibleWidth - 1);
-                            cropRight = std::clamp(frame.cropRight, cropLeft + 1,
-                                                  (int32_t)visibleWidth);
-                        }
-
-                        if (useCropHeight)
-                        {
-                            cropTop = std::clamp(frame.cropTop, 0, (int32_t)visibleHeight - 1);
-                            cropBottom = std::clamp(frame.cropBottom, cropTop + 1,
-                                                   (int32_t)visibleHeight);
-                        }
-
-                        videoContentUMin_ = ClampNormalized(
-                            static_cast<float>(cropLeft) / static_cast<float>(sampleWidth));
-                        videoContentUMax_ = ClampNormalized(
-                            static_cast<float>(cropRight) / static_cast<float>(sampleWidth));
-                        videoContentVMin_ = ClampNormalized(
-                            static_cast<float>(cropTop) / static_cast<float>(sampleHeight));
-                        videoContentVMax_ = ClampNormalized(
-                            static_cast<float>(cropBottom) / static_cast<float>(sampleHeight));
-                        videoContentWidth_ = static_cast<uint32_t>(cropRight - cropLeft);
-                        videoContentHeight_ = static_cast<uint32_t>(cropBottom - cropTop);
-
-                        hasVideo = true;
-                        // The update's encodedHeight is the eyes only; packed alpha rows sit below them.
-                        const uint32_t deferredFrameHeight = streamHasPackedAlpha_.load()
-                            ? frameDeferredStreamConfig_.encodedHeight +
-                                  protocol::PackedAlphaRows(frameDeferredStreamConfig_.encodedHeight)
-                            : frameDeferredStreamConfig_.encodedHeight;
-                        const bool frameHasDeferredSize = hasFrameDeferredStreamConfig_ &&
-                            static_cast<uint32_t>(cropRight - cropLeft) == frameDeferredStreamConfig_.encodedWidth &&
-                            static_cast<uint32_t>(cropBottom - cropTop) == deferredFrameHeight;
-                        if (frameHasDeferredSize ||
-                            (hasFrameDeferredStreamConfig_ &&
-                             std::chrono::steady_clock::now() - frameDeferredStreamConfigSince_ >
-                                 std::chrono::milliseconds(500)))
-                        {
-                            hasFrameDeferredStreamConfig_ = false;
-                            ApplyStreamConfigParameters(frameDeferredStreamConfig_);
-                        }
-                        hasVideoTexture_ = true;
-                        lastVideoFrameTime_ = std::chrono::steady_clock::now();
-                        shellHint_ = {};
-                        if (transportMode_ == TransportMode::WifiUdp)
-                        {
-                            RememberWifiServer(serverIp_);
-                        }
-                        presentedVideoFrame_.valid = true;
-                        presentedVideoFrame_.texture = videoTexture_;
-                        presentedVideoFrame_.presentationTimeUs = frame.presentationTimeUs;
-                        presentedVideoFrame_.localReceiveTimeNs = frame.localReceiveTimeNs;
-                        presentedVideoFrame_.localSubmitTimeNs = frame.localSubmitTimeNs;
-                        presentedVideoFrame_.localAcquireTimeNs = frame.localAcquireTimeNs;
-                        presentedVideoFrame_.renderPose = matchedRenderPose;
-                        presentedVideoFrame_.hasRenderPose = hasMatchedRenderPose;
-                        presentedVideoFrame_.alphaBlend = frame.alphaBlend;
-                        if (frame.alphaBlend && !hasObservedProtocolAlphaFrame_)
-                        {
-                            LOGI("First alpha-blend video frame received");
-                        }
-                        hasObservedProtocolAlphaFrame_ =
-                            hasObservedProtocolAlphaFrame_ || frame.alphaBlend;
-                        presentedVideoFrame_.headsetPoseAtPresentation = BuildCurrentHeadPose();
-                        presentedVideoFrame_.consecutiveReuses = 0;
-                        (void)usedRenderPoseFallback;
-
-                        if (decodedFrameCount_ <= 5 || decodedFrameCount_ % 300 == 0)
-                        {
-                            LOGI("Video content UVs: u=[%.5f, %.5f] v=[%.5f, %.5f] "
-                                 "(buffer=%ux%u stride=%u crop=[%d,%d - %d,%d] useCrop=%d/%d)",
-                                 videoContentUMin_, videoContentUMax_,
-                                 videoContentVMin_, videoContentVMax_,
-                                 frame.bufferWidth, frame.bufferHeight, frame.bufferStride,
-                                 frame.cropLeft, frame.cropTop, frame.cropRight, frame.cropBottom,
-                                 useCropWidth ? 1 : 0, useCropHeight ? 1 : 0);
-                        }
-
-                        // EGLImage can be destroyed after binding — texture retains the reference
-                        eglDestroyImageKHR_(eglDisplay_, eglImage);
-                    }
-                    else if (decodedFrameCount_ <= 5)
-                    {
-                        LOGE("eglCreateImageKHR failed: 0x%x", eglGetError());
-                    }
-                }
-                else if (decodedFrameCount_ <= 5)
-                {
-                    LOGE("eglGetNativeClientBufferANDROID failed");
-                }
-                AHardwareBuffer_release(frame.hardwareBuffer);
-                frame.hardwareBuffer = nullptr;
+            if (decodedFrameCount_ <= 5 || decodedFrameCount_ % 300 == 0)
+            {
+                LOGI("Video content UVs: u=[%.5f, %.5f] v=[%.5f, %.5f] "
+                     "(buffer=%ux%u stride=%u crop=[%d,%d - %d,%d] useCrop=%d/%d)",
+                     videoContentUMin_, videoContentUMax_,
+                     videoContentVMin_, videoContentVMax_,
+                     frame.bufferWidth, frame.bufferHeight, frame.bufferStride,
+                     frame.cropLeft, frame.cropTop, frame.cropRight, frame.cropBottom,
+                     useCropWidth ? 1 : 0, useCropHeight ? 1 : 0);
             }
 
         }
@@ -5067,8 +5145,9 @@ void XrApp::BlitVideoToSwapchain(int eye)
     float contentVMax = videoContentVMax_;
     float contentMidU = contentUMin + (contentUMax - contentUMin) * 0.5f;
 
-    float uMin = (eye == 0) ? contentUMin : contentMidU;
-    float uMax = (eye == 0) ? contentMidU : contentUMax;
+    const bool dual = dualActive_.load();
+    float uMin = (dual || eye == 0) ? contentUMin : contentMidU;
+    float uMax = (!dual && eye == 0) ? contentMidU : contentUMax;
 
     const bool packedAlpha = streamHasPackedAlpha_.load() && videoContentWidth_ > 0 && videoContentHeight_ > 0;
     const uint32_t eyeHeight = packedAlpha ? protocol::PackedAlphaEyeHeight(videoContentHeight_) : videoContentHeight_;
@@ -5081,7 +5160,7 @@ void XrApp::BlitVideoToSwapchain(int eye)
 
     glUseProgram(blitProgram_);
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoTexture_);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, dual && eye == 1 ? rightTexture_ : videoTexture_);
     glUniform2f(blitEyeSourceMinUniform_, uMin, contentVMin);
     glUniform2f(blitEyeSourceMaxUniform_, uMax, eyeVMax);
     glUniform2f(blitLogicalTexelSizeUniform_, decodedTexelWidth_ * 2.0f, decodedTexelHeight_);
