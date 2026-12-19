@@ -330,3 +330,9 @@ default network and the notice clears on its own.
 - The current path is optimized for low-latency iteration, not for wide-network robustness.
 - Rotation smoothness depends on render-pose match rate staying near 100%; misses should be investigated alongside displayed frame age, stale-frame reuse, dropped frames, NACKs, and keyframe requests.
 - Regular PICO validation is newer than Quest validation and should be kept in the log matrix when controller or hand tracking changes.
+
+## Experimental dual-eye streaming
+
+The separate `-PdualEye=true` Android build has the application suffix `.dual` and display name OXRSys Dual. It waits for USB ADB and does not use Wi-Fi discovery. Set `OXRSYS_SPLIT_EYES=1` only for the host process to opt into experimental HEVC splitting. The stock build receives packed video. The Dual companion can also receive game audio and a right-eye overlay over separate ADB forwards. Both need an external sender. See the experimental sections of `docs/protocol.md`. Test real headset playback, stereo orientation and reconnects separately from the native encoder tests.
+
+After building the Android client, set `ANDROID_NDK_HOME` to the installed NDK and run `tests/run_quest_hud.sh` on macOS. It exercises the overlay protocol on loopback, expiry, reconnects and frame submission with simulated OpenXR and OpenGL ES calls. Confirm alignment, contrast and motion separately in the headset.

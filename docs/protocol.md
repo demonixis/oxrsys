@@ -194,6 +194,16 @@ environment modes and marks source-alpha frames for explicit MR apps. The headse
 OpenXR runtime exposes `XR_FB_passthrough`, reports `supportsPassthrough`, and successfully creates
 the passthrough objects. Runtime status reports `passthrough_ready` only when both sides are true.
 
+### Experimental USB dual HEVC
+
+The local fork uses a private capability bit `CLIENT_CAPABILITY_DUAL_EYE` (0x40000000). Recheck the allocation before rebasing. Only an opted-in host and a client with two available decoders can select it. Fixed-rate 8-bit HEVC on USB ADB uses the speed preset and excludes packed alpha. The existing announcement still describes the packed dimensions. Each eye stream is half the width, with the same height, pose, frame index and presentation time. A TCP video record carries an Annex B access unit including any required parameter sets. Its existing eye flags select left or right. Both flags together still describe one packed frame.
+
+After an interruption longer than 100 ms, the dual encoder advances its internal rate-control clock by one nominal refresh interval. This prevents a long map load from accumulating a bitrate allowance that overloads the decoders on resume. The USB records keep the original pose timestamps.
+
+Each dual decoder can hold one unconsumed output image before Android replaces it. Fresh images are read in order. Once the first eye has spent at least 28 ms in the receiver, about two refreshes at 72 Hz, the client tries to catch up to the later eye. Packed playback retains the original acquisition behavior.
+
+The client stages both outputs and replaces the displayed textures only as a matched pair. It drops stale or older images, retains the previous complete pair, and uses ordered reads to find the partner of a waiting image. Only sustained video input without matched output counts as a decoder stall. A stall reconnects in packed mode. A single retry after sustained healthy packed playback prevents a loop of reconnects.
+
 ## Tracking Stream
 
 `TrackingPacket` carries the same payload over UDP tracking packets or TCP `Tracking` records:
@@ -295,6 +305,19 @@ The protocol reserves stereo 48 kHz float PCM speaker audio over UDP `AUDIO_PORT
 records. The wire structs are present so clients and frontends can parse the protocol safely, but the
 runtime does not advertise `SERVER_FEATURE_HEADSET_AUDIO` until a real capture/playback path is
 attached. Microphone input is out of scope for this speaker-only path.
+
+### Optional external game audio
+
+The experimental Android app accepts an independent loopback TCP forward to port 9947 while its activity is resumed. This is a game-side PCM bridge outside the runtime audio protocol. It never sets the server audio feature flag. The sender writes ASCII `QPCM`, three little-endian unsigned 32-bit values (sample rate, bytes per stereo frame, frame count), then interleaved left and right IEEE floating point samples. Eight bytes per frame means two floats. Sixteen means two doubles. The receiver validates lengths, converts to float, discards stale whole blocks and writes on a separate AudioTrack thread. A partial write resumes at the first unwritten sample. After 250 ms with no progress the receiver releases the track and accepts another stream. No speaker setting or microphone permission changes.
+
+### Optional right-eye overlay
+
+The Dual client accepts an independent TCP connection on loopback port 9952. A game can forward this port over ADB to supply a transparent sight. The headset submits a right-eye quad in VIEW space above the projection layer. The cockpit keeps its normal reprojection. This experiment uses a fixed quad size and placement and needs a separate game-side sender.
+
+1. Wait for the client to send `QHR1`. Use little-endian unsigned 32-bit integers below.
+2. Send `QHG1`, a sequence number starting at 1 and increasing, and the compressed byte count. Zero bytes clears the overlay. Otherwise send one gzip member of at most 1 MiB containing exactly 1920 × 1080 premultiplied RGBA8 pixels in top-to-bottom row order.
+3. The client adds a dark outline and keeps the latest image. It sends `QHA1` and the submitted sequence after a successful `xrEndFrame`. This confirms submission only. Older queued updates can be superseded.
+4. An image expires 600 ms after receipt. Clear on exit. On disconnect, reconnect and restart the sequence at 1.
 
 ## Session Lifecycle
 
