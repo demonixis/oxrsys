@@ -86,6 +86,13 @@ target_link_libraries(oxrsys_android PRIVATE
     openxr_loader
 )
 
+# The .dual Gradle variant passes this define through cppFlags.
+if(CMAKE_CXX_FLAGS MATCHES "(^| )-DOXRSYS_DUAL_EYE=1( |$)")
+    target_sources(oxrsys_android PRIVATE QuestHudLayer.cpp QuestHudStream.cpp)
+    target_include_directories(oxrsys_android PRIVATE ${openxr_SOURCE_DIR}/src/common)
+    target_link_libraries(oxrsys_android PRIVATE z)
+endif()
+
 if(OXRSYS_ANDROID_STABLE_RELEASE)
     target_compile_options(oxrsys_android PRIVATE
         -O0

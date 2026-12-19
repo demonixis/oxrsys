@@ -63,7 +63,7 @@ VideoDecoder::~VideoDecoder()
 }
 
 bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth, uint32_t maxHeight,
-                              protocol::VideoCodec videoCodec)
+                              protocol::VideoCodec videoCodec, bool paired)
 {
     const char* mimeType = CodecMimeType(videoCodec);
     if (mimeType == nullptr)
@@ -107,7 +107,7 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
     media_status_t imgStatus = AImageReader_new(
         newMaxWidth, newMaxHeight,
         AIMAGE_FORMAT_YUV_420_888,
-        3,  // maxImages — allows a decoder output thread plus one held render image
+        3,  // current, staged and one pending paired image
         &newImageReader);
 
     if (imgStatus != AMEDIA_OK || newImageReader == nullptr)
@@ -200,6 +200,7 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
 
     maxWidth_ = newMaxWidth;
     maxHeight_ = newMaxHeight;
+    paired_ = paired;
     activeCodec_ = videoCodec;
     imageReader_ = newImageReader;
     outputWindow_ = newOutputWindow;
@@ -222,6 +223,9 @@ void VideoDecoder::Shutdown()
         outputThread_.join();
     }
 
+    if (readyImage_) AImage_delete(readyImage_);
+    readyImage_ = nullptr;
+    DiscardStaged();
     if (currentImage_ != nullptr)
     {
         AImage_delete(currentImage_);
@@ -253,15 +257,15 @@ void VideoDecoder::Shutdown()
 }
 
 bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
-                                 int64_t receiveTimeNs, bool alphaBlend)
+                                 int64_t receiveTimeNs, bool alphaBlend, int64_t inputWaitUs)
 {
     if (codec_ == nullptr)
     {
         return false;
     }
 
-    // Get an input buffer (non-blocking)
-    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
+    // Dual USB can wait briefly for the codec to return an input slot.
+    ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, inputWaitUs);
     if (bufferIndex < 0)
     {
         return false;  // No buffer available, try again next frame
@@ -323,6 +327,7 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
         }
 
         // Release to surface (render = true) so AImageReader receives the frame
+        if (paired_) LatchOutput();
         AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);
         releasedCount++;
         outputFramesReleasedSinceAcquire_.fetch_add(1);
@@ -341,28 +346,84 @@ void VideoDecoder::OutputThreadMain()
             break;
         }
         FlushOutputToSurface(1000);
+        if (paired_) LatchOutput();
     }
     LOGI("Decoder output thread ended");
 }
 
+// Android may replace the last unconsumed output before the next display
+// tick. Hold one image if its mate is late. No additional frames are queued.
+void VideoDecoder::LatchOutput()
+{
+    std::lock_guard<std::mutex> lock(imageMutex_);
+    if (readyImage_) return;
+    AImage* image = nullptr;
+    if (AImageReader_acquireNextImage(imageReader_, &image) == AMEDIA_OK) readyImage_ = image;
+}
+
+AImage* VideoDecoder::TakeOutput(bool latest)
+{
+    if (!paired_)
+    {
+        AImage* output = nullptr;
+        auto result = latest ? AImageReader_acquireLatestImage(imageReader_, &output)
+                             : AImageReader_acquireNextImage(imageReader_, &output);
+        return result == AMEDIA_OK ? output : nullptr;
+    }
+    std::lock_guard<std::mutex> lock(imageMutex_);
+    AImage* image = readyImage_;
+    readyImage_ = nullptr;
+    if (image && !latest) return image;
+    AImage* next = nullptr;
+    auto result = latest && !image
+        ? AImageReader_acquireLatestImage(imageReader_, &next)
+        : AImageReader_acquireNextImage(imageReader_, &next);
+    if (result != AMEDIA_OK || !next) return image;
+    if (image) AImage_delete(image);
+    return next;
+}
+
 bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrevious)())
 {
+    if (!StageFrame(outFrame)) return false;
+    if (currentImage_ && beforeReleasePrevious) beforeReleasePrevious();
+    PromoteStaged();
+    return true;
+}
+
+void VideoDecoder::PromoteStaged()
+{
+    if (!stagedImage_) return;
+    ReleaseFrame();
+    currentImage_ = stagedImage_;
+    stagedImage_ = nullptr;
+}
+
+void VideoDecoder::DiscardStaged()
+{
+    if (stagedImage_) AImage_delete(stagedImage_);
+    stagedImage_ = nullptr;
+}
+
+bool VideoDecoder::StageFrame(DecodedFrame* outFrame, bool latest)
+{
+    if (stagedImage_ && outFrame)
+    {
+        *outFrame = stagedFrame_;
+        return true;
+    }
     if (codec_ == nullptr || imageReader_ == nullptr || outFrame == nullptr)
     {
         return false;
     }
 
-    // Acquire the latest decoded image (drops older images automatically)
-    AImage* nextImage = nullptr;
-    media_status_t status = AImageReader_acquireLatestImage(imageReader_, &nextImage);
-    if (status != AMEDIA_OK || nextImage == nullptr)
-    {
-        return false;  // No image available yet
-    }
+    // Ordered reads keep a waiting eye from losing its matching partner.
+    AImage* nextImage = TakeOutput(latest);
+    if (!nextImage) return false;
 
     // Get AHardwareBuffer for zero-copy GPU rendering
     AHardwareBuffer* hwBuffer = nullptr;
-    status = AImage_getHardwareBuffer(nextImage, &hwBuffer);
+    media_status_t status = AImage_getHardwareBuffer(nextImage, &hwBuffer);
     if (status != AMEDIA_OK || hwBuffer == nullptr)
     {
         LOGE("Failed to get AHardwareBuffer from AImage: %d", status);
@@ -370,34 +431,27 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
         return false;
     }
 
-    if (currentImage_ != nullptr)
-    {
-        if (beforeReleasePrevious != nullptr)
-        {
-            beforeReleasePrevious();
-        }
-        AImage_delete(currentImage_);
-    }
-    currentImage_ = nextImage;
+    *outFrame = {};
+    stagedImage_ = nextImage;
     const uint32_t outputFramesReleased = outputFramesReleasedSinceAcquire_.exchange(0);
 
     // Get timestamp
     int64_t timestampNs = 0;
-    AImage_getTimestamp(currentImage_, &timestampNs);
+    AImage_getTimestamp(stagedImage_, &timestampNs);
 
     int32_t imageWidth = 0;
     int32_t imageHeight = 0;
-    if (AImage_getWidth(currentImage_, &imageWidth) != AMEDIA_OK || imageWidth <= 0)
+    if (AImage_getWidth(stagedImage_, &imageWidth) != AMEDIA_OK || imageWidth <= 0)
     {
         imageWidth = static_cast<int32_t>(maxWidth_);
     }
-    if (AImage_getHeight(currentImage_, &imageHeight) != AMEDIA_OK || imageHeight <= 0)
+    if (AImage_getHeight(stagedImage_, &imageHeight) != AMEDIA_OK || imageHeight <= 0)
     {
         imageHeight = static_cast<int32_t>(maxHeight_);
     }
 
     AImageCropRect cropRect = {};
-    if (AImage_getCropRect(currentImage_, &cropRect) != AMEDIA_OK ||
+    if (AImage_getCropRect(stagedImage_, &cropRect) != AMEDIA_OK ||
         cropRect.right <= cropRect.left || cropRect.bottom <= cropRect.top)
     {
         cropRect.left = 0;
@@ -442,6 +496,7 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
         outFrame->alphaBlend = metadata.alphaBlend;
     }
 
+    stagedFrame_ = *outFrame;
     return true;
 }
 

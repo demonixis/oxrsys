@@ -38,10 +38,16 @@ static void app_handle_cmd(struct android_app* app, int32_t cmd)
     case APP_CMD_RESUME:
         LOGI("APP_CMD_RESUME");
         state->resumed = true;
+#ifdef OXRSYS_DUAL_EYE
+        state->xrApp.SetHudResumed(true);
+#endif
         break;
     case APP_CMD_PAUSE:
         LOGI("APP_CMD_PAUSE");
         state->resumed = false;
+#ifdef OXRSYS_DUAL_EYE
+        state->xrApp.SetHudResumed(false);
+#endif
         break;
     case APP_CMD_STOP:
         LOGI("APP_CMD_STOP");
