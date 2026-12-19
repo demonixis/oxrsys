@@ -124,6 +124,7 @@ enum ClientCapabilityFlags : uint32_t
     CLIENT_CAPABILITY_SPATIAL_ENTITY = 0x00000100,
     CLIENT_CAPABILITY_SCENE_CAPTURE = 0x00000200,
     CLIENT_CAPABILITY_TEN_BIT_ENCODING = 0x00000400, // client can decode HEVC Main10
+    CLIENT_CAPABILITY_DUAL_EYE = 0x40000000, // experimental USB HEVC, one stream per eye
     CLIENT_CAPABILITY_FOVEATION_EYE_CENTER = 0x00000800, // client decodes eye-centred foveation
     CLIENT_CAPABILITY_CONTROL_REPLIES = 0x00001000, // client handles StreamIdle and ConnectResult
 };

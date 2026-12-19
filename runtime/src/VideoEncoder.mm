@@ -42,6 +42,7 @@ double ToMilliseconds(Clock::duration duration)
 struct EncodeFrameContext
 {
     VideoEncoder::OnNalUnitCallback nalCallback;
+    VideoEncoder::OnNalUnitCallback rightCallback;
     VideoEncoder::OnFrameEncodedCallback frameCallback;
     std::function<void(size_t)> releaseSlot;
     BoundedDrain* callbackDrain = nullptr;
@@ -385,6 +386,7 @@ void FinalizeEncodeFrame(EncodeFrameContext* context, bool frameDropped)
     // still own the encoder or an exported swapchain texture.
     context->frameSource = {};
     context->nalCallback = {};
+    context->rightCallback = {};
     context->frameCallback = {};
     context->releaseSlot = {};
     BoundedDrain* callbackDrain = context->callbackDrain;
@@ -916,6 +918,8 @@ struct VideoEncoder::CompressionCallbackBridge
     }
 };
 
+#include "DualEyeEncoder.inc"
+
 VideoEncoder::VideoEncoder() = default;
 
 VideoEncoder::~VideoEncoder()
@@ -966,7 +970,7 @@ bool VideoEncoder::SupportsCodec(oxr::protocol::VideoCodec codec)
 
 bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
                                uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
-                               oxr::protocol::VideoCodec codec)
+                               oxr::protocol::VideoCodec codec, bool requestDual)
 {
     @autoreleasepool
     {
@@ -992,6 +996,8 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         return false;
     }
 
+    // Dual sessions may retain the two eye surfaces until the slower callback.
+    slotCount_ = requestDual ? DualSlots : PackedSlots;
     width_ = width;
     height_ = height;
     frameHeight_ = packedAlpha_ ? height + oxr::protocol::PackedAlphaRows(height) : height;
@@ -1068,7 +1074,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     videoToolbox_.textureCache = cache;
 
     NSDictionary* poolConfig = @{
-        (NSString*)kCVPixelBufferPoolMinimumBufferCountKey: @(SlotCount),
+        (NSString*)kCVPixelBufferPoolMinimumBufferCountKey: @(slotCount_),
     };
     NSDictionary* poolAttrs = @{
         (NSString*)kCVPixelBufferWidthKey: @(width),
@@ -1112,7 +1118,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
         foveatedScratchDesc.storageMode = MTLStorageModePrivate;
     }
 
-    for (size_t i = 0; i < SlotCount; i++)
+    for (size_t i = 0; i < slotCount_; i++)
     {
         CVPixelBufferRef pixelBuffer = nullptr;
         cvResult = CVPixelBufferPoolCreatePixelBuffer(
@@ -1459,7 +1465,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
     initialized_ = true;
 
     spdlog::info("VideoEncoder: Initialized {} encoder {}x{} @ {}fps, {}Mbps (slots={}, keyframe={}s, preset={})",
-                  VideoCodecName(codec_), width, height, fps, bitrateMbps, SlotCount, keyframeIntervalSec, preset);
+                  VideoCodecName(codec_), width, height, fps, bitrateMbps, slotCount_, keyframeIntervalSec, preset);
     return true;
     }
 }
@@ -1472,7 +1478,7 @@ bool VideoEncoder::CreateVideoRangeConversion(uint32_t width, uint32_t height)
         return false;
     }
     NSDictionary* poolAttributes = @{
-        (NSString*)kCVPixelBufferPoolMinimumBufferCountKey: @(SlotCount),
+        (NSString*)kCVPixelBufferPoolMinimumBufferCountKey: @(slotCount_),
     };
     NSDictionary* bufferAttributes = @{
         (NSString*)kCVPixelBufferWidthKey: @(width),
@@ -1550,8 +1556,8 @@ bool VideoEncoder::TryStartHelper()
 
     // The IOSurface behind each preallocated slot is what the helper encodes
     // from; it is shared zero-copy as a mach send right, never copied.
-    std::vector<void*> surfaces(SlotCount, nullptr);
-    for (size_t i = 0; i < SlotCount; i++)
+    std::vector<void*> surfaces(slotCount_, nullptr);
+    for (size_t i = 0; i < slotCount_; i++)
     {
         CVPixelBufferRef pixelBuffer = (CVPixelBufferRef)slots_[i].pixelBuffer;
         IOSurfaceRef surface =
@@ -1878,6 +1884,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
                         (VTCompressionSessionRef)videoToolbox_.session;
                     videoToolbox_.session = nullptr;
                 }
+                if (dualEye_) dualEye_->Close();
                 if (compressionSession != nullptr)
                 {
                     VTCompressionSessionCompleteFrames(compressionSession, kCMTimeInvalid);
@@ -1929,6 +1936,7 @@ bool VideoEncoder::Shutdown(std::chrono::nanoseconds timeout)
         }
     }
 
+    dualEye_.reset();
     DestroySlots();
 
     if (videoToolbox_.scaler != nullptr)
@@ -2028,6 +2036,7 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
         {
             std::lock_guard<std::mutex> sessionLock(videoToolboxSessionMutex_);
             compressionSession = (VTCompressionSessionRef)videoToolbox_.session;
+            if (compressionSession && dualEye_) dualEye_->Complete();
             if (compressionSession != nullptr)
             {
                 CFRetain(compressionSession);
@@ -2053,13 +2062,14 @@ bool VideoEncoder::FlushPendingFrames(std::chrono::milliseconds timeout)
 }
 
 bool VideoEncoder::EncodeStereo(FrameSource frameSource, int64_t timestampNs, OnNalUnitCallback callback,
-                                 OnFrameEncodedCallback frameCallback, std::function<bool()> isSuperseded)
+                                 OnFrameEncodedCallback frameCallback, std::function<bool()> isSuperseded,
+                                 OnNalUnitCallback rightCallback)
 {
     bool submitted = false;
     @autoreleasepool
     {
         submitted = EncodeInternal(std::move(frameSource), true, timestampNs,
-                                   std::move(callback), std::move(frameCallback), isSuperseded);
+                                   std::move(callback), std::move(frameCallback), isSuperseded, std::move(rightCallback));
     }
     return submitted;
 }
@@ -2072,7 +2082,7 @@ bool VideoEncoder::EncodeStereo(FrameSource frameSource, int64_t timestampNs, On
 bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
                                    int64_t timestampNs, OnNalUnitCallback callback,
                                    OnFrameEncodedCallback frameCallback,
-                                   const std::function<bool()>& isSuperseded)
+                                   const std::function<bool()>& isSuperseded, OnNalUnitCallback rightCallback)
 {
     if (!frameSource.left.IsValid() ||
         (stereo && !frameSource.right.IsValid()))
@@ -2620,7 +2630,12 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         return dropAcquiredSlot("failed to pack eye alpha");
     }
 
+    if (dualEye_ && (!stereo || !rightCallback || !callback ||
+                     !dualEye_->Copy(cmdBuf, dstTexture, slotIndex)))
+        return dropAcquiredSlot("dual eye copy failed");
+
     auto* context = new EncodeFrameContext();
+    context->rightCallback = std::move(rightCallback);
     context->nalCallback = std::move(callback);
     context->frameCallback = std::move(frameCallback);
     context->releaseSlot = [this](size_t releasedSlotIndex) {
@@ -2648,6 +2663,15 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
         this->RecordOverlayGpuTime(overlaysDrawn,
                                    (commandBuffer.GPUEndTime - commandBuffer.GPUStartTime) * 1000.0);
 
+        if (this->dualEye_)
+        {
+            std::lock_guard<std::mutex> lock(this->videoToolboxSessionMutex_);
+            if (!this->videoToolbox_.session || this->shuttingDown_)
+                FinalizeEncodeFrame(context, true);
+            else
+                this->dualEye_->Submit(context, forceKeyframe);
+            return;
+        }
         // Preferred path: delegate the VideoToolbox encode to the native-arm64
         // helper, which is granted the hardware HEVC encoder. Composition into
         // this slot's IOSurface has completed (this is the command buffer's
@@ -2804,7 +2828,7 @@ bool VideoEncoder::EncodeInternal(FrameSource frameSource, bool stereo,
 bool VideoEncoder::AcquireSlot(size_t& outSlotIndex)
 {
     std::lock_guard<std::mutex> lock(slotMutex_);
-    for (size_t i = 0; i < SlotCount; i++)
+    for (size_t i = 0; i < slotCount_; i++)
     {
         if (!slots_[i].inUse)
         {
@@ -2822,7 +2846,7 @@ bool VideoEncoder::AcquireSlot(size_t& outSlotIndex)
 void VideoEncoder::ReleaseSlot(size_t slotIndex)
 {
     std::lock_guard<std::mutex> lock(slotMutex_);
-    if (slotIndex >= SlotCount || !slots_[slotIndex].inUse)
+    if (slotIndex >= slotCount_ || !slots_[slotIndex].inUse)
     {
         return;
     }

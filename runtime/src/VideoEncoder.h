@@ -24,6 +24,7 @@
 // Runtime-side client for the out-of-process native-arm64 hardware HEVC
 // encoder helper (see runtime/encoder_helper/README.md).
 class EncoderHelperClient;
+struct DualEyeEncoder;
 namespace oxrsys::video
 {
 class OverlayCompositor;
@@ -37,6 +38,7 @@ class OverlayCompositor;
  */
 class VideoEncoder
 {
+    friend struct DualEyeEncoder;
 public:
     struct FrameMetrics
     {
@@ -106,7 +108,7 @@ public:
 
     bool Initialize(uint32_t width, uint32_t height, uint32_t fps,
                     uint32_t bitrateMbps, const GraphicsContext& graphicsContext,
-                    oxr::protocol::VideoCodec codec);
+                    oxr::protocol::VideoCodec codec, bool requestDual = false);
     // Stops new submissions and waits only up to timeout for Metal and
     // VideoToolbox callbacks. A timeout keeps all backing resources alive and
     // is safe to retry; true means every callback released its FrameSource.
@@ -152,7 +154,10 @@ public:
     // finished meanwhile, and this one is not encoded and EncodeStereo returns false.
     bool EncodeStereo(FrameSource frameSource, int64_t timestampNs, OnNalUnitCallback callback,
                       OnFrameEncodedCallback frameCallback = {},
-                      std::function<bool()> isSuperseded = {});
+                      std::function<bool()> isSuperseded = {},
+                      OnNalUnitCallback rightCallback = {});
+    bool EnableDualEye();
+    bool IsDualEye() const { return dualEye_ != nullptr; }
 
     // Force a keyframe on the next encode
     void ForceKeyframe();
@@ -194,7 +199,9 @@ private:
     bool EncodeInternal(FrameSource frameSource, bool stereo,
                         int64_t timestampNs, OnNalUnitCallback callback,
                         OnFrameEncodedCallback frameCallback,
-                        const std::function<bool()>& isSuperseded);
+                        const std::function<bool()>& isSuperseded,
+                        OnNalUnitCallback rightCallback = {});
+    std::unique_ptr<DualEyeEncoder> dualEye_;
     bool AcquireSlot(size_t& outSlotIndex);
     void ReleaseSlot(size_t slotIndex);
     void DestroySlots();
@@ -334,6 +341,8 @@ private:
     bool sessionShutdownStarted_ = false;
     bool sessionShutdownComplete_ = true;
     bool resourcesDestroyed_ = true;
-    static constexpr size_t SlotCount = 3;
-    std::array<BufferSlot, SlotCount> slots_{};
+    static constexpr size_t PackedSlots = 3;
+    static constexpr size_t DualSlots = 4;
+    size_t slotCount_ = PackedSlots;
+    std::array<BufferSlot, DualSlots> slots_{};
 };
