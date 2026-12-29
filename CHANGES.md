@@ -101,6 +101,9 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   requests exit, so a session that had reached `FOCUSED` stayed there, and Blender's next
   `xrCreateSession` failed with `XR_ERROR_LIMIT_REACHED`. `xrRequestExitSession` now moves any
   running session to `STOPPING` immediately.
+- Fixed the Quest/Pico client freezing on keyframes its decoder had no room for. VPS, SPS, PPS, SEI
+  and slice each took an input buffer of their own, and the slice often found none left; the picture
+  then stood still until the next keyframe. A frame's NAL units now go into one input buffer.
 - Fixed `xrCreateInstance` rejecting OpenXR 1.0/1.1 applications whose patch version exceeded the
   runtime's SDK headers.
 - Fixed `xrLocateHandJointsEXT` returning joints in `STAGE` instead of transforming them into the
