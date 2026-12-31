@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #include "XrApp.h"
+#include "QuestDisplayRefresh.h"
 #include "QuestStreamLink.h"
 #include "UsbNetworkLink.h"
 
@@ -1547,6 +1548,7 @@ bool XrApp::CreateSession()
 
 bool XrApp::InitializeDisplayRefreshRate(float preferredRefreshRateHz)
 {
+    requestedRefreshRateHz_ = 0;
     if (!displayRefreshRateAvailable_ || session_ == XR_NULL_HANDLE)
     {
         return false;
@@ -1612,6 +1614,8 @@ bool XrApp::InitializeDisplayRefreshRate(float preferredRefreshRateHz)
     }
 
     LOGI("Requested display refresh rate: %.1fHz", preferredRefreshRateHz);
+    requestedRefreshRateHz_ = quest_refresh::RoundToHz(preferredRefreshRateHz);
+    refreshRequestTime_ = std::chrono::steady_clock::now();
 
     RefreshCurrentDisplayRate("after refresh request", false);
 
@@ -1646,8 +1650,7 @@ bool XrApp::RefreshCurrentDisplayRate(const char* context, bool logIfUnavailable
         return false;
     }
 
-    const uint32_t activeRefreshRateHz =
-        static_cast<uint32_t>(std::max(1.0f, std::round(currentRate)));
+    const uint32_t activeRefreshRateHz = quest_refresh::RoundToHz(currentRate);
     if (activeRefreshRateHz != clientRefreshRateHz_ || logIfUnavailable)
     {
         LOGI("Active display refresh before %s: %.1fHz (reported %uHz, previous %uHz)",
@@ -2501,6 +2504,8 @@ void XrApp::ResetConnection(const char* reason)
         networkReceiver_->Stop();
         networkReceiver_.reset();
     }
+    clientConnectPending_.store(false);
+    requestedRefreshRateHz_ = 0;
     StopControlReceiver();
     StopStreamConfigWorker();
     CloseControlSocket();
@@ -2896,7 +2901,7 @@ bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
     {
         return false;
     }
-    if (IsConnected() || needsReconnect_.load())
+    if (HasServerConnection() || needsReconnect_.load())
     {
         close(probe.socket);
         return false;
@@ -2913,7 +2918,7 @@ bool XrApp::AdoptUsbAdbProbe(const UsbAdbProbe& probe)
         close(previousTcpSocket);
     }
     ConfigureServerConnection(probe.server, "127.0.0.1", TransportMode::UsbAdbTcp);
-    return IsConnected();
+    return HasServerConnection();
 }
 
 void XrApp::DiscardUsbAdbProbe()
@@ -2930,7 +2935,7 @@ void XrApp::DiscardUsbAdbProbe()
 
 bool XrApp::TryStartUsbAdbTransport(bool logUnavailable)
 {
-    if (IsConnected() || needsReconnect_.load())
+    if (HasServerConnection() || needsReconnect_.load())
     {
         return false;
     }
@@ -2954,7 +2959,7 @@ void XrApp::RetryUsbAdbTransportIfNeeded()
         return;
     }
 
-    if (IsConnected() || needsReconnect_.load())
+    if (HasServerConnection() || needsReconnect_.load())
     {
         return;
     }
@@ -3065,7 +3070,6 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
     serverIp_[sizeof(serverIp_) - 1] = '\0';
     strncpy(serverName_, server.serverName, sizeof(serverName_) - 1);
     serverName_[sizeof(serverName_) - 1] = '\0';
-    connectionTime_ = std::chrono::steady_clock::now();
 
     serverFoveatedEncodingEnabled_ =
         (server.serverFeatures & protocol::SERVER_FEATURE_FOVEATED_ENCODING) != 0 &&
@@ -3118,6 +3122,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
                                 : protocol::ClientFoveationPreset::Off;
     pendingFoveationPreset_.store(static_cast<int>(requestedFoveationPreset));
 
+    requestedRefreshRateHz_ = 0;
     if (server.refreshRateHz > 0)
     {
         if (!InitializeDisplayRefreshRate(static_cast<float>(server.refreshRateHz)))
@@ -3290,6 +3295,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         blitOffsetY_ = 0;
         macEyeAspect_ = 0.0f;
         connectionTime_ = {};
+        requestedRefreshRateHz_ = 0;
         pendingFoveationPreset_.store(-1);
         transportMode_ = TransportMode::WifiUdp;
         connectionState_.store(previousState);
@@ -3336,23 +3342,46 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         OpenUsbSpatialSocket(serverSpatialPort_);
     }
 
-    RefreshCurrentDisplayRate("ClientConnect", true);
+    if (networkReceiver_)
+    {
+        networkReceiver_->StopDiscovery();
+    }
+    clientConnectPending_.store(true);
+}
+
+void XrApp::CompleteServerConnectionIfReady()
+{
+    if (!clientConnectPending_.load() || needsReconnect_.load())
+    {
+        return;
+    }
+
+    RefreshCurrentDisplayRate("ClientConnect");
+    const int64_t waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - refreshRequestTime_).count();
+    if (!quest_refresh::IsSettled(requestedRefreshRateHz_, clientRefreshRateHz_, waitedMs))
+    {
+        return;
+    }
+    clientConnectPending_.store(false);
+    if (requestedRefreshRateHz_ != 0 && clientRefreshRateHz_ != requestedRefreshRateHz_)
+    {
+        LOGW("Display stayed at %uHz after requesting %uHz; reporting the active refresh",
+             clientRefreshRateHz_, requestedRefreshRateHz_);
+    }
 
     // NOW send ClientConnect — server will start sending video, and we're already listening
-    SendClientConnect(serverIp);
+    SendClientConnect(serverIp_);
+    connectionTime_ = std::chrono::steady_clock::now();
     StartControlReceiver();
     ConnectionState expectedConnecting = ConnectionState::Connecting;
     if (connectionState_.compare_exchange_strong(expectedConnecting, ConnectionState::Connected))
     {
         SetShellStatusText("Waiting for video");
     }
-    if (networkReceiver_)
-    {
-        networkReceiver_->StopDiscovery();
-    }
 
     LOGI("Connection setup complete via %s — video receiver ready before ClientConnect sent",
-         usbAdb ? "USB ADB" : "WiFi");
+         transportMode_ == TransportMode::UsbAdbTcp ? "USB ADB" : "WiFi");
 }
 
 void XrApp::SendClientConnect(const char* serverIp)
@@ -4439,6 +4468,8 @@ void XrApp::RunFrame()
     {
         return;
     }
+
+    CompleteServerConnectionIfReady();
 
     // xrWaitFrame
     XrFrameWaitInfo waitInfo = {XR_TYPE_FRAME_WAIT_INFO};

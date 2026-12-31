@@ -127,6 +127,7 @@ private:
     void CloseControlSocket();
     bool OpenUsbSpatialSocket(uint16_t spatialPort);
     void CloseSpatialSocket();
+    void CompleteServerConnectionIfReady();
     void SendClientConnect(const char* serverIp);
     void StartControlReceiver();
     void StopControlReceiver();
@@ -353,6 +354,11 @@ private:
     uint32_t videoContentHeight_ = 0;
     std::atomic<bool> streamHasPackedAlpha_{false};
     uint32_t clientRefreshRateHz_ = 90;
+    uint32_t requestedRefreshRateHz_ = 0; // 0 = no refresh change requested
+    std::chrono::steady_clock::time_point refreshRequestTime_;
+    // Set when the sockets are ready and only ClientConnect is missing. RunFrame() sends it once
+    // the requested display refresh is active, because the server keeps that rate for the session.
+    std::atomic<bool> clientConnectPending_{false};
     protocol::ClientFoveationPreset clientFoveationPreset_ =
         protocol::ClientFoveationPreset::Off;
     // Foveation preset requested by the server, applied on the render thread in RunFrame().
