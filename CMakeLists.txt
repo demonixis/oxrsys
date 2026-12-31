@@ -224,6 +224,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestClientLiveness.cpp
     tests/TestConfig.cpp
     tests/TestControlReplies.cpp
+    tests/TestEncodedFrameStats.cpp
     tests/TestEncoderHelperIpc.cpp
     tests/TestEncoderPathPolicy.cpp
     tests/TestInputManager.cpp
@@ -255,6 +256,7 @@ add_executable(oxrsys_runtime_tests
     tests/TestCompositionLayerAlpha.cpp
     tests/TestCompositionOverlay.cpp
     tests/TestProtocolLayout.cpp
+    tests/TestQuestAccessUnit.cpp
     tests/TestQuestDisplayRefresh.cpp
     tests/TestQuestPassthroughAlphaPolicy.cpp
     tests/TestQuestShellInteraction.cpp

@@ -3,6 +3,7 @@
 #include "StreamingServer.h"
 #include "CompositionLayerAlpha.h"
 #include "Config.h"
+#include "EncodedFrameStats.h"
 #include "PeerToPeerBridge.h"
 #include "PeerToPeerFraming.h"
 #include "RuntimePlatform.h"
@@ -426,6 +427,8 @@ struct EncodeTelemetry
     TelemetryWindow encodeSubmitMs;
     TelemetryWindow callbackLatencyMs;
     TelemetryWindow totalPipelineMs;
+    std::mutex frameBytesMutex;
+    std::vector<size_t> frameBytes;
     std::mutex logMutex;
     Clock::time_point lastLogTime = Clock::now();
 };
@@ -1813,6 +1816,15 @@ void StreamingServer::EncodeThread()
 
                 if (!metrics.frameDropped && !encodedFrame->nals.empty())
                 {
+                    size_t encodedBytes = 0;
+                    for (const EncodedNalUnit& nal : encodedFrame->nals)
+                    {
+                        encodedBytes += nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader);
+                    }
+                    {
+                        std::lock_guard<std::mutex> bytesLock(telemetry->frameBytesMutex);
+                        telemetry->frameBytes.push_back(encodedBytes);
+                    }
                     server->QueueEncodedVideoFrame(std::move(*encodedFrame));
                 }
                 else if (metrics.frameDropped)
@@ -1842,6 +1854,13 @@ void StreamingServer::EncodeThread()
                     MetricSummary submitSummary = telemetry->encodeSubmitMs.Consume();
                     MetricSummary callbackSummary = telemetry->callbackLatencyMs.Consume();
                     MetricSummary totalSummary = telemetry->totalPipelineMs.Consume();
+                    std::vector<size_t> frameBytes;
+                    {
+                        std::lock_guard<std::mutex> bytesLock(telemetry->frameBytesMutex);
+                        frameBytes.swap(telemetry->frameBytes);
+                    }
+                    const EncodedFrameBytesSummary bytesSummary =
+                        SummarizeEncodedFrameBytes(std::move(frameBytes));
 
                     const uint32_t replacedFrames = server->replacedFrameCount_.exchange(0);
                     const uint32_t encoderDrops = encoder->GetDroppedFrameCount();
@@ -1975,7 +1994,8 @@ void StreamingServer::EncodeThread()
                         "submit({:.3f}/{:.3f}) callback({:.2f}/{:.2f}) total({:.2f}/{:.2f}) "
                         "replaced={} encDrops={} keyframeReq={} depthMax={} sendDepth={} sendDrops={} "
                         "tcpFail={} udpRetrans={} abr={}/{} profile={} displayedAge={:.2f}ms reproj={} stale={} poseFallbacks={} "
-                        "pacing={:.1f}/{:.1f}ms pacedFlush={} udpSendFail={} pacingLateMax={}us",
+                        "pacing={:.1f}/{:.1f}ms pacedFlush={} udpSendFail={} pacingLateMax={}us "
+                        "frameBytes(min/med/max)={}/{}/{} small={}/{}",
                         queueSummary.average, queueSummary.p95,
                         gpuSummary.average, gpuSummary.p95,
                         submitSummary.average, submitSummary.p95,
@@ -1998,7 +2018,9 @@ void StreamingServer::EncodeThread()
                         server->clientRenderPoseFallbacksDelta_.load(),
                         server->videoPacingWindowMsForLog_.load(),
                         server->videoPacingKeyframeWindowMsForLog_.load(),
-                        pacedFlushes, udpSendFailures, pacingLateUs);
+                        pacedFlushes, udpSendFailures, pacingLateUs,
+                        bytesSummary.min, bytesSummary.median, bytesSummary.max,
+                        bytesSummary.small, bytesSummary.count);
 
                     telemetry->lastLogTime = now;
                 }

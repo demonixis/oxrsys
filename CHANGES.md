@@ -101,6 +101,9 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   requests exit, so a session that had reached `FOCUSED` stayed there, and Blender's next
   `xrCreateSession` failed with `XR_ERROR_LIMIT_REACHED`. `xrRequestExitSession` now moves any
   running session to `STOPPING` immediately.
+- Fixed the Quest/Pico client freezing on keyframes its decoder had no room for. VPS, SPS, PPS, SEI
+  and slice each took an input buffer of their own, and the slice often found none left; the picture
+  then stood still until the next keyframe. A frame's NAL units now go into one input buffer.
 - Fixed Quest sessions paced at the headset's old refresh rate. A Quest 3 still reports 72 Hz right
   after 90 Hz was requested, and the client sent that value in `ClientConnect`. It now waits up to
   500 ms for the requested rate before connecting.
