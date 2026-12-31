@@ -2,6 +2,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <limits>
+
 #include "EncodedFrameStats.h"
 
 TEST_CASE("Encoded frame byte summary: min, median, max and frames under 20 percent of the median",
@@ -29,5 +31,22 @@ TEST_CASE("Encoded frame byte summary: min, median, max and frames under 20 perc
         const EncodedFrameBytesSummary s = SummarizeEncodedFrameBytes({4, 1, 3, 2});
         CHECK(s.median == 2);
         CHECK(s.small == 0);
+    }
+    SECTION("zero median and large size_t values do not underflow or overflow")
+    {
+        const EncodedFrameBytesSummary zeros = SummarizeEncodedFrameBytes({0, 0, 0});
+        CHECK(zeros.median == 0);
+        CHECK(zeros.small == 0);
+
+        constexpr size_t kMax = std::numeric_limits<size_t>::max();
+        constexpr size_t kSmallThreshold = (kMax - 1) / 5;
+        const EncodedFrameBytesSummary large =
+            SummarizeEncodedFrameBytes({kSmallThreshold, kSmallThreshold + 1, kMax, kMax, kMax});
+        CHECK(large.median == kMax);
+        CHECK(large.small == 1);
+
+        const EncodedFrameBytesSummary allLarge = SummarizeEncodedFrameBytes({kMax, kMax, kMax});
+        CHECK(allLarge.median == kMax);
+        CHECK(allLarge.small == 0);
     }
 }

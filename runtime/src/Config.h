@@ -64,8 +64,8 @@ struct ConfigValues
     float clientSharpening = 0.0f;   // Headset contrast-adaptive sharpen strength (0.0-1.0); 0 = off
     std::string clientReprojectionMode = "pose"; // "off", "pose", "pose_warp"
     std::string abrMode = "bitrate"; // "off", "bitrate", "full"
-    bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
-    bool appAlphaBlendPassthrough = false; // Advertise OpenXR alpha blend for explicit MR apps
+    bool passthroughEnabled = true;  // Keep headset passthrough available for streaming
+    bool appAlphaBlendPassthrough = true; // Expose OpenXR alpha-blend environment modes when passthrough is enabled
     std::string occlusionMode = "off"; // "off", "scene_mesh", "environment_depth"
     bool headsetAudio = false;       // Stream server audio to the headset
 

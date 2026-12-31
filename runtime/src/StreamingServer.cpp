@@ -1819,7 +1819,10 @@ void StreamingServer::EncodeThread()
                     size_t encodedBytes = 0;
                     for (const EncodedNalUnit& nal : encodedFrame->nals)
                     {
-                        encodedBytes += nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader);
+                        if (nal.tcpPayload.size() > sizeof(oxr::protocol::TcpVideoNalHeader))
+                        {
+                            encodedBytes += nal.tcpPayload.size() - sizeof(oxr::protocol::TcpVideoNalHeader);
+                        }
                     }
                     {
                         std::lock_guard<std::mutex> bytesLock(telemetry->frameBytesMutex);

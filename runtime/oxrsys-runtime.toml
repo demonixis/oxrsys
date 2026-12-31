@@ -153,11 +153,10 @@ abr_mode = "bitrate"
 stage_height_offset_m = 0.0
 
 # Enable headset passthrough as a runtime feature.
-passthrough_enabled = false
+passthrough_enabled = true
 
-# Advanced MR opt-in: expose OpenXR alpha-blend environment modes to apps.
-# Keep false for normal VR apps so dark reflective content stays opaque.
-app_alpha_blend_passthrough = false
+# Expose OpenXR alpha-blend environment modes to apps when passthrough is enabled.
+app_alpha_blend_passthrough = true
 
 # Occlusion mode: "off", "scene_mesh", or "environment_depth".
 # Occlusion is enabled only when a compatible depth or scene source is available.

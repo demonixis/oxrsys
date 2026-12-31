@@ -3372,6 +3372,7 @@ void XrApp::CompleteServerConnectionIfReady()
 
     // NOW send ClientConnect — server will start sending video, and we're already listening
     SendClientConnect(serverIp_);
+    requestedRefreshRateHz_ = 0;
     connectionTime_ = std::chrono::steady_clock::now();
     StartControlReceiver();
     ConnectionState expectedConnecting = ConnectionState::Connecting;
@@ -3381,7 +3382,9 @@ void XrApp::CompleteServerConnectionIfReady()
     }
 
     LOGI("Connection setup complete via %s — video receiver ready before ClientConnect sent",
-         transportMode_ == TransportMode::UsbAdbTcp ? "USB ADB" : "WiFi");
+         transportMode_ == TransportMode::UsbAdbTcp
+             ? "USB ADB"
+             : transportMode_ == TransportMode::UsbNetworkUdp ? "USB network" : "WiFi");
 }
 
 void XrApp::SendClientConnect(const char* serverIp)
@@ -3443,7 +3446,8 @@ void XrApp::SendClientConnect(const char* serverIp)
     lastClientConnectSentNs_ = SteadyClockNowNs();
 
     LOGI("Sent ClientConnect via %s to %s:%d (device='%s' refresh=%uHz maxBitrate=%u capabilities=0x%x passthrough=%d)",
-         usbAdb ? "USB ADB" : "WiFi", serverIp, protocol::CONTROL_PORT,
+         usbAdb ? "USB ADB" : transportMode_ == TransportMode::UsbNetworkUdp ? "USB network" : "WiFi",
+         serverIp, protocol::CONTROL_PORT,
          connect.deviceName, connect.refreshRateHz, connect.maxBitrateMbps,
          connect.clientCapabilities,
          (connect.clientCapabilities & protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH) != 0
@@ -4245,7 +4249,7 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     if (nalCount <= 10 || nalCount % 300 == 0)
     {
         const char* nalType = "unknown";
-        if (size > 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+        if (data != nullptr && size > 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
         {
             if (videoCodec == protocol::VideoCodec::H264)
             {
@@ -4315,10 +4319,11 @@ void XrApp::OnNalUnitReceived(const uint8_t* data, size_t size,
     {
         const bool alphaBlend = (flags & protocol::VIDEO_FLAG_ALPHA_BLEND) != 0;
         streamHasPackedAlpha_.store((flags & protocol::VIDEO_FLAG_PACKED_ALPHA) != 0);
-        bool submitted = videoDecoder_->SubmitNalUnit(
+        const VideoDecoder::SubmitStatus submitStatus = videoDecoder_->SubmitNalUnit(
             data, size, timestampNs / 1000, receiveTimeNs, alphaBlend);
-        decoderAwaitingKeyframe_.store(!submitted);
-        if (!submitted)
+        decoderAwaitingKeyframe_.store(quest_decoder::NextAwaitingKeyframe(
+            decoderAwaitingKeyframe_.load(), keyframe, submitStatus));
+        if (submitStatus == VideoDecoder::SubmitStatus::Failed)
         {
             pendingDecoderSubmitFailures_.fetch_add(1);
             if (nalCount <= 10)

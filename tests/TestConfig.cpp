@@ -139,8 +139,8 @@ occlusion_mode = "magic"
     defaults.clientUpscaling = true;
     defaults.clientReprojectionMode = "pose";
     defaults.abrMode = "bitrate";
-    defaults.passthroughEnabled = true;
-    defaults.appAlphaBlendPassthrough = true;
+    defaults.passthroughEnabled = false;
+    defaults.appAlphaBlendPassthrough = false;
     defaults.occlusionMode = "scene_mesh";
     defaults.encoderHelperMode = "true";
     defaults.encoderHelperPath = "/opt/oxrsys/oxrsys-encoder-helper";
@@ -160,8 +160,8 @@ occlusion_mode = "magic"
     CHECK(values.clientUpscaling == true);
     CHECK(values.clientReprojectionMode == "pose");
     CHECK(values.abrMode == "bitrate");
-    CHECK(values.passthroughEnabled == true);
-    CHECK(values.appAlphaBlendPassthrough == true);
+    CHECK(values.passthroughEnabled == false);
+    CHECK(values.appAlphaBlendPassthrough == false);
     CHECK(values.occlusionMode == "scene_mesh");
     CHECK(values.encoderHelperMode == "true");
     CHECK(values.encoderHelperPath == "/opt/oxrsys/oxrsys-encoder-helper");
@@ -494,16 +494,59 @@ encoder_helper = "sometimes"
     CHECK(ParseConfigToml(typo, defaults).encoderHelperMode == "true");
 }
 
+TEST_CASE("Config defaults enable passthrough and app alpha blend", "[config]")
+{
+    const ConfigValues defaults;
+    CHECK(defaults.passthroughEnabled == true);
+    CHECK(defaults.appAlphaBlendPassthrough == true);
+
+    std::istringstream emptyInput("");
+    const ConfigValues parsed = ParseConfigToml(emptyInput);
+    CHECK(parsed.passthroughEnabled == true);
+    CHECK(parsed.appAlphaBlendPassthrough == true);
+
+    std::istringstream disabledInput(R"TOML(
+[streaming]
+passthrough_enabled = false
+app_alpha_blend_passthrough = false
+)TOML");
+    const ConfigValues disabled = ParseConfigToml(disabledInput);
+    CHECK(disabled.passthroughEnabled == false);
+    CHECK(disabled.appAlphaBlendPassthrough == false);
+}
+
 TEST_CASE("Config parser migrates legacy mixed reality mode to passthrough", "[config]")
 {
-    std::istringstream input(R"TOML(
+    {
+        ConfigValues offDefaults;
+        offDefaults.passthroughEnabled = false;
+        offDefaults.appAlphaBlendPassthrough = false;
+        std::istringstream input(R"TOML(
 [streaming]
 mixed_reality_mode = "alpha"
 )TOML");
-
-    const ConfigValues values = ParseConfigToml(input);
-    CHECK(values.passthroughEnabled == true);
-    CHECK(values.appAlphaBlendPassthrough == true);
+        const ConfigValues values = ParseConfigToml(input, offDefaults);
+        CHECK(values.passthroughEnabled == true);
+        CHECK(values.appAlphaBlendPassthrough == true);
+    }
+    {
+        std::istringstream input(R"TOML(
+[streaming]
+mixed_reality_mode = "passthrough"
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.passthroughEnabled == true);
+        CHECK(values.appAlphaBlendPassthrough == false);
+    }
+    {
+        std::istringstream input(R"TOML(
+[streaming]
+mixed_reality_mode = "off"
+)TOML");
+        const ConfigValues values = ParseConfigToml(input);
+        CHECK(values.passthroughEnabled == false);
+        CHECK(values.appAlphaBlendPassthrough == false);
+    }
 }
 
 TEST_CASE("Config parser lets explicit passthrough keys override legacy mixed reality mode", "[config]")

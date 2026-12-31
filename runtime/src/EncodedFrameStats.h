@@ -31,8 +31,8 @@ inline EncodedFrameBytesSummary SummarizeEncodedFrameBytes(std::vector<size_t> b
     summary.min = bytes.front();
     summary.max = bytes.back();
     summary.median = bytes[(bytes.size() - 1) / 2];
-    // Integer form of bytes < 0.2 * median.
+    // Integer form of bytes < 0.2 * median without multiplying by 5 (avoids size_t overflow).
     summary.small = static_cast<size_t>(std::count_if(bytes.begin(), bytes.end(),
-        [&](size_t value) { return value * 5 < summary.median; }));
+        [&](size_t value) { return summary.median > 0 && value <= (summary.median - 1) / 5; }));
     return summary;
 }

@@ -20,6 +20,7 @@ TEST_CASE("C++ protocol layouts match the documented wire format", "[protocol]")
     STATIC_REQUIRE(sizeof(ServerAnnounce) == 152);
     STATIC_REQUIRE(offsetof(ServerAnnounce, serverFeatures) == SERVER_ANNOUNCE_BASE_SIZE);
     STATIC_REQUIRE(offsetof(ServerAnnounce, spatialPort) == 144);
+    STATIC_REQUIRE(offsetof(ServerAnnounce, clientSharpeningPercent) == 148);
     STATIC_REQUIRE(sizeof(ClientConnect) == 96);
     STATIC_REQUIRE(offsetof(ClientConnect, clientCapabilities) == CLIENT_CONNECT_BASE_SIZE);
     STATIC_REQUIRE(offsetof(ClientConnect, supportedCodecs) == 88);

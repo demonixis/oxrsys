@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <media/NdkMediaFormat.h>
 #include <Protocol.h>
 
@@ -253,29 +254,41 @@ void VideoDecoder::Shutdown()
     heldNalUnits_.Clear();
 }
 
-bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
-                                 int64_t receiveTimeNs, bool alphaBlend)
+VideoDecoder::SubmitStatus VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size,
+                                                       int64_t presentationTimeUs,
+                                                       int64_t receiveTimeNs, bool alphaBlend)
 {
-    if (codec_ == nullptr)
+    if (codec_ == nullptr || data == nullptr || size == 0)
     {
-        return false;
+        return SubmitStatus::Failed;
     }
 
     // A keyframe arrives as VPS, SPS, PPS, SEI and slice. With an input buffer for each, the slice often found none
     // left, so a frame's pieces go in together.
-    if (heldNalUnits_.Hold(data, size, presentationTimeUs, activeCodec_))
+    const quest_decoder::HoldStatus holdStatus =
+        heldNalUnits_.Hold(data, size, presentationTimeUs, activeCodec_);
+    if (holdStatus == quest_decoder::HoldStatus::Held)
     {
-        return true;
+        return SubmitStatus::Held;
+    }
+    if (holdStatus == quest_decoder::HoldStatus::Failed)
+    {
+        return SubmitStatus::Failed;
     }
     const size_t heldSize = heldNalUnits_.Bytes().size();
+    if (size > std::numeric_limits<size_t>::max() - heldSize)
+    {
+        heldNalUnits_.FailCurrentFrame();
+        return SubmitStatus::Failed;
+    }
     const size_t totalSize = heldSize + size;
 
     // Get an input buffer (non-blocking)
     ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (bufferIndex < 0)
     {
-        heldNalUnits_.Clear();
-        return false;  // No buffer available, try again next frame
+        heldNalUnits_.FailCurrentFrame();
+        return SubmitStatus::Failed;  // No buffer available, try again next frame
     }
 
     size_t bufferSize = 0;
@@ -283,15 +296,15 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     if (buffer == nullptr || bufferSize < totalSize)
     {
         LOGE("Input buffer too small: %zu < %zu", bufferSize, totalSize);
-        heldNalUnits_.Clear();
+        heldNalUnits_.FailCurrentFrame();
         AMediaCodec_queueInputBuffer(codec_, bufferIndex, 0, 0, presentationTimeUs, 0);
-        return false;
+        return SubmitStatus::Failed;
     }
 
     if (heldSize > 0)
     {
         memcpy(buffer, heldNalUnits_.Bytes().data(), heldSize);
-        heldNalUnits_.Clear();
+        heldNalUnits_.ClearBytes();
     }
     memcpy(buffer + heldSize, data, size);
     int64_t submitTimeNs = SteadyClockNowNs();
@@ -300,10 +313,11 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);
-        return false;
+        heldNalUnits_.FailCurrentFrame();
+        return SubmitStatus::Failed;
     }
     RememberSubmittedFrame(presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend);
-    return true;
+    return SubmitStatus::Queued;
 }
 
 uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)

@@ -45,10 +45,12 @@ public:
                     protocol::VideoCodec codec);
     void Shutdown();
 
-    // Feed an encoded video NAL unit to the decoder. Parameter sets and SEI are held (and return true) until the
-    // slice with the same presentation time, then go into its input buffer.
-    bool SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
-                       int64_t receiveTimeNs, bool alphaBlend);
+    using SubmitStatus = quest_decoder::SubmitStatus;
+
+    // Feed an encoded video NAL unit to the decoder. Parameter sets and SEI are held (returning Held) until the
+    // slice with the same presentation time, then go into its input buffer (returning Queued).
+    SubmitStatus SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
+                               int64_t receiveTimeNs, bool alphaBlend);
 
     // Decoded frame providing an AHardwareBuffer for GPU rendering
     struct DecodedFrame
