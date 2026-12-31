@@ -186,13 +186,19 @@ The current stream also includes two recovery and timing helpers:
 - `VIDEO_FLAG_ALPHA_BLEND` marks frames submitted by an explicit alpha-enabled app with `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` or a projection layer using `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT`. Quest clients use this with server-enabled passthrough to reveal the passthrough underlay; the alpha comes from `VIDEO_FLAG_PACKED_ALPHA` rows when the frame has them. Quest clients do not enable black-key alpha by default because normal VR content often contains dark reflective pixels. Any transparent-clear black-key compatibility path must be explicitly enabled outside the default stream.
 - `VIDEO_FLAG_PACKED_ALPHA` marks frames whose encoded picture is the eyes followed by `PackedAlphaRows(eyeHeight)` rows that hold each eye's alpha as grey at half the encoded eye's width and height, so each alpha pixel is the mean of a 2x2 block of encoded eye pixels and follows foveated encoding when it is active. Each eye's alpha is split into its top and bottom halves, placed side by side in that eye's columns. The runtime packs alpha only when passthrough and `streaming.app_alpha_blend_passthrough` are enabled and the client advertises `CLIENT_CAPABILITY_MIXED_REALITY_ALPHA`; the client recovers the eye height with `PackedAlphaEyeHeight(encodedHeight)`.
 
-For passthrough, `SERVER_FEATURE_MIXED_REALITY_PASSTHROUGH` means the desktop runtime is configured
-to keep a headset passthrough underlay available while streaming. Separately,
-`streaming.app_alpha_blend_passthrough` controls whether the runtime advertises OpenXR alpha-blend
-environment modes and marks source-alpha frames for explicit MR apps. The headset still has to advertise
-`CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH`, which the Android client sets only after its local
-OpenXR runtime exposes `XR_FB_passthrough`, reports `supportsPassthrough`, and successfully creates
-the passthrough objects. Runtime status reports `passthrough_ready` only when both sides are true.
+For passthrough, `SERVER_FEATURE_MIXED_REALITY_PASSTHROUGH` means `streaming.passthrough_enabled`
+is enabled so the headset keeps a passthrough underlay available while streaming. Both
+`streaming.passthrough_enabled` and `streaming.app_alpha_blend_passthrough` default to `true` and
+are toggled together by Home's single Passthrough checkbox (disabled in Quest 1 profiles). When both
+are enabled before `xrCreateInstance`, the runtime advertises OpenXR alpha-blend environment modes
+and marks source-alpha frames (`VIDEO_FLAG_ALPHA_BLEND`, plus `VIDEO_FLAG_PACKED_ALPHA` when the
+client advertises `CLIENT_CAPABILITY_MIXED_REALITY_ALPHA`); blend-mode advertisement remains
+restart-bound, and ordinary dark pixels are never treated as transparent by default. The headset
+still has to advertise `CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH`, which the Android client sets
+only after its local OpenXR runtime exposes `XR_FB_passthrough`, reports `supportsPassthrough`, and
+successfully creates the passthrough objects. Runtime status keeps `passthrough_enabled`,
+`passthrough_supported`, and `passthrough_ready` distinct, reporting `passthrough_ready` only when
+both `passthrough_enabled` and `passthrough_supported` are true.
 
 ## Tracking Stream
 

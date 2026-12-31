@@ -73,6 +73,14 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
 - Added custom launch arguments for registered apps in OXRSys Home, release keystore signing via
   environment variables in `clients/android-vr/app/build.gradle.kts`, and the `oxrsys_encoder_bench`
   offline encoder benchmark tool.
+- Added experimental wired Quest Link emulation (`streaming.protocol = "link_emulation"`), streaming
+  over USB (XRSP) to the headset's built-in Quest Link client using the bundled Apache-2.0
+  `QuestBridge` protocol core, with the persistent `oxrsys-link-home` waiting-room binary shipped
+  beside the runtime dylib, USB-only Link Emulation in OXRSys Home with `Direct` (per-app) and
+  `Home` (persistent) session modes, and `runtime_status.json` `transport = "link_usb"` /
+  `link_phase` reporting (USB video verified on Quest 1 only; passthrough unavailable).
+- Added `frameBytes(min/med/max)` and `small=k/n` (frames below 20% of the window median) to the
+  runtime's encode-queue telemetry log line to expose encoded frame size and duplicate-frame ratios.
 
 ### Changed
 
@@ -85,8 +93,15 @@ This file tracks user-facing, integration-facing, and runtime-relevant changes f
   surface selection.
 - Improved OXRSys Home onboarding, smart transport UX, ADB status resolution, stale USB setup
   request rejection, and ABR clarity.
-- Updated the bundled OpenXR SDK and loader to `release-1.1.65`, and offered the
-  `XR_META_touch_controller_plus` extension profile to applications binding its name.
+- Enabled passthrough and OpenXR alpha-blend advertisement by default
+  (`streaming.passthrough_enabled = true`, `streaming.app_alpha_blend_passthrough = true`) in the
+  runtime and OXRSys Home, unified them behind one Passthrough checkbox in Home (blend-mode
+  advertisement remains restart-bound; `passthrough_enabled`, `passthrough_supported`, and
+  `passthrough_ready` remain distinct), and disabled passthrough and alpha blending in Quest 1
+  profiles.
+- Updated the bundled host runtime OpenXR SDK and loader to `release-1.1.65` (the Android VR client
+  remains on `release-1.1.57`), and offered the `XR_META_touch_controller_plus` extension profile to
+  applications binding its name.
 
 ### Fixed
 

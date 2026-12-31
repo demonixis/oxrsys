@@ -190,9 +190,11 @@ As of November 3, 2026, the pinned non-interactive OpenXR-CTS baseline is green 
 - Quest hand tracking retains the Android permission and optional hand-tracking feature. Quest
   passthrough retains the optional passthrough feature and advertises capability only after runtime
   support and object creation are confirmed.
-- Keep `passthrough_enabled`, `passthrough_supported`, and `passthrough_ready` distinct. Application
-  alpha blending is a separate restart-bound opt-in; ordinary dark pixels are never transparent by
-  default.
+- Keep `passthrough_enabled`, `passthrough_supported`, and `passthrough_ready` distinct. Passthrough
+  and OpenXR alpha-blend advertisement (`passthrough_enabled` and `app_alpha_blend_passthrough`)
+  default to enabled and are controlled by one unified Passthrough checkbox in Home (disabled in
+  Quest 1 profiles; blend-mode advertisement remains restart-bound). Ordinary dark pixels are never
+  transparent by default.
 - Headset audio remains protocol/config scaffolding. Do not advertise the server audio feature
   until capture and playback are implemented.
 - `xrLocateSpacesKHR` remains accepted as the alias of OpenXR 1.1 `xrLocateSpaces`.

@@ -6,7 +6,7 @@ OXRSys is an open-source OpenXR runtime built specifically for macOS. It support
 Silicon and Intel hosts, Metal and Vulkan through MoltenVK, and low-latency H.264/H.265 streaming
 through VideoToolbox.
 
-The runtime streams to Meta Quest (Quest 2, Quest Pro, Quest 3, Quest 3S), Pico, Vision Pro, and the shared macOS/iOS simulator. The iOS
+The runtime streams to Meta Quest (Quest 1, Quest 2, Quest Pro, Quest 3, Quest 3S), Pico, Vision Pro, and the shared macOS/iOS simulator. The iOS
 variant provides a Cardboard-style stereo view with ARKit tracking. OXRSys Home is a native SwiftUI
 app for runtime registration, compatible-app launching, configuration, telemetry, and USB setup.
 

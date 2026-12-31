@@ -9,11 +9,17 @@ slices, and assembles a relocatable directory at `build/OXRSys-macOS/` by defaul
 OXRSys Home.app
 runtime/liboxrsys-runtime.dylib
 runtime/oxrsys-encoder-helper
+runtime/oxrsys-link-home
+runtime/QuestBridge-LICENSE
+runtime/QuestBridge-NOTICE
 runtime/oxrsys-runtime.json
 runtime/oxrsys-runtime.toml
 ```
 
-The package manifest is rewritten to use `./liboxrsys-runtime.dylib`.
+The package manifest is rewritten to use `./liboxrsys-runtime.dylib`. `oxrsys-link-home` is the
+persistent USB waiting-room executable for experimental wired Quest Link emulation, shipped next to
+`liboxrsys-runtime.dylib` alongside the Apache-2.0 `QuestBridge-LICENSE` and `QuestBridge-NOTICE`
+files.
 
 `oxrsys-encoder-helper` is the native-arm64 hardware video encoder helper (see
 `runtime/encoder_helper/README.md`). It is built by the `oxrsys_runtime` target and is **always
@@ -30,15 +36,18 @@ can still reach the hardware HEVC encoder. Both scripts refuse a helper that is 
 
 `--architectures` accepts `native`, `arm64`, `x86_64`, or `universal`. Debug defaults to `native`;
 Release defaults to `universal`. The same architecture selection is passed to CMake and Xcode, and
-the runtime dylib plus Home executable are verified with `lipo` before packaging.
+`liboxrsys-runtime.dylib`, `oxrsys-link-home`, and the Home executable are verified with `lipo`
+before packaging (while `oxrsys-encoder-helper` must always be `arm64`-only).
 
 Use `--skip-runtime-build` or `--skip-home-build` only when the reused output was built for the same
 requested architectures. The verification still rejects missing or unexpected slices.
 
 ## Signing And Notarization
 
-`macos_sign_notarize.sh` signs the runtime, its encoder helper (hardened runtime) and Home app, creates a combined zip, optionally submits
-it through `xcrun notarytool`, staples the accepted Home ticket, and rebuilds the archive.
+`macos_sign_notarize.sh` signs the runtime dylib, `oxrsys-encoder-helper`, and `oxrsys-link-home`
+(each with hardened runtime), plus `OXRSys Home.app`, bundles `QuestBridge-LICENSE` and
+`QuestBridge-NOTICE` under `runtime/`, creates a combined zip, optionally submits it through
+`xcrun notarytool`, staples the accepted Home ticket, and rebuilds the archive.
 
 Build and sign a universal Release:
 

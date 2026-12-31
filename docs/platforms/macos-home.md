@@ -15,9 +15,10 @@ tab. Its first tool opens the integrated OXRSys Simulator in a single Home-owned
 
 The main window also shows the current runtime activity: idle or streaming, the active transport
 when streaming, the connected device family, the OpenXR application name reported by the runtime,
-and a WiFi/USB/USB Net transport readiness control. Below it, Home lists this Mac's reachable IPv4
-addresses labeled Wi-Fi, Ethernet, USB Net, or VPN; clicking one copies it for a headset's manual
-connect field.
+a Protocol selector (`OXRSys` or experimental USB-only `Link Emulation`), and a WiFi/USB/USB Net
+transport readiness control (or Link Emulation status/controls). Below it in `OXRSys` mode, Home
+lists this Mac's reachable IPv4 addresses labeled Wi-Fi, Ethernet, USB Net, or VPN; clicking one
+copies it for a headset's manual connect field.
 
 The Home app now targets direct notarized distribution instead of App Store/TestFlight sandboxing.
 The launcher and registration workflow need access to `/Applications`, app executables, Terminal
@@ -45,9 +46,12 @@ simulator without launching a separate app bundle.
 
 Use `scripts/macos_build_package.sh` from the repository root to build the runtime and Home app,
 then copy them into `build/OXRSys-macOS/`. That folder keeps `OXRSys Home.app` next to a complete
-`runtime/` directory containing the runtime dylib, manifest, and TOML config.
+`runtime/` directory containing `liboxrsys-runtime.dylib`, `oxrsys-encoder-helper`,
+`oxrsys-link-home`, `QuestBridge-LICENSE`, `QuestBridge-NOTICE`, `oxrsys-runtime.json`, and
+`oxrsys-runtime.toml`.
 Debug packages default to the native host architecture. Release packages default to universal
-`arm64` plus `x86_64`, and the helper validates both Home and runtime slices before assembly.
+`arm64` plus `x86_64`, and the helper validates Home, runtime dylib, `oxrsys-link-home`, and
+`arm64`-only `oxrsys-encoder-helper` slices before assembly.
 
 ## Direct Distribution Package
 
@@ -115,10 +119,13 @@ The file is updated when an OpenXR app creates or destroys an instance, when the
 starts or stops, and when a headset client connects or disconnects. The Home app polls it once per
 second and shows:
 
-- state: `Idle`, `Streaming (WiFi)`, `Streaming (WiFi · AWDL)`, `Streaming (USB)`, `Streaming (USB Network)`, or `Streaming (AVP USB)`
+- state: `Idle`, `Streaming (WiFi)`, `Streaming (WiFi · AWDL)`, `Streaming (USB)`,
+  `Streaming (USB Network)`, `Streaming (AVP USB)`, `Streaming (Link USB)` (`transport = "link_usb"`),
+  or the active wired Link Emulation phase from `link_phase`
 - device: `Quest`, `Pico`, `Simulator`, `Vision Pro`, or `Unknown`
 - profile app: the OpenXR application name from `XrInstanceCreateInfo`, with the Home-launched
-  app as a fallback before the runtime has written status
+  app as a fallback before the runtime has written status (or while `oxrsys-link-home` owns
+  `runtime_status.json` in Link `Home` mode)
 
 The status file includes the runtime process id. If that process is no longer alive, the Home app
 treats the status as idle so stale streaming state does not survive a crashed app.
@@ -131,7 +138,13 @@ refused while another was connected; cleared when that session ends), `last_disc
 cleared by the next successful connect), `local_network_error` (set while discovery broadcasts
 fail in a way that indicates the app lacks macOS Local Network permission), and `peer_to_peer_link`
 (the opt-in `wifi_peer_to_peer` AWDL relay state: `"off"`, `"advertising"`, or
-`"connected:<interface>"`, such as `"connected:awdl0"`).
+`"connected:<interface>"`, such as `"connected:awdl0"`). While an experimental wired Quest Link
+session owns the USB connection attempt, the runtime also emits an optional `link_phase` string
+(`"waiting_usb"`, `"handshake"`, `"ready"`, `"disco"`, `"disco_pairing"`, `"disco_connected"`,
+`"disco_launching"`, `"starting"`, `"waiting_frame"`, or `"streaming"`), and reports
+`transport = "link_usb"` once the Link session is active. In Link `Home` mode, `oxrsys-link-home`
+owns `runtime_status.json` so launched games (`OXRSYS_LINK_HOME_CLIENT`) do not overwrite it while
+transitioning.
 
 Home also reads the optional `waiting_for_client`, `last_refused_client`, `last_disconnect_reason`,
 `last_error`, and `local_network_error` keys and shows one next step below the summary: start an
@@ -167,9 +180,27 @@ idle. The fields are:
   `counters.video_udp_retransmitted_packets_delta`, `counters.reprojected_frames_delta`,
   `counters.stale_frame_reuses_delta`, `counters.render_pose_fallbacks_delta`
 
-The same header area includes a headset-aware transport selector backed by the three runtime modes
+The same header area includes a Protocol picker (`OXRSys` vs experimental USB-only `Link Emulation`,
+persisted as `streaming.protocol = "oxrsys"` or `"link_emulation"`) and, in `OXRSys` mode, a
+headset-aware transport selector backed by the three runtime modes
 (`wifi`, `usb_adb`, `usb_ncm`; WiFi failover remains active in all three modes, and `usb_ncm` also
-keeps `usb_adb` listeners active for fallback). Selecting WiFi writes `streaming.transport = "wifi"`
+keeps `usb_adb` listeners active for fallback).
+
+Selecting `Link Emulation` switches the runtime to wired Quest Link over USB (XRSP) using the
+headset's built-in Quest Link client rather than the OXRSys headset app. Home hides OXRSys
+Wi-Fi/USB-ADB/USB-Net transport controls, Mac IPv4 addresses, and ADB host tools while Link
+Emulation is active, and keeps those OXRSys preferences intact when switching back. USB video has
+been verified on Quest 1 only, and passthrough is unavailable in Link Emulation. In the `Settings`
+tab under `Link Emulation`, choose between two session modes (stored in Home `UserDefaults`):
+
+- `Direct` (default): each launched OpenXR app opens and owns its own USB Link session; closing the
+  app ends the session.
+- `Home`: launches the bundled `oxrsys-link-home` waiting-room binary (beside the selected runtime
+  dylib) to keep one USB Link session open across apps, with `Start Link Home` / `Stop Link Home`
+  controls in Home. Only one Link app can run at a time, and launching in `Terminal` uses `Direct`
+  mode (stop Link Home first).
+
+In `OXRSys` mode, selecting WiFi writes `streaming.transport = "wifi"`
 and shows whether the Mac WiFi interface is powered on. For Apple Vision Pro, Home also exposes
 `AVP USB` for Developer Strap USB-Ethernet links (`avp_usb` in runtime status) while keeping
 `streaming.transport = "wifi"`. Selecting USB immediately persists `streaming.transport = "usb_adb"`
@@ -233,6 +264,7 @@ persisted in Home for the 8 headset render-device presets — `quest1`, `quest2`
 `quest_pro`, `pico4`, `avp`, and `custom`):
 
 - `general.runtime_enabled`
+- `streaming.protocol`
 - `streaming.bitrate_mbps`
 - `streaming.resolution_scale`
 - `streaming.dynamic_resolution_min_scale`
@@ -263,6 +295,11 @@ persisted in Home for the 8 headset render-device presets — `quest1`, `quest2`
 - `spatial.persistence`
 - `logging.file_logging`
 - `logging.quest_logcat`
+
+`streaming.protocol` selects `"oxrsys"` (default) or experimental `"link_emulation"` (wired Quest
+Link over USB). When `"link_emulation"` is selected, the Streaming tab limits controls to the
+render preset; on supported Quest Link versions, wired USB streaming uses 72 Hz and 8-bit video up
+to 32 Mbps with automatic encode sizing.
 
 The bitrate control accepts the shared runtime range, `1` to `200` Mbps.
 `configured_bitrate_mbps` reports the Home/server value, while `max_bitrate_mbps`
@@ -328,15 +365,18 @@ version (`bitrate_only`). On reliable USB TCP, `full` uses `resolution_scale`, `
 midpoint `0.5 * (resolution_scale + dynamic_resolution_min_scale)`, and `minimum` uses
 `dynamic_resolution_min_scale`.
 
-`passthrough_enabled` controls whether compatible headset clients keep a passthrough underlay active
-while streaming. It does not expose OpenXR alpha-blend environment modes to normal VR apps.
-`app_alpha_blend_passthrough` is an advanced opt-in for explicit MR apps that need
-`XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` or source-alpha projection streaming. The runtime snapshots
-blend-mode support when an OpenXR instance is created, so changing the alpha opt-in requires
-restarting the OpenXR app/runtime session to change advertised blend modes.
-`passthrough_supported` is the connected headset capability reported by the Android client after
-querying its local OpenXR runtime, and `passthrough_ready` is true only when the global setting
-and headset support are both present.
+Home exposes a single unified **Passthrough** checkbox for supported Quest profiles (enabled by
+default on Quest 2, Quest Pro, Quest 3, Quest 3S, and Custom; disabled in Quest 1 profiles and
+unavailable in Link Emulation). Toggling it sets both `passthrough_enabled` and
+`app_alpha_blend_passthrough` together (and Home synchronizes legacy split configs on load), so
+compatible MR apps can use `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` or source-alpha projection
+streaming out of the box while normal VR apps still keep dark pixels opaque. Both keys default to
+`true` in the runtime configuration (`app_alpha_blend_passthrough` is retained for config
+compatibility). The runtime snapshots blend-mode support when an OpenXR instance is created, so
+changing Passthrough requires restarting the OpenXR app to change advertised alpha-blend modes.
+`passthrough_supported` remains the connected headset capability reported by the Android client
+after querying its local OpenXR runtime, and `passthrough_ready` is true only when
+`passthrough_enabled` and `passthrough_supported` are both true.
 `occlusion_mode` selects the intended occlusion source (`off`, `scene_mesh`, or
 `environment_depth`); occlusion remains disabled when there is no coherent app or headset depth
 source. The `[spatial]` toggles gate reserved spatial entity, anchor, scene, and persistence paths;
@@ -351,7 +391,8 @@ only the active headset and transport profile to its built-in preset and writes 
 
 The runtime reloads config file changes opportunistically:
 
-- `runtime_enabled` is applied to subsequent `xrCreateInstance` calls
+- `runtime_enabled` and `streaming.protocol` are applied to subsequent `xrCreateInstance` calls
+  (switching between `oxrsys` and `link_emulation` requires restarting the OpenXR app)
 - `keyframe_interval_sec` is picked up by the encode loop without restarting the process
 - `quest_logcat` can start or stop adb capture after the autosaved config is written; the runtime
   clears headset logcat best-effort with a timeout before capture and continues if that clear fails
@@ -362,6 +403,8 @@ The runtime reloads config file changes opportunistically:
   `client_reprojection`, `abr_mode`, `passthrough_enabled`,
   `app_alpha_blend_passthrough`, `occlusion_mode`, `[spatial]`, `headset_audio`, `encoder_helper`,
   and `encoder_helper_path` apply when streaming or the encoder/client connection is recreated
+  (OpenXR alpha-blend mode advertisement for passthrough is snapshotted at `xrCreateInstance` and
+  requires restarting the app)
 - file logger sink setup still requires a restart
 
 The Settings ADB section detects authorized ADB devices, applies reverse mappings for ports `9944`, `9945`, `9946`, and `9948`, then verifies them through the local ADB server protocol or `adb reverse --list` fallback. USB refresh/setup results are request-scoped so stale results after ADB mode, path, selected device, or transport changes are ignored. If a periodic refresh cannot read reverse mappings for the same still-authorized device, Home preserves previously verified reverse ports instead of flipping the main readiness pill to not ready. This prepares the USB TCP transport and the reserved reliable spatial channel; it is separate from Android `UsbManager` app permission prompts.

@@ -43,9 +43,12 @@ latency.
 ### Metal
 
 `XR_KHR_metal_enable` sessions retain the application-provided Metal device and command queue.
-Metal swapchain validation accepts sampled, render-target, depth/stencil, and transfer-destination
-usage. Transfer-destination support covers applications such as Blender that render elsewhere and
-blit the completed view into the runtime-owned private texture.
+Metal swapchain validation accepts color-attachment (render-target), depth/stencil, sampled,
+`TRANSFER_SRC`, `TRANSFER_DST`, `MUTABLE_FORMAT` (`MTLTextureUsagePixelFormatView`, color formats
+only), and `UNORDERED_ACCESS` (`MTLTextureUsageShaderWrite`, color formats only) usage flags.
+Transfer-destination support covers applications such as Blender that render elsewhere and
+blit the completed view into the runtime-owned private texture, and mutable-format support covers
+applications such as Godot's Metal driver that render through sRGB/UNORM texture views.
 Released images are copied into bounded private staging textures on that queue. GPU-side shared
 events synchronize the encoder worker. A slot that cannot be reused safely causes a streaming-frame
 drop; the encoder never reads a live application swapchain image after release.

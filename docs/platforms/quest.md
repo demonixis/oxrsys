@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers the Android headset client used with Meta Quest (`quest2`, `questpro`, `quest3`, `quest3s` per `AndroidManifest.xml`) and PICO-class devices. It focuses on build, install, permissions, and the current runtime interaction model.
+This document covers the Android headset client used with Meta Quest (`quest2`, `questpro`, `quest3`, `quest3s` per `AndroidManifest.xml`, plus Quest 1 sideloading with `minSdk = 29`) and PICO-class devices. It focuses on build, install, permissions, and the current runtime interaction model.
 
 ## Requirements
 
@@ -62,13 +62,15 @@ PICO runtimes expose hand tracking through their OpenXR runtime support; validat
 Quest passthrough shell mode is optional. The Android manifest declares `com.oculus.feature.PASSTHROUGH`
 with `required="false"` so the APK remains installable on PICO and on devices without passthrough.
 At runtime the client enables `XR_FB_passthrough` only when the headset advertises support and the
-passthrough objects can be created; otherwise the shell keeps the 3D grid fallback. During streaming,
-`streaming.passthrough_enabled = true` lets the server keep the Quest passthrough layer active while
-releasing only the local shell GL resources. It does not by itself expose OpenXR alpha-blend
-environment modes to desktop apps. Apps can opt into streamed alpha passthrough only when the
-advanced `streaming.app_alpha_blend_passthrough = true` setting is enabled before the OpenXR instance
-is created; normal VR apps should leave it disabled so dark reflections and black content stay
-opaque. Alpha-capable frames are marked in the video stream. The client advertises
+passthrough objects can be created; otherwise the shell keeps the 3D grid fallback. Both
+`streaming.passthrough_enabled` and `streaming.app_alpha_blend_passthrough` default to `true` and
+are controlled together by Home's single **Passthrough** checkbox (disabled in Quest 1 profiles).
+During streaming, `streaming.passthrough_enabled = true` lets the server keep the Quest passthrough
+layer active while releasing only the local shell GL resources, and
+`streaming.app_alpha_blend_passthrough = true` (snapshotted when the OpenXR instance is created, so
+toggling requires restarting the app) advertises `XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND` and
+enables source-alpha projection streaming for MR apps. Standard VR apps that submit opaque frames
+stay opaque: alpha-capable frames are marked explicitly in the video stream. The client advertises
 `CLIENT_CAPABILITY_MIXED_REALITY_ALPHA` with passthrough, and the runtime then appends each eye's
 alpha below the eyes (`VIDEO_FLAG_PACKED_ALPHA`), which the blit shader reads as the layer alpha. Packed
 alpha has half the encoded resolution; at partly transparent edges the shader scales it by each pixel's

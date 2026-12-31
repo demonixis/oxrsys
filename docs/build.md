@@ -35,6 +35,9 @@ Runtime outputs are under the selected build directory:
 ```text
 runtime/liboxrsys-runtime.dylib
 runtime/oxrsys-encoder-helper
+runtime/oxrsys-link-home
+runtime/QuestBridge-LICENSE
+runtime/QuestBridge-NOTICE
 runtime/oxrsys-runtime.json
 runtime/oxrsys-runtime.toml
 ```
@@ -43,6 +46,9 @@ runtime/oxrsys-runtime.toml
 cannot get a hardware encoder in its own process (an x86_64 runtime under Rosetta is refused the
 hardware HEVC encoder). It is built with the runtime and is always arm64, whatever the preset's
 architecture; see [`runtime/encoder_helper/README.md`](../runtime/encoder_helper/README.md).
+`oxrsys-link-home` is the persistent USB waiting-room executable used by experimental wired Quest
+Link emulation (`Home` mode); it is built for the selected runtime architecture alongside the
+bundled Apache-2.0 `QuestBridge-LICENSE` and `QuestBridge-NOTICE` files.
 
 The runtime needs Vulkan headers at compile time but does not link a Vulkan loader. Metal and
 VideoToolbox are macOS frameworks.
@@ -170,9 +176,13 @@ cd clients/android-vr
 ./gradlew assembleDebug assembleRelease
 ```
 
-`assembleRelease` is the stable debug-signed, debuggable sideload APK. Use
-`assembleOptimizedRelease` only to diagnose optimized-build regressions. APK build success does not
-qualify WiFi, USB ADB reverse, headset decode, tracking, or reprojection.
+By default (when the release signing environment variables are unset), `assembleRelease` builds the
+Quest-stable native profile (`OXRSYS_ANDROID_STABLE_RELEASE=ON`) as a debug-signed, debuggable
+sideload APK. To build a release-signed, non-debuggable APK (`isDebuggable = false`), set all four
+environment variables (`OXRSYS_ANDROID_STORE_FILE`, `OXRSYS_ANDROID_STORE_PASSWORD`,
+`OXRSYS_ANDROID_KEY_ALIAS`, and `OXRSYS_ANDROID_KEY_PASSWORD`); setting only a subset fails Gradle
+configuration. Use `assembleOptimizedRelease` only to diagnose optimized-build regressions. APK
+build success does not qualify WiFi, USB ADB reverse, headset decode, tracking, or reprojection.
 
 ## Local And Universal Packages
 
@@ -192,12 +202,16 @@ The output contains:
 OXRSys Home.app
 runtime/liboxrsys-runtime.dylib
 runtime/oxrsys-encoder-helper
+runtime/oxrsys-link-home
+runtime/QuestBridge-LICENSE
+runtime/QuestBridge-NOTICE
 runtime/oxrsys-runtime.json
 runtime/oxrsys-runtime.toml
 ```
 
-The encoder helper is arm64-only in every package, universal included; the script rejects any other
-slice set for it.
+`liboxrsys-runtime.dylib`, `oxrsys-link-home`, and `OXRSys Home.app` carry the requested
+architecture slices. `oxrsys-encoder-helper` is arm64-only in every package, universal included;
+the script rejects any other slice set for it.
 
 The packaged manifest uses `./liboxrsys-runtime.dylib`, so the folder remains relocatable.
 
@@ -213,8 +227,11 @@ Build and sign a universal Release directly:
   --identity "Developer ID Application: Example Team (ABCDE12345)"
 ```
 
-Add `--notarize`, `--apple-id`, `--password`, and `--team-id` for submission. Credentials must never
-be committed. See [Scripts](../scripts/README.md) for all options.
+`macos_sign_notarize.sh` signs `liboxrsys-runtime.dylib`, `oxrsys-encoder-helper`, and
+`oxrsys-link-home` with the hardened runtime alongside `OXRSys Home.app`, and bundles
+`QuestBridge-LICENSE` and `QuestBridge-NOTICE` in the archive's `runtime/` directory. Add
+`--notarize`, `--apple-id`, `--password`, and `--team-id` for submission. Credentials must never be
+committed. See [Scripts](../scripts/README.md) for all options.
 
 ## Runtime Selection
 

@@ -23,6 +23,7 @@ graphics bindings.
 
 | Client | Declared support | Automated gate | Physical gate |
 | --- | --- | --- | --- |
+| Meta Quest 1 | Android arm64 (sideload, `minSdk = 29`); experimental wired Quest Link emulation | Debug and stable Release APK; Link discovery/protocol/IPC tests | WiFi, USB, or wired Link Emulation (`link_usb`, Quest 1 verified; no passthrough) |
 | Meta Quest 2 | Android arm64 | Debug and stable Release APK | WiFi, USB, passthrough/reprojection |
 | Meta Quest Pro | Android arm64 | Debug and stable Release APK | WiFi, USB, tracking and decode |
 | Meta Quest 3 | Android arm64 | Debug and stable Release APK | Full Quest feature replay |
@@ -50,12 +51,13 @@ not qualify either physical path.
 | Vision Pro USB-Ethernet (`avp_usb`) | Vision Pro (Developer Strap) | Test Developer Strap USB-Ethernet link, Home `AVP USB` check, and direct connect |
 | USB ADB reverse TCP | Quest/Pico Android client | Test through the local ADB server and through external `adb` |
 | USB network (CDC-NCM) UDP | Quest Android client | Test with headset WiFi on: Home setup, accessory prompt, bound sockets, Restore USB Mode |
+| Wired Quest Link emulation (`link_emulation`) | Quest (experimental; USB video verified on Quest 1 only) | Link discovery, protocol, tracking, IPC, and Home tests | Wired USB XRSP Direct and persistent `oxrsys-link-home` modes (no passthrough) |
 | H.264/H.265 negotiation | Android and Apple clients | Verify configured preference and safe fallback |
 | HEVC Main10 | Advertised capable Apple clients | Verify exact color range and fallback to 8-bit |
 | Controller and hand input | Headset clients | Verify active flags and profile-aware actions |
 | Foveated encoding | Capability-advertising clients | Verify inverse transform and undistorted fallback |
 | Client reprojection | Quest and visionOS paths | Verify pose matching, stale-frame bounds, and recovery |
-| Passthrough/MR | Supported Quest devices | Verify support/readiness state and explicit alpha opt-in |
+| Passthrough/MR | Supported Quest devices (Quest 2/Pro/3/3S) | Verify default-on passthrough/alpha-blend toggle, support/readiness state, and opaque standard VR frames |
 | Dynamic encoded resolution | Reliable USB control | Must never resize application swapchains |
 
 ## Reporting Rules
