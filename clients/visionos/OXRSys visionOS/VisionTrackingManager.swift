@@ -99,9 +99,11 @@ final class VisionTrackingManager: @unchecked Sendable {
     /// paused) so the server keeps the session instead of timing the headset out.
     private var lastSnapshot: VisionTrackingSnapshot?
     private var accessoryAnchorLogCounter = 0
+#if DEBUG
     // Last logged input signature per hand ([0]=left, [1]=right), so presses print on change
     // rather than on a timer that would usually miss them.
     private var lastLoggedControllerInput: [String] = ["", ""]
+#endif
     private var lastTrackedControllerPose: [TrackedControllerPose?] = [nil, nil]
     private var lastHeadOrientation: simd_quatf?
 
@@ -254,7 +256,9 @@ final class VisionTrackingManager: @unchecked Sendable {
         runTask = nil
         session.stop()
         lastHeadOrientation = nil
+#if DEBUG
         lastLoggedControllerInput = ["", ""]
+#endif
         lastTrackedControllerPose = [nil, nil]
         SpatialControllerSupport.resetDiagnostics()
         headVelocityEstimator.reset()
@@ -407,11 +411,13 @@ final class VisionTrackingManager: @unchecked Sendable {
                                                                controller: right.controller, isLeftHand: false)
             }
 
+#if DEBUG
             // Button/axis diagnostics, printed on change so a press is caught between the 2 s
             // pose logs. Poses streaming while every value here stays zero would place the break
             // in the input read rather than anywhere downstream.
             logControllerInputChange(snapshot.leftController, isLeftHand: true)
             logControllerInputChange(snapshot.rightController, isLeftHand: false)
+#endif
 
             accessoryAnchorLogCounter += 1
             if accessoryAnchorLogCounter % 180 == 1 {  // ~2 s; a CHANGING Lpos means it is tracking
@@ -785,6 +791,7 @@ final class VisionTrackingManager: @unchecked Sendable {
             .ancestorFromSpaceTransformFloat().matrix
     }
 
+#if DEBUG
     private func logControllerInputChange(_ state: VisionControllerState?, isLeftHand: Bool) {
         guard let state else { return }
         let signature = String(format: "buttons=0x%04X trigger=%.2f grip=%.2f stick=(%.2f, %.2f)",
@@ -795,6 +802,7 @@ final class VisionTrackingManager: @unchecked Sendable {
         lastLoggedControllerInput[index] = signature
         print("[InputDiag] \(isLeftHand ? "L" : "R") \(signature)")
     }
+#endif
 
     /// nil until the hand's controller has been tracked once. Only a tracked anchor moves the pose:
     /// an untracked anchor's coordinate space does not resolve to a real location (a controller

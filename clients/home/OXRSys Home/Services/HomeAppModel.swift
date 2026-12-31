@@ -26,6 +26,7 @@ private struct LinkHomeSession {
     let process: Process
     let manifestPath: String
     let socketPath: String
+    let socketDirectory: String
     var stopping = false
 }
 
@@ -248,9 +249,32 @@ final class HomeAppModel: ObservableObject {
         for process in launchedProcesses.values where process.isRunning {
             process.terminate()
         }
-        if let linkHome, linkHome.process.isRunning && !linkHome.stopping {
-            linkHome.process.terminate()
+        if let linkHome {
+            if linkHome.process.isRunning && !linkHome.stopping {
+                linkHome.process.terminate()
+            }
+            try? fileManager.removeItem(atPath: linkHome.socketDirectory)
         }
+    }
+
+    func applicationWillTerminate() {
+        configAutosaveTask?.cancel()
+        pollTask?.cancel()
+        for process in launchedProcesses.values where process.isRunning {
+            process.terminate()
+        }
+        guard let session = linkHome else { return }
+        linkHome?.stopping = true
+        if session.process.isRunning {
+            if !session.stopping {
+                session.process.terminate()
+            }
+            let deadline = Date().addingTimeInterval(0.5)
+            while session.process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        try? fileManager.removeItem(atPath: session.socketDirectory)
     }
 
     var configFilePath: String {
@@ -342,9 +366,9 @@ final class HomeAppModel: ObservableObject {
     }
     var linkHomeBusy: Bool { hasRunningLinkApp || externalLinkActive }
     var linkLaunchBlocked: Bool {
-        (usesLinkHome && linkHomeBusy) || (linkHome != nil && (!usesLinkHome || isLinkHomeStopping))
+        (usesLinkEmulation && linkHomeBusy) || (linkHome != nil && (!usesLinkHome || isLinkHomeStopping))
     }
-    var terminalLaunchBlocked: Bool { linkHome != nil || (usesLinkHome && linkHomeBusy) }
+    var terminalLaunchBlocked: Bool { linkHome != nil || (usesLinkEmulation && linkHomeBusy) }
 
     var allowedMainTransports: [HomePrimaryTransport] {
         usesLinkEmulation ? [] : activeHeadset.allowedPrimaryTransports
@@ -1247,19 +1271,18 @@ final class HomeAppModel: ObservableObject {
 
     func resetStreamingConfigToDefaults() {
         configAutosaveTask?.cancel()
-        invalidateUsbRequests()
-        invalidateUsbNetworkRequests()
-        autoConfiguredUsbSignature = nil
+        if usesLinkEmulation {
+            invalidatePendingProtocolWork()
+        } else {
+            invalidatePendingTransportWorkForContextChange()
+        }
         ncmFallbackUsbIdentity = nil
-        isUsbNetworkAutoRestoreSuppressed = false
-        resetAutoRestoreBackoffState()
         if let currentIdentity = currentAttachedUsbIdentity() {
             acknowledgedUsbIdentity = currentIdentity
             manualTransportOverrideUsbIdentity = currentIdentity
         } else {
             manualTransportOverrideUsbIdentity = nil
         }
-        avpUsbLink.cancelPendingTest()
         avpUsbLink.setSelected(false)
         serverConfig.streamingProtocol = .oxrsys
         serverConfig.transport = .wifi
@@ -3047,7 +3070,12 @@ final class HomeAppModel: ObservableObject {
             try? fileManager.removeItem(atPath: directory)
             throw error
         }
-        linkHome = LinkHomeSession(process: process, manifestPath: manifest.path, socketPath: socket)
+        linkHome = LinkHomeSession(
+            process: process,
+            manifestPath: manifest.path,
+            socketPath: socket,
+            socketDirectory: directory
+        )
         return socket
     }
 
@@ -3121,7 +3149,9 @@ final class HomeAppModel: ObservableObject {
 
     func runAppInTerminal(_ app: LauncherApp) {
         guard !terminalLaunchBlocked else {
-            errorMessage = "Terminal uses Direct mode. Close the Link app and stop Link Home first."
+            errorMessage = (usesLinkHome || linkHome != nil)
+                ? "Terminal uses Direct mode. Close the Link app and stop Link Home first."
+                : "Close the current Link app before launching another in Terminal."
             return
         }
         do {

@@ -11,7 +11,7 @@ struct ContentView: View {
     @State private var isAdvancedStreamingExpanded = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
-    
+
     private var selectedLogApp: LauncherApp? {
         guard let selectedLogAppID = model.selectedLogAppID else {
             return nil
@@ -1720,8 +1720,10 @@ private struct LauncherAppCard: View {
                     Label("Terminal", systemImage: "terminal")
                 }
                 .disabled(model.terminalLaunchBlocked)
-                .help(model.usesLinkHome || model.terminalLaunchBlocked
+                .help(model.usesLinkHome || model.isLinkHomeRunning || model.isLinkHomeStopping
                       ? "Terminal uses Direct mode. Close the Link app and stop Link Home first."
+                      : model.terminalLaunchBlocked
+                      ? "Close the current Link app before opening another in Terminal."
                       : "Open in Terminal")
 
                 Spacer()

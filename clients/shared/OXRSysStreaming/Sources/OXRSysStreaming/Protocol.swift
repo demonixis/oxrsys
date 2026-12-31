@@ -27,12 +27,6 @@ public enum OXRProtocol {
     public static let tcpMaxRecordPayload: UInt32 = 16 * 1024 * 1024
 }
 
-public enum StreamingTransport: UInt8, Sendable {
-    case auto = 0
-    case wifi = 1
-    case usbAdb = 2
-}
-
 public enum TcpRecordType: UInt16, Sendable {
     case serverAnnounce = 0x0001
     case clientConnect = 0x0002
@@ -574,6 +568,7 @@ public struct NackRequest: Sendable {
     public var frameIndex: UInt32 = 0
     public var packetIndexStart: UInt16 = 0
     public var totalPackets: UInt16 = 0
+    public var reserved2: UInt32 = 0
     public var missingBitmask: UInt64 = 0
 
     public init() {}

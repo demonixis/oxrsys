@@ -383,4 +383,3 @@ final class AVPUSBEthernetLinkModel: ObservableObject {
         }
     }
 }
-

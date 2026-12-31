@@ -1767,11 +1767,22 @@ final class HomeLauncherTests: XCTestCase {
         model.launchApp(app)
         let direct = try await report(gameReport)
         XCTAssertEqual(direct, [model.activeLaunchRuntimeManifestPath, "unset", "unset", "0"])
+        XCTAssertTrue(model.linkLaunchBlocked)
+        XCTAssertTrue(model.terminalLaunchBlocked)
+        model.launchApp(other)
+        XCTAssertFalse(model.isAppRunning(other))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.errorMessage = nil
+        model.runAppInTerminal(other)
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.errorMessage = nil
         try publishActivity(game, name: "Direct runtime name")
         XCTAssertEqual(model.currentProfileAppDisplayName, "Direct runtime name")
         model.stopApp(app)
         try await waitUntil("Direct game should exit") { !model.hasRunningLinkApp }
         XCTAssertFalse(model.linkHomeBusy)
+        XCTAssertFalse(model.linkLaunchBlocked)
+        XCTAssertFalse(model.terminalLaunchBlocked)
         XCTAssertEqual(model.runtimeActivity, .idle)
         model.setLinkLaunchMode(.home)
         model.launchApp(app)
@@ -1894,6 +1905,151 @@ final class HomeLauncherTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: (socket as NSString).deletingLastPathComponent))
         XCTAssertFalse(model.isLinkHomeRunning)
         XCTAssertFalse(model.linkLaunchBlocked)
+    }
+
+    func testDirectLinkBlockingTerminationCleanupAndResetFromLinkEmulation() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = "link-cleanup-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let files = FileManager.default
+        let configURL = root.appendingPathComponent("oxrsys-runtime.toml")
+        let manifest = root.appendingPathComponent("runtime.json")
+        try Data("{}".utf8).write(to: manifest)
+
+        let model = HomeAppModel(defaults: defaults, configFilePath: configURL.path, startBackgroundTasks: false)
+        model.runtimeManifestPath = manifest.path
+        model.serverConfig.streamingProtocol = .linkEmulation
+
+        let game = root.appendingPathComponent("game")
+        try makeExecutableScript(at: game, contents: "#!/bin/sh\nexec /bin/sleep 15\n")
+        let app = LauncherApp(
+            name: "Direct App",
+            bundleIdentifier: nil,
+            bundlePath: root.appendingPathComponent("Direct.app").path,
+            executablePath: game.path,
+            kind: .custom,
+            source: .manual,
+            lastSeen: Date()
+        )
+        defer {
+            model.stopApp(app)
+            model.stopLinkHome()
+        }
+
+        // 1) An external Direct Link session blocks both Launch and Terminal in Direct mode.
+        XCTAssertEqual(model.linkLaunchMode, .direct)
+        model.runtimeActivity.linkPhase = .ready
+        XCTAssertTrue(model.linkLaunchBlocked)
+        XCTAssertTrue(model.terminalLaunchBlocked)
+        model.launchApp(app)
+        XCTAssertFalse(model.isAppRunning(app))
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.errorMessage = nil
+        model.runAppInTerminal(app)
+        XCTAssertTrue(try XCTUnwrap(model.errorMessage).contains("Close the current Link app"))
+        model.errorMessage = nil
+
+        model.runtimeActivity = HomeRuntimeActivity(state: .streaming, transport: .linkUsb)
+        XCTAssertTrue(model.linkLaunchBlocked)
+        XCTAssertTrue(model.terminalLaunchBlocked)
+
+        model.runtimeActivity = .idle
+        XCTAssertFalse(model.linkLaunchBlocked)
+        XCTAssertFalse(model.terminalLaunchBlocked)
+
+        // 2) applicationWillTerminate terminates Link Home and removes /tmp/oxrsys-link-<UUID>
+        // synchronously (both when running and when already stopping).
+        let helper = root.appendingPathComponent("oxrsys-link-home")
+        let socketFile = helper.appendingPathExtension("socket")
+        try makeExecutableScript(at: helper, contents: """
+        #!/bin/sh
+        trap 'exit 0' TERM
+        printf '%s' "$OXRSYS_LINK_HOME_HOST" > "$0.tmp"
+        /bin/mv "$0.tmp" "$0.socket"
+        while true; do /bin/sleep 0.02; done
+        """)
+        model.setLinkLaunchMode(.home)
+
+        model.startLinkHome()
+        try await waitUntil("Expected Link Home helper to publish its socket path") {
+            files.fileExists(atPath: socketFile.path)
+        }
+        let runningSocket = try String(contentsOf: socketFile, encoding: .utf8)
+        try files.removeItem(at: socketFile)
+        let runningDirectory = (runningSocket as NSString).deletingLastPathComponent
+        XCTAssertTrue(files.fileExists(atPath: runningDirectory))
+
+        model.applicationWillTerminate()
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertFalse(files.fileExists(atPath: runningDirectory))
+        try await waitUntil("Expected Link Home session state to clear after termination") {
+            !model.terminalLaunchBlocked
+        }
+        XCTAssertNil(model.errorMessage)
+
+        // Already stopping when applicationWillTerminate fires: directory is still cleaned up synchronously.
+        try makeExecutableScript(at: helper, contents: """
+        #!/bin/sh
+        trap '/bin/sleep 0.05; exit 0' TERM
+        printf '%s' "$OXRSYS_LINK_HOME_HOST" > "$0.tmp"
+        /bin/mv "$0.tmp" "$0.socket"
+        while true; do /bin/sleep 0.02; done
+        """)
+        model.startLinkHome()
+        try await waitUntil("Expected second Link Home helper to publish its socket path") {
+            files.fileExists(atPath: socketFile.path)
+        }
+        let stoppingSocket = try String(contentsOf: socketFile, encoding: .utf8)
+        try files.removeItem(at: socketFile)
+        let stoppingDirectory = (stoppingSocket as NSString).deletingLastPathComponent
+        XCTAssertTrue(files.fileExists(atPath: stoppingDirectory))
+
+        model.stopLinkHome()
+        XCTAssertTrue(model.isLinkHomeStopping)
+        model.applicationWillTerminate()
+        XCTAssertFalse(model.isLinkHomeRunning)
+        XCTAssertFalse(files.fileExists(atPath: stoppingDirectory))
+        try await waitUntil("Expected stopping Link Home session state to clear after termination") {
+            !model.terminalLaunchBlocked
+        }
+        XCTAssertNil(model.errorMessage)
+
+        // 3) resetStreamingConfigToDefaults while leaving Link Emulation invalidates pending protocol work.
+        let detectEntered = DispatchSemaphore(value: 0)
+        let detectRelease = DispatchSemaphore(value: 0)
+        let detectCompleted = DispatchSemaphore(value: 0)
+        let networkProbe = DispatchSemaphore(value: 0)
+        defer { detectRelease.signal() }
+        model.adbExecutableDetectOperation = {
+            detectEntered.signal()
+            _ = detectRelease.wait(timeout: .now() + 5)
+            defer { detectCompleted.signal() }
+            return "/opt/homebrew/bin/adb"
+        }
+        model.networkProbeOperation = {
+            networkProbe.signal()
+            return (.unknown, false)
+        }
+        model.macNetworkAddressesOperation = { _ in [] }
+        model.avpHostAddressesOperation = { _ in [] }
+        model.passiveUsbProbeOperation = { [] }
+
+        model.isAdbInstallGuidancePresented = true
+        model.prefillCustomAdbPathFromDetectedExecutable()
+        try await waitForSemaphore(detectEntered, message: "Expected ADB detection to enter before reset")
+
+        model.resetStreamingConfigToDefaults()
+        XCTAssertEqual(model.serverConfig.streamingProtocol, .oxrsys)
+        XCTAssertEqual(model.serverConfig.transport, .wifi)
+        XCTAssertFalse(model.isAdbInstallGuidancePresented)
+
+        detectRelease.signal()
+        try await waitForSemaphore(detectCompleted, message: "Expected stale ADB detection to exit")
+        try await waitForSemaphore(networkProbe, message: "Expected transport probing to resume after reset")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.customAdbPath, "")
     }
 
     func testLinkEmulationSkipsTransportWorkAndKeepsOXRSysProfile() async throws {
