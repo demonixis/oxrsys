@@ -7,18 +7,8 @@
 //  Created by Yannick Comte on 19/03/2026.
 //
 
-import AppKit
 import SwiftUI
 import OXRSysSimulator
-
-@MainActor
-final class OXRSysHomeAppDelegate: NSObject, NSApplicationDelegate {
-    let model = HomeAppModel()
-
-    func applicationWillTerminate(_ notification: Notification) {
-        model.applicationWillTerminate()
-    }
-}
 
 @main
 struct OXRSysHomeApp: App {
