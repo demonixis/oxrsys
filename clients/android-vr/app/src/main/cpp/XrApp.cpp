@@ -2505,6 +2505,7 @@ void XrApp::ResetConnection(const char* reason)
         networkReceiver_.reset();
     }
     clientConnectPending_.store(false);
+    requestedRefreshRateHz_ = 0;
     StopControlReceiver();
     StopStreamConfigWorker();
     CloseControlSocket();
@@ -3121,6 +3122,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
                                 : protocol::ClientFoveationPreset::Off;
     pendingFoveationPreset_.store(static_cast<int>(requestedFoveationPreset));
 
+    requestedRefreshRateHz_ = 0;
     if (server.refreshRateHz > 0)
     {
         if (!InitializeDisplayRefreshRate(static_cast<float>(server.refreshRateHz)))
@@ -3293,6 +3295,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
         blitOffsetY_ = 0;
         macEyeAspect_ = 0.0f;
         connectionTime_ = {};
+        requestedRefreshRateHz_ = 0;
         pendingFoveationPreset_.store(-1);
         transportMode_ = TransportMode::WifiUdp;
         connectionState_.store(previousState);
@@ -4461,12 +4464,12 @@ void XrApp::RunFrame()
         event = {XR_TYPE_EVENT_DATA_BUFFER};
     }
 
-    CompleteServerConnectionIfReady();
-
     if (!running_ || !sessionRunning_)
     {
         return;
     }
+
+    CompleteServerConnectionIfReady();
 
     // xrWaitFrame
     XrFrameWaitInfo waitInfo = {XR_TYPE_FRAME_WAIT_INFO};
