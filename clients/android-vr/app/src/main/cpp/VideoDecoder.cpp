@@ -250,6 +250,7 @@ void VideoDecoder::Shutdown()
         pendingFrames_.clear();
     }
     outputFramesReleasedSinceAcquire_.store(0);
+    heldNalUnits_.Clear();
 }
 
 bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
@@ -260,26 +261,42 @@ bool VideoDecoder::SubmitNalUnit(const uint8_t* data, size_t size, int64_t prese
         return false;
     }
 
+    // A keyframe arrives as VPS, SPS, PPS, SEI and slice. With an input buffer for each, the slice often found none
+    // left, so a frame's pieces go in together.
+    if (heldNalUnits_.Hold(data, size, presentationTimeUs, activeCodec_))
+    {
+        return true;
+    }
+    const size_t heldSize = heldNalUnits_.Bytes().size();
+    const size_t totalSize = heldSize + size;
+
     // Get an input buffer (non-blocking)
     ssize_t bufferIndex = AMediaCodec_dequeueInputBuffer(codec_, 0);
     if (bufferIndex < 0)
     {
+        heldNalUnits_.Clear();
         return false;  // No buffer available, try again next frame
     }
 
     size_t bufferSize = 0;
     uint8_t* buffer = AMediaCodec_getInputBuffer(codec_, bufferIndex, &bufferSize);
-    if (buffer == nullptr || bufferSize < size)
+    if (buffer == nullptr || bufferSize < totalSize)
     {
-        LOGE("Input buffer too small: %zu < %zu", bufferSize, size);
+        LOGE("Input buffer too small: %zu < %zu", bufferSize, totalSize);
+        heldNalUnits_.Clear();
         AMediaCodec_queueInputBuffer(codec_, bufferIndex, 0, 0, presentationTimeUs, 0);
         return false;
     }
 
-    memcpy(buffer, data, size);
+    if (heldSize > 0)
+    {
+        memcpy(buffer, heldNalUnits_.Bytes().data(), heldSize);
+        heldNalUnits_.Clear();
+    }
+    memcpy(buffer + heldSize, data, size);
     int64_t submitTimeNs = SteadyClockNowNs();
     media_status_t status = AMediaCodec_queueInputBuffer(
-        codec_, bufferIndex, 0, size, presentationTimeUs, 0);
+        codec_, bufferIndex, 0, totalSize, presentationTimeUs, 0);
     if (status != AMEDIA_OK)
     {
         LOGE("Failed to queue decoder input: %d", status);

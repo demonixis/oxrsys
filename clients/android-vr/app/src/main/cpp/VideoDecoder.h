@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "QuestAccessUnit.h"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -43,7 +45,8 @@ public:
                     protocol::VideoCodec codec);
     void Shutdown();
 
-    // Feed an encoded video NAL unit to the decoder.
+    // Feed an encoded video NAL unit to the decoder. Parameter sets and SEI are held (and return true) until the
+    // slice with the same presentation time, then go into its input buffer.
     bool SubmitNalUnit(const uint8_t* data, size_t size, int64_t presentationTimeUs,
                        int64_t receiveTimeNs, bool alphaBlend);
 
@@ -109,6 +112,7 @@ private:
     std::mutex metadataMutex_;
     std::deque<PendingFrameMetadata> pendingFrames_;
     std::atomic<uint32_t> skippedFramesBeforeAcquire_{0};
+    quest_decoder::HeldNalUnits heldNalUnits_;
 };
 
 } // namespace oxr
