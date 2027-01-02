@@ -68,6 +68,9 @@ void android_main(struct android_app* app)
          OXRSYS_ANDROID_STABLE_RELEASE);
 
     AppState appState;
+    // PICO can dispatch APP_CMD_RESUME during OpenXR initialization.
+    app->userData = &appState;
+    app->onAppCmd = app_handle_cmd;
 
     if (!appState.xrApp.Initialize(app))
     {
@@ -94,10 +97,6 @@ void android_main(struct android_app* app)
         }
         return;
     }
-
-    // Set up app command handler AFTER OpenXR init (matching Meta SDK pattern)
-    app->userData = &appState;
-    app->onAppCmd = app_handle_cmd;
 
     LOGI("OpenXR initialized, entering main loop");
 
