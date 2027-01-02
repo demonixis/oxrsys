@@ -293,9 +293,19 @@ jobs:
           'build-tools;35.0.0'
           'cmake;3.22.1'
           'ndk;28.2.13676358'
-      - name: Build stable APKs
+      - name: Build the shared Quest and PICO APK
         working-directory: clients/android-vr
-        run: ./gradlew assembleDebug assembleRelease
+        run: ./gradlew assembleDebug assembleRelease :app:stageHeadsetApk
+      - name: Check the packaged Android client
+        run: |
+          export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          ./tests/TestAndroidPackage.sh clients/android-vr/app/build/outputs/headset/*.apk
+      - name: Upload the sideload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OXRSys-quest-pico-sideload
+          path: clients/android-vr/app/build/outputs/headset/*-sideload.apk
+          if-no-files-found: error
 
   package:
     name: Universal macOS package

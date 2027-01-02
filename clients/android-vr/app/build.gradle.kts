@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import com.android.build.api.artifact.SingleArtifact
 import java.io.File
 
 plugins {
@@ -149,6 +150,22 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+}
+
+// Keep the normal AGP output and stage one APK for both headset families.
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    val releaseApks = variant.artifacts.get(SingleArtifact.APK)
+    val suffix = if (hasAllReleaseSigning) "" else "-sideload"
+    tasks.register<Sync>("stageHeadsetApk") {
+        group = "build"
+        description = "Stage the stable Quest and PICO APK for distribution."
+        from(releaseApks) {
+            include("*.apk")
+            rename { "OXRSys-quest-pico-$oxrsysVersion-$oxrsysBuild$suffix.apk" }
+        }
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+        into(layout.buildDirectory.dir("outputs/headset"))
     }
 }
 
