@@ -1202,9 +1202,19 @@ bool XrApp::CreateInstance(struct android_app* app)
     {
         extensions.push_back(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
     }
-    LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
 
     XrInstanceCreateInfo createInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
+    // PICO needs the activity at instance creation even after loader initialization.
+    XrInstanceCreateInfoAndroidKHR androidInfo = {XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+    if (hasExtension(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME))
+    {
+        extensions.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
+        androidInfo.applicationVM = app->activity->vm;
+        androidInfo.applicationActivity = app->activity->clazz;
+        createInfo.next = &androidInfo;
+    }
+    LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
+
     createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     createInfo.enabledExtensionNames = extensions.data();
     strncpy(createInfo.applicationInfo.applicationName, "OXRSys Android",
